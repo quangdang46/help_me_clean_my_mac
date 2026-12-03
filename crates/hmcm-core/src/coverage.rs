@@ -60,7 +60,9 @@ impl Coverage {
         self.pids_denied == 0
             && !self.fsevents_dropped
             && self.fd_sweep_completed
-            && self.tcc.fda != Some(false)
+            // Fail-closed: TCC FDA must be PROVEN granted (Some(true)).
+            // None = untested ⇒ coverage unknown ⇒ no SAFE certification.
+            && self.tcc.fda == Some(true)
             && self.tcc.folders_denied.is_empty()
     }
 

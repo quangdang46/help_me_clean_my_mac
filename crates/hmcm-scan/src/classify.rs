@@ -761,22 +761,35 @@ impl Classifier {
                 ),
             ),
             AdapterClass::Regenerable => {
-                // v1 narrowing: delete_tree artifact dirs are UNCERTAIN-only
-                // in v1 regardless of classifier confidence (locked decision).
-                let basis = if v1_uncertain_only {
-                    format!(
-                        "adapter {} regenerable+deterministic={} but v1-narrowed to UNCERTAIN",
-                        rule.adapter_id, rule.deterministic
+                // action=report_only caps the outcome regardless of class —
+                // the action field must be meaningful, not decorative.
+                if rule.action == AdapterAction::ReportOnly {
+                    (
+                        ClassOutcome::ReportOnly,
+                        vec![],
+                        format!(
+                            "adapter {} regenerable but action=report_only caps outcome",
+                            rule.adapter_id
+                        ),
                     )
                 } else {
-                    format!(
-                        "adapter {} regenerable deterministic={} action={}",
-                        rule.adapter_id,
-                        rule.deterministic,
-                        rule.action.as_str()
-                    )
-                };
-                (ClassOutcome::Candidate, vec![], basis)
+                    // v1 narrowing: delete_tree artifact dirs are UNCERTAIN-only
+                    // in v1 regardless of classifier confidence (locked decision).
+                    let basis = if v1_uncertain_only {
+                        format!(
+                            "adapter {} regenerable+deterministic={} but v1-narrowed to UNCERTAIN",
+                            rule.adapter_id, rule.deterministic
+                        )
+                    } else {
+                        format!(
+                            "adapter {} regenerable deterministic={} action={}",
+                            rule.adapter_id,
+                            rule.deterministic,
+                            rule.action.as_str()
+                        )
+                    };
+                    (ClassOutcome::Candidate, vec![], basis)
+                }
             }
             // Mixed/Model/Download: identified but not auto-manageable.
             other => (
