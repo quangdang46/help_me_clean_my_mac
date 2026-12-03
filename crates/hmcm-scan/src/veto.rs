@@ -799,6 +799,63 @@ mod tests {
     }
 
     #[test]
+    fn open_files_index_matches_linear_scan() {
+        // lzw: the ancestor-set index must be EXACTLY equivalent to the
+        // linear open_files_intersect — same hits, same misses — across
+        // dense prefix collisions. Small component alphabet forces many
+        // shared prefixes (the case a naive string-prefix index would
+        // get wrong).
+        let parts = ["a", "ab", "b", "c", "target", "sub", "f.txt"];
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let rand_path = |rng: &mut dyn FnMut() -> u64| -> PathBuf {
+            let depth = (rng() % 5 + 1) as usize;
+            let mut p = PathBuf::from("/");
+            for _ in 0..depth {
+                p.push(parts[(rng() as usize) % parts.len()]);
+            }
+            p
+        };
+        for round in 0..50 {
+            let n_refs = (rng() % 30 + 1) as usize;
+            let refs: Vec<hmcm_core::ProcPathRef> = (0..n_refs)
+                .map(|i| {
+                    let path = rand_path(&mut rng);
+                    let canonical = if rng() % 3 == 0 {
+                        Some(rand_path(&mut rng))
+                    } else {
+                        None
+                    };
+                    hmcm_core::ProcPathRef {
+                        pid: i as u32,
+                        path,
+                        canonical,
+                        dev: 1,
+                        ino: i as u64,
+                        relation: hmcm_core::traits::ProcRelation::Fd,
+                    }
+                })
+                .collect();
+            let idx = OpenFilesIndex::from_refs(&refs);
+            for _ in 0..200 {
+                let canon = rand_path(&mut rng);
+                assert_eq!(
+                    idx.intersects(&canon),
+                    open_files_intersect(&canon, &refs),
+                    "round {round} canon {} refs {:?}",
+                    canon.display(),
+                    refs.iter().map(|r| &r.path).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stowaway_fail_closed() {
         let c = cand(P);
         let mut x = ctx();
