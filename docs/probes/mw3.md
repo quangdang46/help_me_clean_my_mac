@@ -51,6 +51,7 @@
 - Same on second fd of same file: **EWOULDBLOCK(35)** — mutual exclusion confirmed.
 - After `LOCK_UN` on fd1: fd2 acquires — correct.
 - `FD_CLOEXEC` is **set by default** on `open()` (`F_GETFD`=1) — good default for daemon fds.
+- **Auto-release on death verified** (shell-level flock(1) equivalent): holder `flock -x` on `/tmp/hmcm-flock-test.lock` blocked a contender (`LOCK_NB` → EWOULDBLOCK); after `kill` of the holder, a new contender acquired immediately — kernel releases flock on process death, **no stale-lock recovery needed** for `daemon.lock` (spec §13.3).
 
 ## Implementation notes for hmcm-macos
 
