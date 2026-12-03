@@ -661,20 +661,30 @@ impl Daemon {
         let cfg = SchedulerConfig::from(&guardian);
         let forecasters = ForecasterPool::new(forecast_config(&guardian));
 
-        // 8. Admitted roots: guardian.yaml `roots:` (canonicalized,
-        //    existing dirs only) else ~/Library/Caches (v1 default —
-        //    matches the CLI observe-scan default; GAP: product default
-        //    root set is not pinned in §44).
+        // 8. Admitted roots: resolved `roots:` — prefer the loader's
+        //    expanded+canonicalized `paths.roots`. `guardian.roots` are
+        //    RAW strings (`~`, `{tmpdir}`): PathBuf+is_dir drops every
+        //    one of them, which silently collapsed all roots to the
+        //    Caches fallback (bead etm). Existing dirs only, else
+        //    ~/Library/Caches (v1 default — GAP: product default root
+        //    set is not pinned in §44).
         let home = crate::paths::home_dir();
-        let mut admitted_roots: Vec<PathBuf> = guardian
-            .roots
-            .iter()
-            .map(|r| {
-                let p = PathBuf::from(r);
-                p.canonicalize().unwrap_or(p)
-            })
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut admitted_roots: Vec<PathBuf> = policy
+            .loaded
+            .as_ref()
+            .map(|l| l.paths.roots.clone())
+            .unwrap_or_default();
+        if admitted_roots.is_empty() {
+            admitted_roots = guardian
+                .roots
+                .iter()
+                .map(|r| {
+                    let p = PathBuf::from(r);
+                    p.canonicalize().unwrap_or(p)
+                })
+                .collect();
+        }
+        admitted_roots.retain(|p| p.is_dir());
         admitted_roots.sort();
         admitted_roots.dedup();
         if admitted_roots.is_empty() {
