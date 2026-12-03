@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hmcm-core",
+    "crates/hmcm-store",
+    "crates/hmcm-scan",
+    "crates/hmcm-exec",
+    "crates/hmcm-macos",
+    "crates/hmcm",
+    "crates/hmcm-testkit",
+    # crates/hmcm-probe is intentionally standalone (own [workspace] table)
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+thiserror = "2"
+bitflags = { version = "2", features = ["serde"] }
+sha2 = "0.10"
+crc32c = "0.6"
+hex = "0.4"
+globset = "0.4"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "fs", "io-util", "macros", "process", "signal"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+uuid = { version = "1", features = ["v7", "serde"] }
+tempfile = "3"
+proptest = "1"
+assert_cmd = "2"
+predicates = "3"
+similar = "2"
+
+hmcm-core = { path = "crates/hmcm-core" }
+hmcm-store = { path = "crates/hmcm-store" }
+hmcm-scan = { path = "crates/hmcm-scan" }
+hmcm-exec = { path = "crates/hmcm-exec" }
+hmcm-macos = { path = "crates/hmcm-macos" }
+hmcm-testkit = { path = "crates/hmcm-testkit" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
