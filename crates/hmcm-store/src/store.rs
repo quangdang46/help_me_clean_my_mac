@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use crate::db::Db;
 use crate::journal::{Journal, JournalSeq};
 use crate::ledger::{Ledger, LedgerHealth};
-use crate::rows::DecisionRow;
+use crate::rows::{DecisionRow, LeaseRecordRow, SweepIndexRow};
 
 /// Command sent to the store-worker thread.
 pub enum StoreCmd {
@@ -40,6 +40,37 @@ pub enum StoreCmd {
     UpsertDecision {
         row: DecisionRow,
         reply: Sender<Result<(), HmcmError>>,
+    },
+    /// §46 sweep index: atomically replace one root's rows (delete+insert
+    /// in a single transaction, per spec "delete+insert per root txn").
+    SweepReplace {
+        root: PathBuf,
+        rows: Vec<SweepIndexRow>,
+        reply: Sender<Result<(), HmcmError>>,
+    },
+    /// §46 sweep index read: snapshot all rows for `root`.
+    SweepSnapshot {
+        root: PathBuf,
+        reply: Sender<Result<Vec<SweepIndexRow>, HmcmError>>,
+    },
+    /// Lease record upsert by lease_id (agent lease port).
+    LeaseUpsert {
+        row: LeaseRecordRow,
+        reply: Sender<Result<(), HmcmError>>,
+    },
+    /// Lease record delete by lease_id.
+    LeaseDelete {
+        lease_id: String,
+        reply: Sender<Result<(), HmcmError>>,
+    },
+    /// All lease records (agent startup load).
+    LeaseLoadAll {
+        reply: Sender<Result<Vec<LeaseRecordRow>, HmcmError>>,
+    },
+    /// Lease records with expires_at <= `before` (sweeper query).
+    LeaseExpiring {
+        before_ms: i64,
+        reply: Sender<Result<Vec<LeaseRecordRow>, HmcmError>>,
     },
     /// Graceful shutdown.
     Shutdown,
@@ -139,6 +170,34 @@ impl Store {
                             let r = upsert_decision(db.conn_mut(), &row);
                             let _ = reply.send(r);
                         }
+                        StoreCmd::SweepReplace { root, rows, reply } => {
+                            let r = sweep_replace(db.conn_mut(), &root, &rows);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::SweepSnapshot { root, reply } => {
+                            let r = sweep_snapshot(db.conn(), &root);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::LeaseUpsert { row, reply } => {
+                            let r = lease_upsert(db.conn_mut(), &row);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::LeaseDelete { lease_id, reply } => {
+                            let r = db
+                                .conn_mut()
+                                .execute("DELETE FROM lease_records WHERE lease_id=?1", [lease_id])
+                                .map(|_| ())
+                                .map_err(|e| HmcmError::Internal(format!("lease delete: {e}")));
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::LeaseLoadAll { reply } => {
+                            let r = lease_query(db.conn(), None);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::LeaseExpiring { before_ms, reply } => {
+                            let r = lease_query(db.conn(), Some(before_ms));
+                            let _ = reply.send(r);
+                        }
                         StoreCmd::Shutdown => break,
                     }
                     if ledger.degraded_writes > 0 {
@@ -235,6 +294,60 @@ impl Store {
             .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
+    /// §46: atomically replace the sweep index for `root`.
+    pub fn sweep_replace(&self, root: &std::path::Path, rows: Vec<SweepIndexRow>) -> Result<(), HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::SweepReplace { root: root.to_path_buf(), rows, reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// §46: snapshot the sweep index for `root`.
+    pub fn sweep_snapshot(&self, root: &std::path::Path) -> Result<Vec<SweepIndexRow>, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::SweepSnapshot { root: root.to_path_buf(), reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Upsert a lease record by lease_id.
+    pub fn lease_upsert(&self, row: LeaseRecordRow) -> Result<(), HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::LeaseUpsert { row, reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Delete a lease record by lease_id.
+    pub fn lease_delete(&self, lease_id: &str) -> Result<(), HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::LeaseDelete { lease_id: lease_id.to_string(), reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// All persisted lease records.
+    pub fn lease_load_all(&self) -> Result<Vec<LeaseRecordRow>, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::LeaseLoadAll { reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Lease records expiring at or before `before_ms` (sweeper query).
+    pub fn lease_expiring_before(&self, before_ms: i64) -> Result<Vec<LeaseRecordRow>, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::LeaseExpiring { before_ms, reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
     /// Current ledger health (read-side; may lag one record).
     pub fn health(&self) -> LedgerHealth {
         *self.health.lock().unwrap()
@@ -273,4 +386,93 @@ fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(
         ],
     )?;
     Ok(())
+}
+
+fn sweep_replace(
+    conn: &mut rusqlite::Connection,
+    root: &std::path::Path,
+    rows: &[SweepIndexRow],
+) -> Result<(), HmcmError> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM sweep_index WHERE root=?1", [root.to_string_lossy().as_ref()])?;
+    {
+        let mut st = tx.prepare(
+            "INSERT INTO sweep_index (root, dev, ino, file_id, path, kind,
+                                      size_bytes, mtime_ns, nlink, fs_flags)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        )?;
+        for r in rows {
+            st.execute(rusqlite::params![
+                root.to_string_lossy().as_ref(),
+                r.dev as i64, r.ino as i64, r.file_id as i64,
+                r.path.to_string_lossy().as_ref(), r.kind,
+                r.size_bytes as i64, r.mtime_ns, r.nlink as i64, r.fs_flags as i64,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn sweep_snapshot(
+    conn: &rusqlite::Connection,
+    root: &std::path::Path,
+) -> Result<Vec<SweepIndexRow>, HmcmError> {
+    let mut st = conn.prepare(
+        "SELECT root, dev, ino, file_id, path, kind, size_bytes, mtime_ns, nlink, fs_flags
+         FROM sweep_index WHERE root=?1",
+    )?;
+    let rows = st
+        .query_map([root.to_string_lossy().as_ref()], |r| {
+            Ok(SweepIndexRow {
+                root: PathBuf::from(r.get::<_, String>(0)?),
+                dev: r.get::<_, i64>(1)? as u64,
+                ino: r.get::<_, i64>(2)? as u64,
+                file_id: r.get::<_, i64>(3)? as u64,
+                path: PathBuf::from(r.get::<_, String>(4)?),
+                kind: r.get(5)?,
+                size_bytes: r.get::<_, i64>(6)? as u64,
+                mtime_ns: r.get(7)?,
+                nlink: r.get::<_, i64>(8)? as u32,
+                fs_flags: r.get::<_, i64>(9)? as u32,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn lease_upsert(conn: &mut rusqlite::Connection, r: &LeaseRecordRow) -> Result<(), HmcmError> {
+    conn.execute(
+        "INSERT INTO lease_records (lease_id, payload, expires_at) VALUES (?1,?2,?3)
+         ON CONFLICT(lease_id) DO UPDATE SET payload=excluded.payload, expires_at=excluded.expires_at",
+        rusqlite::params![r.lease_id, r.payload, r.expires_at.as_millis()],
+    )?;
+    Ok(())
+}
+
+fn lease_query(
+    conn: &rusqlite::Connection,
+    before_ms: Option<i64>,
+) -> Result<Vec<LeaseRecordRow>, HmcmError> {
+    let (sql, params): (&str, Vec<rusqlite::types::Value>) = match before_ms {
+        Some(b) => (
+            "SELECT lease_id, payload, expires_at FROM lease_records WHERE expires_at <= ?1",
+            vec![b.into()],
+        ),
+        None => (
+            "SELECT lease_id, payload, expires_at FROM lease_records",
+            vec![],
+        ),
+    };
+    let mut st = conn.prepare(sql)?;
+    let rows = st
+        .query_map(rusqlite::params_from_iter(params), |r| {
+            Ok(LeaseRecordRow {
+                lease_id: r.get(0)?,
+                payload: r.get(1)?,
+                expires_at: hmcm_core::clock::Timestamp(r.get::<_, i64>(2)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }

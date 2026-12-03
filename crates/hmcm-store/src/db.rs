@@ -35,6 +35,7 @@ impl Db {
                 "decisions", "review_verdicts", "review_requests", "quarantine_entries",
                 "leases", "agent_sessions", "clean_ops", "regret_events",
                 "category_stats", "plans", "candidates", "meta",
+                "sweep_index", "lease_records",
             ] {
                 let _ = conn.execute(&format!("DROP TABLE IF EXISTS {t}"), []);
             }

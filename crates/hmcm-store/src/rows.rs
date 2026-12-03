@@ -139,3 +139,26 @@ pub fn qentry_to_row_json(e: &QuarantineEntry) -> (String, String, String, Strin
 pub fn qstate_from_str(s: &str) -> QState {
     serde_json::from_str(&format!("\"{}\"", s.trim_matches('"'))).unwrap_or(QState::Unknown)
 }
+
+/// sweep_index row — §46 (dev,ino,file_id) → path+attrs per root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepIndexRow {
+    pub root: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub file_id: u64,
+    pub path: PathBuf,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+    pub nlink: u32,
+    pub fs_flags: u32,
+}
+
+/// lease_records row — opaque JSON payload + indexed expiry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRecordRow {
+    pub lease_id: String,
+    pub payload: String,
+    pub expires_at: Timestamp,
+}

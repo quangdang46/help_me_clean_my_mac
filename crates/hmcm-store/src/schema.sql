@@ -105,3 +105,30 @@ CREATE TABLE IF NOT EXISTS plans (
   policy_version TEXT NOT NULL, fingerprint TEXT NOT NULL,
   item_count INTEGER NOT NULL, total_bytes INTEGER NOT NULL
 );
+
+-- §46 reconciliation sweep index: (dev,ino,file_id) → path+attrs per root.
+-- Rebuildable derived state; one full walk repopulates after loss.
+CREATE TABLE IF NOT EXISTS sweep_index (
+  root TEXT NOT NULL,
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  file_id INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  nlink INTEGER NOT NULL,
+  fs_flags INTEGER NOT NULL,
+  PRIMARY KEY (root, dev, ino, file_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sweep_root ON sweep_index(root);
+
+-- Agent lease records (opaque JSON payload — richer than the spec `leases`
+-- view; payload preserves generation/state/state_changed_wall fields the
+-- agent lease manager needs). expires_at column is indexed for the sweeper.
+CREATE TABLE IF NOT EXISTS lease_records (
+  lease_id TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lease_records_exp ON lease_records(expires_at);

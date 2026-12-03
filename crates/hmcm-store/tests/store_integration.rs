@@ -313,3 +313,98 @@ fn db_quick_check_rebuilds_on_corruption() {
 fn ledger_health_starts_ok() {
     assert_eq!(LedgerHealth::Ok, LedgerHealth::Ok);
 }
+
+// ---------- §46 sweep index + lease records (store API extensions) ----------
+
+use hmcm_store::rows::{LeaseRecordRow, SweepIndexRow};
+use hmcm_core::clock::Timestamp;
+
+fn sweep_row(root: &Path, dev: u64, ino: u64, path: &str) -> SweepIndexRow {
+    SweepIndexRow {
+        root: root.to_path_buf(),
+        dev, ino, file_id: ino * 10,
+        path: PathBuf::from(path),
+        kind: "file".into(),
+        size_bytes: 42,
+        mtime_ns: 1_700_000_000_000_000_000,
+        nlink: 1,
+        fs_flags: 0,
+    }
+}
+
+#[test]
+fn sweep_index_replace_snapshot_and_root_isolation() {
+    let d = tmpdir();
+    let c = clock();
+    let (store, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let root_a = Path::new("/root/a");
+    let root_b = Path::new("/root/b");
+
+    store.sweep_replace(root_a, vec![
+        sweep_row(root_a, 1, 100, "/root/a/f1"),
+        sweep_row(root_a, 1, 101, "/root/a/f2"),
+    ]).unwrap();
+    store.sweep_replace(root_b, vec![
+        sweep_row(root_b, 2, 200, "/root/b/g1"),
+    ]).unwrap();
+
+    let a = store.sweep_snapshot(root_a).unwrap();
+    assert_eq!(a.len(), 2);
+    assert!(a.iter().all(|r| r.root == root_a));
+    let b = store.sweep_snapshot(root_b).unwrap();
+    assert_eq!(b.len(), 1);
+
+    // replace is delete+insert per root: shrink root_a to one row
+    store.sweep_replace(root_a, vec![sweep_row(root_a, 1, 100, "/root/a/f1")]).unwrap();
+    let a2 = store.sweep_snapshot(root_a).unwrap();
+    assert_eq!(a2.len(), 1);
+    // root_b untouched
+    assert_eq!(store.sweep_snapshot(root_b).unwrap().len(), 1);
+    store.shutdown();
+
+    // durability: reopen store, snapshot survives (sqlite persisted)
+    let (store2, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    assert_eq!(store2.sweep_snapshot(root_a).unwrap().len(), 1);
+    assert_eq!(store2.sweep_snapshot(root_b).unwrap().len(), 1);
+    store2.shutdown();
+}
+
+#[test]
+fn lease_records_upsert_delete_load_expiring() {
+    let d = tmpdir();
+    let c = clock();
+    let (store, _) = Store::open(&d.path().to_path_buf(), c.clone()).unwrap();
+
+    let mk = |id: &str, exp_ms: i64| LeaseRecordRow {
+        lease_id: id.into(),
+        payload: format!("{{\"lease_id\":\"{id}\"}}"),
+        expires_at: Timestamp(exp_ms),
+    };
+    let now = c.wall().as_millis();
+    store.lease_upsert(mk("L1", now + 60_000)).unwrap();
+    store.lease_upsert(mk("L2", now - 1)).unwrap();       // already expired
+    store.lease_upsert(mk("L3", now + 3_600_000)).unwrap();
+
+    // upsert same id replaces
+    store.lease_upsert(LeaseRecordRow {
+        lease_id: "L1".into(), payload: "{\"v\":2}".into(), expires_at: Timestamp(now + 120_000),
+    }).unwrap();
+
+    let all = store.lease_load_all().unwrap();
+    assert_eq!(all.len(), 3);
+    let l1 = all.iter().find(|r| r.lease_id == "L1").unwrap();
+    assert_eq!(l1.payload, "{\"v\":2}");
+
+    let exp = store.lease_expiring_before(now).unwrap();
+    assert_eq!(exp.len(), 1);
+    assert_eq!(exp[0].lease_id, "L2");
+
+    store.lease_delete("L2").unwrap();
+    assert_eq!(store.lease_load_all().unwrap().len(), 2);
+    store.shutdown();
+
+    // survives reopen
+    let (store2, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    assert_eq!(store2.lease_load_all().unwrap().len(), 2);
+    store2.shutdown();
+}
