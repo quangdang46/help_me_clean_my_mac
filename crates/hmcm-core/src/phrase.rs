@@ -29,10 +29,26 @@ pub fn basis_ok(basis: &str) -> bool {
         return false;
     }
     let lower = b.to_lowercase();
-    if BANNED_PHRASES.iter().any(|p| lower.contains(p)) {
+    if contains_banned_phrase(&lower) {
         return false;
     }
     has_concrete_evidence(b)
+}
+
+/// Banned phrases match on WORD BOUNDARIES only — bases embed real
+/// paths, and a filename like `parserSeemsToBeTSESLint.js` lowercases to
+/// a string containing "seems". Substring matching false-positives on
+/// path content; the gate targets hedging prose, not filenames.
+fn contains_banned_phrase(lower: &str) -> bool {
+    BANNED_PHRASES.iter().any(|p| {
+        lower.match_indices(p).any(|(i, _)| {
+            let bounded = |c: Option<char>| {
+                c.map_or(true, |c| !c.is_ascii_alphanumeric())
+            };
+            bounded(lower[..i].chars().next_back())
+                && bounded(lower[i + p.len()..].chars().next())
+        })
+    })
 }
 
 fn has_concrete_evidence(b: &str) -> bool {
@@ -84,6 +100,20 @@ mod tests {
         assert!(!basis_ok("probably old"));
         assert!(!basis_ok("looks unused"));
         assert!(!basis_ok("short"));
+    }
+
+    #[test]
+    fn path_with_banned_substring_still_passes() {
+        // parserSeemsToBeTSESLint.js lowercases to a string containing
+        // "seems" — word-boundary matching must not flag the path.
+        assert!(basis_ok(
+            "UNKNOWN: /Users/x/proj/parserSeemsToBeTSESLint.js unidentified (certainty unclear, 312B, category unknown) — insufficient evidence, stays in place"
+        ));
+        // …but real hedging prose is still banned.
+        assert!(!basis_ok(
+            "UNKNOWN: /Users/x/f.js seems unused — insufficient evidence"
+        ));
+        assert!(!basis_ok("it probably is safe to remove /Users/x/f.js"));
     }
 
     #[test]
