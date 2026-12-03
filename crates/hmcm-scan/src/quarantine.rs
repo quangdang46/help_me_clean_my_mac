@@ -189,7 +189,8 @@ pub fn filesystem_move_capable(fs: &FsFacts) -> bool {
     // 7. headroom: volume must keep `volume_reserve_bytes` AFTER the move
     //    (H10-consistent: avail - reserve >= size; §8.3 quarantine defers
     //    under pressure — it is NEVER emergency reclaim).
-    if fs.volume_headroom_bytes
+    if fs
+        .volume_headroom_bytes
         .saturating_sub(fs.estimated_move_bytes)
         < fs.volume_reserve_bytes
     {
@@ -302,22 +303,70 @@ mod tests {
     fn filesystem_half_truth_table() {
         // each single-fault FsFacts must fail filesystem_move_capable
         let cases: Vec<(&str, Box<dyn Fn(&mut FsFacts)>)> = vec![
-            ("fstype", Box::new(|f: &mut FsFacts| f.src_fstype = "smbfs".into())),
-            ("cross-volume", Box::new(|f: &mut FsFacts| f.qroot_volume = vol("vol-b"))),
-            ("readonly", Box::new(|f: &mut FsFacts| f.src_read_only = true)),
-            ("qroot-not-writable", Box::new(|f: &mut FsFacts| f.qroot_writable = false)),
-            ("qroot-not-euid", Box::new(|f: &mut FsFacts| f.qroot_owner_is_euid = false)),
-            ("qroot-mode", Box::new(|f: &mut FsFacts| f.qroot_mode_is_0700 = false)),
-            ("qroot-parent", Box::new(|f: &mut FsFacts| f.qroot_parent_unsafe = true)),
-            ("qroot-symlink", Box::new(|f: &mut FsFacts| f.qroot_has_symlink_components = true)),
-            ("dataless", Box::new(|f: &mut FsFacts| f.src_fs_flags |= FsFlags::SF_DATALESS)),
-            ("immutable", Box::new(|f: &mut FsFacts| f.src_fs_flags |= FsFlags::UF_IMMUTABLE)),
-            ("over-cycle-cap", Box::new(|f: &mut FsFacts| f.estimated_move_bytes = 100 << 30)),
-            ("too-deep", Box::new(|f: &mut FsFacts| f.src_path_depth = MAX_MOVE_PATH_DEPTH + 1)),
-            ("name-too-long", Box::new(|f: &mut FsFacts| f.src_name_len_bytes = MAX_MOVE_NAME_BYTES + 1)),
-            ("headroom", Box::new(|f: &mut FsFacts| f.volume_headroom_bytes = 5 << 30)),
-            ("no-plan-dir", Box::new(|f: &mut FsFacts| f.plan_dir_creatable = false)),
-            ("rename-probe-fail", Box::new(|f: &mut FsFacts| f.rename_probe_ok = false)),
+            (
+                "fstype",
+                Box::new(|f: &mut FsFacts| f.src_fstype = "smbfs".into()),
+            ),
+            (
+                "cross-volume",
+                Box::new(|f: &mut FsFacts| f.qroot_volume = vol("vol-b")),
+            ),
+            (
+                "readonly",
+                Box::new(|f: &mut FsFacts| f.src_read_only = true),
+            ),
+            (
+                "qroot-not-writable",
+                Box::new(|f: &mut FsFacts| f.qroot_writable = false),
+            ),
+            (
+                "qroot-not-euid",
+                Box::new(|f: &mut FsFacts| f.qroot_owner_is_euid = false),
+            ),
+            (
+                "qroot-mode",
+                Box::new(|f: &mut FsFacts| f.qroot_mode_is_0700 = false),
+            ),
+            (
+                "qroot-parent",
+                Box::new(|f: &mut FsFacts| f.qroot_parent_unsafe = true),
+            ),
+            (
+                "qroot-symlink",
+                Box::new(|f: &mut FsFacts| f.qroot_has_symlink_components = true),
+            ),
+            (
+                "dataless",
+                Box::new(|f: &mut FsFacts| f.src_fs_flags |= FsFlags::SF_DATALESS),
+            ),
+            (
+                "immutable",
+                Box::new(|f: &mut FsFacts| f.src_fs_flags |= FsFlags::UF_IMMUTABLE),
+            ),
+            (
+                "over-cycle-cap",
+                Box::new(|f: &mut FsFacts| f.estimated_move_bytes = 100 << 30),
+            ),
+            (
+                "too-deep",
+                Box::new(|f: &mut FsFacts| f.src_path_depth = MAX_MOVE_PATH_DEPTH + 1),
+            ),
+            (
+                "name-too-long",
+                Box::new(|f: &mut FsFacts| f.src_name_len_bytes = MAX_MOVE_NAME_BYTES + 1),
+            ),
+            (
+                "headroom",
+                Box::new(|f: &mut FsFacts| f.volume_headroom_bytes = 5 << 30),
+            ),
+            (
+                "no-plan-dir",
+                Box::new(|f: &mut FsFacts| f.plan_dir_creatable = false),
+            ),
+            (
+                "rename-probe-fail",
+                Box::new(|f: &mut FsFacts| f.rename_probe_ok = false),
+            ),
         ];
         for (name, mutate) in cases {
             let mut f = ok_fs();
@@ -336,12 +385,30 @@ mod tests {
     #[test]
     fn operational_half_truth_table() {
         let cases: Vec<(&str, Box<dyn Fn(&mut OpsFacts)>)> = vec![
-            ("observe-mode", Box::new(|o: &mut OpsFacts| o.mode_allows_mutation = false)),
-            ("coverage-degraded", Box::new(|o: &mut OpsFacts| o.coverage_clean_for_safe = false)),
-            ("active-lease", Box::new(|o: &mut OpsFacts| o.active_lease = true)),
-            ("process-inside", Box::new(|o: &mut OpsFacts| o.process_inside = true)),
-            ("class-not-tolerant", Box::new(|o: &mut OpsFacts| o.class_move_tolerant = false)),
-            ("plan-referenced", Box::new(|o: &mut OpsFacts| o.plan_referenced = true)),
+            (
+                "observe-mode",
+                Box::new(|o: &mut OpsFacts| o.mode_allows_mutation = false),
+            ),
+            (
+                "coverage-degraded",
+                Box::new(|o: &mut OpsFacts| o.coverage_clean_for_safe = false),
+            ),
+            (
+                "active-lease",
+                Box::new(|o: &mut OpsFacts| o.active_lease = true),
+            ),
+            (
+                "process-inside",
+                Box::new(|o: &mut OpsFacts| o.process_inside = true),
+            ),
+            (
+                "class-not-tolerant",
+                Box::new(|o: &mut OpsFacts| o.class_move_tolerant = false),
+            ),
+            (
+                "plan-referenced",
+                Box::new(|o: &mut OpsFacts| o.plan_referenced = true),
+            ),
         ];
         for (name, mutate) in cases {
             let mut o = ok_ops();

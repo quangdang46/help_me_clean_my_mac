@@ -156,7 +156,9 @@ fn git_text(dir: &Path, args: &[&str], timeout: Duration) -> Result<Option<Strin
     if !out.status.success() {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string()))
+    Ok(Some(
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string(),
+    ))
 }
 
 /// Run `git -C <dir> <args>` returning RAW stdout bytes (for `-z` output).
@@ -255,8 +257,7 @@ pub fn parse_worktree_list_z(bytes: &[u8]) -> Vec<WorktreeEntry> {
             }
             "prunable" => {
                 if let Some(e) = cur.as_mut() {
-                    e.prunable_reason =
-                        Some(String::from_utf8_lossy(val).into_owned());
+                    e.prunable_reason = Some(String::from_utf8_lossy(val).into_owned());
                 }
             }
             _ => {}
@@ -278,10 +279,7 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
         GIT_TIMEOUT,
     )?
     .ok_or_else(|| {
-        HmcmError::Internal(format!(
-            "git worktree list failed for {}",
-            repo.display()
-        ))
+        HmcmError::Internal(format!("git worktree list failed for {}", repo.display()))
     })?;
     Ok(parse_worktree_list_z(&bytes))
 }
@@ -521,10 +519,7 @@ fn unquote_git_path(s: &str) -> String {
                 c @ b'0'..=b'7' => {
                     let mut val = (c - b'0') as u32;
                     let mut n = 1;
-                    while n < 3
-                        && i + 1 < inner.len()
-                        && (b'0'..=b'7').contains(&inner[i + 1])
-                    {
+                    while n < 3 && i + 1 < inner.len() && (b'0'..=b'7').contains(&inner[i + 1]) {
                         i += 1;
                         val = val * 8 + (inner[i] - b'0') as u32;
                         n += 1;
@@ -619,11 +614,7 @@ impl WorktreeCollector {
     /// paths by canonical equality. `Err(NotFound)` when the path is not
     /// a registered worktree of `repo` — callers must never mistake that
     /// for "clean".
-    pub fn collect_worktree(
-        &self,
-        repo: &Path,
-        worktree: &Path,
-    ) -> Result<WorktreeEvidence> {
+    pub fn collect_worktree(&self, repo: &Path, worktree: &Path) -> Result<WorktreeEvidence> {
         let entries = list_worktrees(repo)?;
         let want = canon_lenient(worktree);
         let entry = entries
@@ -768,10 +759,9 @@ impl WorktreeCollector {
 
         // ---- submodules: populated submodules veto ALL auto-ops
         // (§10.2/§23.7). `submodule status` is read-only, no network.
-        if let Some(subs) =
-            git_text(wt, &["submodule", "status", "--recursive"], self.timeout)
-                .ok()
-                .flatten()
+        if let Some(subs) = git_text(wt, &["submodule", "status", "--recursive"], self.timeout)
+            .ok()
+            .flatten()
         {
             git.has_submodules = !subs.trim().is_empty();
             if git.has_submodules {
@@ -836,7 +826,12 @@ impl WorktreeCollector {
             Some(s) => Some(s),
             None => git_text(
                 wt,
-                &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-dir",
+                    "--git-common-dir",
+                ],
                 self.timeout,
             )
             .ok()
@@ -926,10 +921,9 @@ impl WorktreeCollector {
         .flatten();
 
         // 2. tree equality (squash-merge landing identical content)
-        let head_tree =
-            git_text(wt, &["rev-parse", "--verify", "HEAD^{tree}"], self.timeout)
-                .ok()
-                .flatten();
+        let head_tree = git_text(wt, &["rev-parse", "--verify", "HEAD^{tree}"], self.timeout)
+            .ok()
+            .flatten();
         if let (Some(h), Some(m)) = (&head_tree, &main_tree) {
             if h == m {
                 return Some(true);
@@ -1125,7 +1119,10 @@ mod tests {
         assert_eq!(ev[0].path, canon(&fx.repo));
         assert!(ev[0].branch.as_deref().unwrap().contains("main"));
         // linked worktree
-        let e1 = ev.iter().find(|e| e.path == canon(&wt)).expect("wt1 evidence");
+        let e1 = ev
+            .iter()
+            .find(|e| e.path == canon(&wt))
+            .expect("wt1 evidence");
         assert!(e1.git.is_worktree);
         assert!(!e1.bare);
         assert!(e1.branch.as_deref().unwrap().contains("feature"));
@@ -1154,7 +1151,8 @@ mod tests {
     fn ignored_non_regenerable_env_veto() {
         let fx = fixture();
         // .env ignored → IgnoredNonRegenerable (edge case #37)
-        fx.commit_file(".gitignore", ".env\nsecrets/\n", "ignore env").unwrap();
+        fx.commit_file(".gitignore", ".env\nsecrets/\n", "ignore env")
+            .unwrap();
         let wt = fx.add_worktree("wt3", Some("envbr")).unwrap();
         std::fs::write(wt.join(".env"), "TOKEN=1").unwrap();
         std::fs::create_dir_all(wt.join("secrets")).unwrap();
@@ -1173,7 +1171,8 @@ mod tests {
     #[test]
     fn ignored_regenerable_passes() {
         let fx = fixture();
-        fx.commit_file(".gitignore", "target/\n", "ignore target").unwrap();
+        fx.commit_file(".gitignore", "target/\n", "ignore target")
+            .unwrap();
         let wt = fx.add_worktree("wt4", Some("tgtbr")).unwrap();
         std::fs::create_dir_all(wt.join("target")).unwrap();
         std::fs::write(wt.join("target/out.o"), "x").unwrap();

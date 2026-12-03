@@ -25,7 +25,11 @@ impl GitFixture {
         std::fs::write(repo.join("README.md"), "fixture\n")?;
         git(&repo, &["add", "-A"])?;
         git(&repo, &["commit", "-m", "init"])?;
-        Ok(GitFixture { root: tmp.path().to_path_buf(), repo, _tmp: tmp })
+        Ok(GitFixture {
+            root: tmp.path().to_path_buf(),
+            repo,
+            _tmp: tmp,
+        })
     }
 
     /// Write a file and commit it; returns commit count via `rev-list`.
@@ -65,13 +69,21 @@ impl GitFixture {
         let repo = tmp.path().join("bare.git");
         std::fs::create_dir_all(&repo)?;
         git(tmp.path(), &["init", "--bare", "bare.git"])?;
-        Ok(GitFixture { root: tmp.path().to_path_buf(), repo, _tmp: tmp })
+        Ok(GitFixture {
+            root: tmp.path().to_path_buf(),
+            repo,
+            _tmp: tmp,
+        })
     }
 
     /// `git worktree add <path> [-b <branch>]` — real worktree for E7 tests.
     pub fn add_worktree(&self, name: &str, branch: Option<&str>) -> Result<PathBuf, HmcmError> {
         let wt = self.root.join(name);
-        let mut args = vec!["worktree".to_string(), "add".to_string(), wt.to_string_lossy().into_owned()];
+        let mut args = vec![
+            "worktree".to_string(),
+            "add".to_string(),
+            wt.to_string_lossy().into_owned(),
+        ];
         if let Some(b) = branch {
             args.push("-b".into());
             args.push(b.to_string());

@@ -73,12 +73,14 @@ impl PathFingerprint {
                     EntryKind::Other => EntryKind::Other,
                 },
             }),
-            size_bytes: meta
-                .logical_allfork_bytes
-                .max(meta.logical_data_bytes),
+            size_bytes: meta.logical_allfork_bytes.max(meta.logical_data_bytes),
             mtime_ns: meta.mtime_ns,
             ctime_ns: meta.ctime_ns,
-            link_id: if meta.file_id != 0 { Some(meta.file_id) } else { None },
+            link_id: if meta.file_id != 0 {
+                Some(meta.file_id)
+            } else {
+                None
+            },
             computed_at: now,
         }
     }

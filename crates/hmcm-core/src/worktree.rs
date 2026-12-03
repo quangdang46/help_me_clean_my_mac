@@ -93,9 +93,6 @@ impl WorktreeEvidence {
     /// Hard vetoes that forbid ALL auto-ops regardless of state
     /// (spec §23.7: has_submodules → excluded from ALL auto-ops).
     pub fn has_absolute_veto(&self) -> bool {
-        self.git.has_submodules
-            || self.bare
-            || self.git.in_progress_op.is_some()
-            || self.locked
+        self.git.has_submodules || self.bare || self.git.in_progress_op.is_some() || self.locked
     }
 }

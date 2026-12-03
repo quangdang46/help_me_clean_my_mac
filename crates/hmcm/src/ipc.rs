@@ -252,8 +252,8 @@ pub fn event(v: u32, name: &str, fields: Value) -> Value {
 /// Serialize `msg` and prepend the u32_be length. Enforces the 1-byte..
 /// 1 MiB payload window.
 pub fn encode_frame(msg: &Value) -> Result<Vec<u8>, IpcError> {
-    let payload = serde_json::to_vec(msg)
-        .map_err(|e| IpcError::Frame(format!("ipc json encode: {e}")))?;
+    let payload =
+        serde_json::to_vec(msg).map_err(|e| IpcError::Frame(format!("ipc json encode: {e}")))?;
     if payload.is_empty() || payload.len() > MAX_FRAME_PAYLOAD {
         return Err(IpcError::Frame(format!(
             "ipc frame payload {} bytes outside 1..={MAX_FRAME_PAYLOAD}",
@@ -305,10 +305,9 @@ pub fn decode_frame(buf: &[u8]) -> Result<(Value, usize), FrameError> {
         return Err(FrameError::Incomplete);
     }
     let payload = &buf[LEN_PREFIX..total];
-    let text = std::str::from_utf8(payload)
-        .map_err(|e| FrameError::BadPayload(format!("utf8: {e}")))?;
-    let v: Value =
-        serde_json::from_str(text).map_err(|e| FrameError::BadPayload(e.to_string()))?;
+    let text =
+        std::str::from_utf8(payload).map_err(|e| FrameError::BadPayload(format!("utf8: {e}")))?;
+    let v: Value = serde_json::from_str(text).map_err(|e| FrameError::BadPayload(e.to_string()))?;
     Ok((v, total))
 }
 
@@ -337,18 +336,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Value>
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(IpcError::Transport(e)),
     }
-    let text = std::str::from_utf8(&payload)
-        .map_err(|e| IpcError::Frame(format!("frame utf8: {e}")))?;
-    let v: Value = serde_json::from_str(text)
-        .map_err(|e| IpcError::Frame(format!("frame json: {e}")))?;
+    let text =
+        std::str::from_utf8(&payload).map_err(|e| IpcError::Frame(format!("frame utf8: {e}")))?;
+    let v: Value =
+        serde_json::from_str(text).map_err(|e| IpcError::Frame(format!("frame json: {e}")))?;
     Ok(Some(v))
 }
 
 /// Async frame writer: `write_all` loops internally on partial writes.
-pub async fn write_frame<W: AsyncWrite + Unpin>(
-    w: &mut W,
-    msg: &Value,
-) -> Result<(), IpcError> {
+pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &Value) -> Result<(), IpcError> {
     let bytes = encode_frame(msg)?;
     w.write_all(&bytes).await.map_err(IpcError::Transport)
 }
@@ -387,11 +383,7 @@ pub fn peer_cred(stream: &tokio::net::UnixStream) -> io::Result<PeerCred> {
         return Err(io::Error::last_os_error());
     }
     let pid = local_peer_pid(fd).unwrap_or(0);
-    Ok(PeerCred {
-        uid,
-        gid,
-        pid,
-    })
+    Ok(PeerCred { uid, gid, pid })
 }
 
 /// `getsockopt(SOL_LOCAL, LOCAL_PEERPID)` — best-effort audit field.
@@ -744,9 +736,10 @@ fn push_frame(out_tx: &mpsc::Sender<Vec<u8>>, msg: &Value) -> Result<(), IpcErro
                 "client outbound queue full (backpressure disconnect)",
             )))
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => Err(IpcError::Transport(
-            io::Error::new(io::ErrorKind::BrokenPipe, "client writer gone"),
-        )),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(IpcError::Transport(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "client writer gone",
+        ))),
     }
 }
 
@@ -799,12 +792,12 @@ impl IpcClient {
         let id = uuid::Uuid::now_v7().to_string();
         let req = request(v, Some(&id), cmd, args);
         write_frame(&mut stream, &req).await?;
-        let reply = read_frame(&mut stream)
-            .await?
-            .ok_or_else(|| IpcError::Transport(io::Error::new(
+        let reply = read_frame(&mut stream).await?.ok_or_else(|| {
+            IpcError::Transport(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "daemon closed connection without reply",
-            )))?;
+            ))
+        })?;
         parse_reply(&reply, &id)
     }
 
@@ -890,10 +883,7 @@ mod tests {
         ));
         // length > 1MiB
         let big = (MAX_FRAME_PAYLOAD as u32 + 1).to_be_bytes();
-        assert!(matches!(
-            decode_frame(&big),
-            Err(FrameError::BadLength(_))
-        ));
+        assert!(matches!(decode_frame(&big), Err(FrameError::BadLength(_))));
         // encode rejects oversize payload
         let huge = json!({"pad": "x".repeat(MAX_FRAME_PAYLOAD)});
         assert!(encode_frame(&huge).is_err());
@@ -979,11 +969,7 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let events = EventBus::new();
-        let srv = tokio::spawn(serve_forever(
-            listener,
-            Arc::new(Stub),
-            events.clone(),
-        ));
+        let srv = tokio::spawn(serve_forever(listener, Arc::new(Stub), events.clone()));
         // let listener settle
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 

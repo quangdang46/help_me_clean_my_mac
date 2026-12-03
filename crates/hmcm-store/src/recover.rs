@@ -96,15 +96,15 @@ pub fn reconcile_journal(
     }
 
     for (id, recs) in groups {
-        let has_commit = recs.iter().any(|r| {
-            matches!(r.kind.as_str(), "qcommit" | "commit")
-        });
-        let has_abort = recs.iter().any(|r| {
-            matches!(r.kind.as_str(), "qabort" | "abort")
-        });
-        let intent = recs.iter().find(|r| {
-            matches!(r.kind.as_str(), "qintent" | "intent")
-        });
+        let has_commit = recs
+            .iter()
+            .any(|r| matches!(r.kind.as_str(), "qcommit" | "commit"));
+        let has_abort = recs
+            .iter()
+            .any(|r| matches!(r.kind.as_str(), "qabort" | "abort"));
+        let intent = recs
+            .iter()
+            .find(|r| matches!(r.kind.as_str(), "qintent" | "intent"));
         let Some(intent) = intent else { continue };
         rep.intents_found += 1;
 
@@ -128,7 +128,10 @@ pub fn reconcile_journal(
         } else {
             // fs state decides (spec §8.1)
             let src_exists = original.as_ref().map(|p| probe.exists(p)).unwrap_or(false);
-            let dst_exists = quarantine_path.as_ref().map(|p| probe.exists(p)).unwrap_or(false);
+            let dst_exists = quarantine_path
+                .as_ref()
+                .map(|p| probe.exists(p))
+                .unwrap_or(false);
             match (src_exists, dst_exists, &original, &quarantine_path) {
                 (true, false, _, _) => IntentResolution::Aborted, // not-started → aborted
                 (false, true, _, _) => IntentResolution::MovedUncommitted,
@@ -161,7 +164,9 @@ pub fn has_blocking_recovery(rep: &JournalRecovery) -> bool {
     rep.unresolved.iter().any(|u| {
         matches!(
             u.resolution,
-            IntentResolution::Unknown | IntentResolution::NeitherExists | IntentResolution::MovedUncommitted
+            IntentResolution::Unknown
+                | IntentResolution::NeitherExists
+                | IntentResolution::MovedUncommitted
         )
     })
 }

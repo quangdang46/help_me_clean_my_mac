@@ -59,9 +59,7 @@ pub use toolprune::{
     ToolPruneRunner, VersionGate, PRUNE_TIMEOUT,
 };
 pub use verify::{
-    classify_delta, classify_point, rollup_verdict, schedule_points, resolve_point, Confounders,
+    classify_delta, classify_point, resolve_point, rollup_verdict, schedule_points, Confounders,
     VerificationRecord, VerifyPoint, VerifyVerdict, VERIFY_OFFSETS_MS,
 };
-pub use worker::{
-    ExecEngine, ExecRequest, ExecResult, ExecWorker, OpExecContext,
-};
+pub use worker::{ExecEngine, ExecRequest, ExecResult, ExecWorker, OpExecContext};

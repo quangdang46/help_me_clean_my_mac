@@ -66,10 +66,7 @@ impl FsRolloutSource {
 }
 
 fn is_rollout(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     name.starts_with(ROLLOUT_PREFIX) && name.ends_with(ROLLOUT_SUFFIX)
 }
 
@@ -232,12 +229,7 @@ impl SessionPoller for CodexPoller {
                 skipped_stale += 1;
                 continue;
             }
-            let Some(cwd) = rf
-                .cwd
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-            else {
+            let Some(cwd) = rf.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
                 // No cwd → nothing leaseable; still counts as a live
                 // session signal, so note it rather than drop silently.
                 report.warnings.push(format!(

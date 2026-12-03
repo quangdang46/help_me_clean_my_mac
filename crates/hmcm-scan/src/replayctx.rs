@@ -23,12 +23,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hmcm_core::{
-    Coverage, Lease, Mode, ProcPathRef, ReviewLevel, Timestamp, WorktreeState,
-};
+use hmcm_core::{Coverage, Lease, Mode, ProcPathRef, ReviewLevel, Timestamp, WorktreeState};
 use serde::{Deserialize, Serialize};
 
-use crate::veto::{ClassAssessment, DecisionCtx, PathProbe, PolicyView, StowawayScan, StaticPolicy};
+use crate::veto::{
+    ClassAssessment, DecisionCtx, PathProbe, PolicyView, StaticPolicy, StowawayScan,
+};
 
 /// Deterministic, serializable form of [`StaticPolicy`] (sorted
 /// collections) — the replay-side policy encoding.

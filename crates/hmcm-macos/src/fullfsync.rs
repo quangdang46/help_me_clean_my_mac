@@ -42,14 +42,14 @@ pub fn fullfsync(fd: RawFd) -> Result<()> {
     if ret == 0 {
         return Ok(());
     }
-    let errno = std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(0);
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     if errno == libc::ENOTSUP {
         // Filesystem cannot flush drive cache (e.g. some network/
         // pseudo filesystems). Spec: degrade ONLY telemetry; journal
         // paths treat this as fatal — surfaced, never swallowed.
-        return Err(MacOsError::Unsupported("F_FULLFSYNC (ENOTSUP from filesystem)"));
+        return Err(MacOsError::Unsupported(
+            "F_FULLFSYNC (ENOTSUP from filesystem)",
+        ));
     }
     Err(last_errno("fcntl(F_FULLFSYNC)"))
 }

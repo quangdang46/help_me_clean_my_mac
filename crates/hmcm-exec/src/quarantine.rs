@@ -63,11 +63,7 @@ pub trait QuarantineTxn: Send + Sync {
     /// The impl MUST re-verify the entry manifest before ANY delete
     /// (§52.1: never resume with a stale manifest). `fingerprint` is the
     /// op's scan-time fingerprint for identity cross-check.
-    fn purge_entry(
-        &self,
-        entry_id: &str,
-        fingerprint: &PathFingerprint,
-    ) -> Result<(), HmcmError>;
+    fn purge_entry(&self, entry_id: &str, fingerprint: &PathFingerprint) -> Result<(), HmcmError>;
 }
 
 /// Permissive default for tests / pre-wiring: every check passes, every

@@ -107,7 +107,10 @@ impl PolicyView for StaticPolicy {
         self.enabled_classes.is_empty() || self.enabled_classes.contains(class)
     }
     fn review_for(&self, class: &str) -> ReviewLevel {
-        self.reviews.get(class).copied().unwrap_or(ReviewLevel::None)
+        self.reviews
+            .get(class)
+            .copied()
+            .unwrap_or(ReviewLevel::None)
     }
     fn op_allowed(&self, op_kind: &str) -> bool {
         self.allowed_ops.is_empty() || self.allowed_ops.contains(op_kind)
@@ -230,21 +233,24 @@ pub fn path_outside_admitted_roots(canon: &Path, admitted_roots: &[PathBuf]) -> 
     if admitted_roots.is_empty() {
         return false;
     }
-    !admitted_roots.iter().any(|r| canon == r || canon.starts_with(r))
+    !admitted_roots
+        .iter()
+        .any(|r| canon == r || canon.starts_with(r))
 }
 
 /// Is any ACTIVE lease held on `canon` or an ancestor of `canon`?
 /// `now` is the ctx Timestamp — lease expiry is wall-time by spec §14.2.
 pub fn lease_active_on(canon: &Path, now: Timestamp, leases: &[Lease]) -> bool {
-    leases.iter().any(|l| l.is_active(now) && (canon == l.path || canon.starts_with(&l.path)))
+    leases
+        .iter()
+        .any(|l| l.is_active(now) && (canon == l.path || canon.starts_with(&l.path)))
 }
 
 /// Candidate-local lease refs (EvidenceBundle::leases) — already scoped to
 /// the candidate, so any non-expired/non-released ref is active.
 pub fn lease_refs_active(refs: &[LeaseRef], now: Timestamp) -> bool {
-    refs.iter().any(|r| {
-        !matches!(r.state.as_str(), "expired" | "released") && now <= r.expires_at
-    })
+    refs.iter()
+        .any(|r| !matches!(r.state.as_str(), "expired" | "released") && now <= r.expires_at)
 }
 
 /// TCC denial for this candidate: FDA denied AND the canonical path is
@@ -258,7 +264,9 @@ pub fn tcc_denied(coverage: &Coverage, canon: &Path, gated_roots: &[PathBuf]) ->
     if gated_roots.is_empty() {
         return true;
     }
-    gated_roots.iter().any(|r| canon == r || canon.starts_with(r))
+    gated_roots
+        .iter()
+        .any(|r| canon == r || canon.starts_with(r))
 }
 
 /// Does the open-file index intersect the candidate tree?
@@ -327,8 +335,7 @@ pub fn evaluate_vetoes(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Vec<SkipReas
     }
 
     // 3. SymlinkEscape — canonical path outside admitted roots.
-    if ctx.probe.escapes_admitted_roots || path_outside_admitted_roots(canon, &ctx.admitted_roots)
-    {
+    if ctx.probe.escapes_admitted_roots || path_outside_admitted_roots(canon, &ctx.admitted_roots) {
         v.push(SkipReason::SymlinkEscape);
     }
 
@@ -338,8 +345,7 @@ pub fn evaluate_vetoes(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Vec<SkipReas
     }
 
     // 5. ActiveLease — lease on canon or any ancestor (index + bundle refs).
-    if lease_active_on(canon, ctx.now, &ctx.lease_index)
-        || lease_refs_active(&cand.leases, ctx.now)
+    if lease_active_on(canon, ctx.now, &ctx.lease_index) || lease_refs_active(&cand.leases, ctx.now)
     {
         v.push(SkipReason::ActiveLease);
     }
@@ -416,9 +422,7 @@ pub fn evaluate_vetoes(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Vec<SkipReas
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hmcm_core::{
-        ArtifactCategory, GitEvidence, LeaseKind, ProcessRef,
-    };
+    use hmcm_core::{ArtifactCategory, GitEvidence, LeaseKind, ProcessRef};
     use std::path::PathBuf;
 
     fn ts(ms: i64) -> Timestamp {
@@ -562,10 +566,16 @@ mod tests {
         let c = cand(P);
         let mut x = ctx();
         x.probe.canonical_ok = false;
-        assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::IdentityUnavailable]);
+        assert_eq!(
+            evaluate_vetoes(&c, &x),
+            vec![SkipReason::IdentityUnavailable]
+        );
         x.probe.canonical_ok = true;
         x.probe.identity_available = false;
-        assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::IdentityUnavailable]);
+        assert_eq!(
+            evaluate_vetoes(&c, &x),
+            vec![SkipReason::IdentityUnavailable]
+        );
     }
 
     #[test]
@@ -590,7 +600,10 @@ mod tests {
         let c = cand(P);
         let mut x = ctx();
         x.probe.ancestor_has_protect_marker = true;
-        assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::ContainsProtectedMarker]);
+        assert_eq!(
+            evaluate_vetoes(&c, &x),
+            vec![SkipReason::ContainsProtectedMarker]
+        );
     }
 
     #[test]
@@ -659,7 +672,10 @@ mod tests {
         assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::CoverageDegraded]);
         x.coverage.pids_denied = 0;
         x.coverage.fd_sweep_completed = false;
-        assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::OpenScanIncomplete]);
+        assert_eq!(
+            evaluate_vetoes(&c, &x),
+            vec![SkipReason::OpenScanIncomplete]
+        );
     }
 
     #[test]
@@ -701,7 +717,10 @@ mod tests {
             },
         ];
         let v = evaluate_vetoes(&c, &ctx());
-        assert_eq!(v, vec![SkipReason::ProcessUsing, SkipReason::ExecutableRunning]);
+        assert_eq!(
+            v,
+            vec![SkipReason::ProcessUsing, SkipReason::ExecutableRunning]
+        );
     }
 
     #[test]
@@ -729,7 +748,10 @@ mod tests {
         x.stowaway = StowawayScan::Found;
         assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::SacredStowaway]);
         x.stowaway = StowawayScan::BudgetExhausted;
-        assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::StowawayBudgetExhausted]);
+        assert_eq!(
+            evaluate_vetoes(&c, &x),
+            vec![SkipReason::StowawayBudgetExhausted]
+        );
         x.stowaway = StowawayScan::Clean;
         assert!(evaluate_vetoes(&c, &x).is_empty());
     }
@@ -782,8 +804,16 @@ mod tests {
         // tcc_denied
         let mut cov = clean_coverage();
         cov.tcc.fda = Some(false);
-        assert!(tcc_denied(&cov, Path::new("/u/lib/x"), &[PathBuf::from("/u/lib")]));
-        assert!(!tcc_denied(&cov, Path::new("/u/lib/x"), &[PathBuf::from("/u/doc")]));
+        assert!(tcc_denied(
+            &cov,
+            Path::new("/u/lib/x"),
+            &[PathBuf::from("/u/lib")]
+        ));
+        assert!(!tcc_denied(
+            &cov,
+            Path::new("/u/lib/x"),
+            &[PathBuf::from("/u/doc")]
+        ));
         assert!(tcc_denied(&cov, Path::new("/u/lib/x"), &[]));
         cov.tcc.fda = Some(true);
         assert!(!tcc_denied(&cov, Path::new("/u/lib/x"), &[]));

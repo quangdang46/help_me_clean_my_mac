@@ -151,18 +151,15 @@ pub fn reconcile_quarantine(
         match resolution {
             MatrixResolution::Aborted => {
                 // not-started → mark aborted (index state=failed)
-                index::set_state(
-                    db,
-                    &entry_id,
-                    QState::Failed,
-                    None,
-                    None,
-                )?;
+                index::set_state(db, &entry_id, QState::Failed, None, None)?;
                 let mut p = Map::new();
                 p.insert("entry_id".into(), Value::String(entry_id.clone()));
                 p.insert("seq_ref".into(), Value::from(intent.seq));
                 p.insert("result".into(), Value::String("aborted".into()));
-                p.insert("reason".into(), Value::String("recovery: src intact, dst absent".into()));
+                p.insert(
+                    "reason".into(),
+                    Value::String("recovery: src intact, dst absent".into()),
+                );
                 let _ = audit.journal_authoritative("qabort", p);
             }
             MatrixResolution::MovedUncommitted => {
@@ -173,9 +170,7 @@ pub fn reconcile_quarantine(
                 p.insert("result".into(), Value::String("moved".into()));
                 p.insert("moved_at".into(), Value::from(clock.wall().as_millis()));
                 p.insert("recovered".into(), Value::Bool(true));
-                commit_seq = audit
-                    .journal_authoritative("qcommit", p)
-                    .ok();
+                commit_seq = audit.journal_authoritative("qcommit", p).ok();
                 // reconstruct + index the entry (intent payload carries
                 // the full seed fields — see txn::intent_payload)
                 if let Some(e) = entry_from_intent(intent, commit_seq.unwrap_or(0)) {
@@ -259,12 +254,8 @@ fn entry_from_intent(intent: &JournalRecord, commit_seq: u64) -> Option<Quaranti
         manifest,
         state: QState::Quarantined,
         journal_seqs: vec![intent.seq, commit_seq],
-        quarantined_at: hmcm_core::clock::Timestamp(
-            get_u64("quarantined_at").unwrap_or(0) as i64,
-        ),
-        expires_at: hmcm_core::clock::Timestamp(
-            get_u64("expires_at").unwrap_or(0) as i64,
-        ),
+        quarantined_at: hmcm_core::clock::Timestamp(get_u64("quarantined_at").unwrap_or(0) as i64),
+        expires_at: hmcm_core::clock::Timestamp(get_u64("expires_at").unwrap_or(0) as i64),
         restored_at: None,
         purged_at: None,
     })
@@ -283,14 +274,35 @@ mod tests {
     #[test]
     fn matrix_all_cells() {
         // committed/aborted short-circuit
-        assert_eq!(matrix_resolution(true, true, true, false), MatrixResolution::Committed);
-        assert_eq!(matrix_resolution(false, false, true, false), MatrixResolution::Committed);
-        assert_eq!(matrix_resolution(true, false, false, true), MatrixResolution::AbortedRecorded);
+        assert_eq!(
+            matrix_resolution(true, true, true, false),
+            MatrixResolution::Committed
+        );
+        assert_eq!(
+            matrix_resolution(false, false, true, false),
+            MatrixResolution::Committed
+        );
+        assert_eq!(
+            matrix_resolution(true, false, false, true),
+            MatrixResolution::AbortedRecorded
+        );
         // the four live cells
-        assert_eq!(matrix_resolution(true, false, false, false), MatrixResolution::Aborted);
-        assert_eq!(matrix_resolution(false, true, false, false), MatrixResolution::MovedUncommitted);
-        assert_eq!(matrix_resolution(true, true, false, false), MatrixResolution::Ambiguous);
-        assert_eq!(matrix_resolution(false, false, false, false), MatrixResolution::NeitherExists);
+        assert_eq!(
+            matrix_resolution(true, false, false, false),
+            MatrixResolution::Aborted
+        );
+        assert_eq!(
+            matrix_resolution(false, true, false, false),
+            MatrixResolution::MovedUncommitted
+        );
+        assert_eq!(
+            matrix_resolution(true, true, false, false),
+            MatrixResolution::Ambiguous
+        );
+        assert_eq!(
+            matrix_resolution(false, false, false, false),
+            MatrixResolution::NeitherExists
+        );
     }
 
     #[test]

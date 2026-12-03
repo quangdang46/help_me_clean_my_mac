@@ -192,19 +192,32 @@ impl Store {
 
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        StoreCmd::JournalAuthoritative { kind, payload, reply } => {
+                        StoreCmd::JournalAuthoritative {
+                            kind,
+                            payload,
+                            reply,
+                        } => {
                             let r = journal
                                 .append(&kind, payload, &*clock_w, true)
                                 .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
                             let _ = reply.send(r);
                         }
-                        StoreCmd::JournalTelemetry { kind, payload, reply } => {
+                        StoreCmd::JournalTelemetry {
+                            kind,
+                            payload,
+                            reply,
+                        } => {
                             let r = journal
                                 .append(&kind, payload, &*clock_w, false)
                                 .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
                             let _ = reply.send(r);
                         }
-                        StoreCmd::LedgerAppend { kind, payload, authoritative, reply } => {
+                        StoreCmd::LedgerAppend {
+                            kind,
+                            payload,
+                            authoritative,
+                            reply,
+                        } => {
                             let r = ledger
                                 .append(&kind, payload, &*clock_w, authoritative)
                                 .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
@@ -279,11 +292,9 @@ impl Store {
                         StoreCmd::MetaGet { key, reply } => {
                             let r = db
                                 .conn()
-                                .query_row(
-                                    "SELECT value FROM meta WHERE key=?1",
-                                    [&key],
-                                    |r| r.get::<_, String>(0),
-                                )
+                                .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| {
+                                    r.get::<_, String>(0)
+                                })
                                 .optional()
                                 .map_err(|e| HmcmError::Internal(format!("meta get: {e}")));
                             let _ = reply.send(r);
@@ -397,21 +408,34 @@ impl Store {
     }
 
     /// §46: atomically replace the sweep index for `root`.
-    pub fn sweep_replace(&self, root: &std::path::Path, rows: Vec<SweepIndexRow>) -> Result<(), HmcmError> {
+    pub fn sweep_replace(
+        &self,
+        root: &std::path::Path,
+        rows: Vec<SweepIndexRow>,
+    ) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
         self.tx
-            .send(StoreCmd::SweepReplace { root: root.to_path_buf(), rows, reply: tx })
+            .send(StoreCmd::SweepReplace {
+                root: root.to_path_buf(),
+                rows,
+                reply: tx,
+            })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// §46: snapshot the sweep index for `root`.
     pub fn sweep_snapshot(&self, root: &std::path::Path) -> Result<Vec<SweepIndexRow>, HmcmError> {
         let (tx, rx) = channel();
         self.tx
-            .send(StoreCmd::SweepSnapshot { root: root.to_path_buf(), reply: tx })
+            .send(StoreCmd::SweepSnapshot {
+                root: root.to_path_buf(),
+                reply: tx,
+            })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Upsert a lease record by lease_id.
@@ -420,16 +444,21 @@ impl Store {
         self.tx
             .send(StoreCmd::LeaseUpsert { row, reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Delete a lease record by lease_id.
     pub fn lease_delete(&self, lease_id: &str) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
         self.tx
-            .send(StoreCmd::LeaseDelete { lease_id: lease_id.to_string(), reply: tx })
+            .send(StoreCmd::LeaseDelete {
+                lease_id: lease_id.to_string(),
+                reply: tx,
+            })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// All persisted lease records.
@@ -438,16 +467,21 @@ impl Store {
         self.tx
             .send(StoreCmd::LeaseLoadAll { reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Lease records expiring at or before `before_ms` (sweeper query).
     pub fn lease_expiring_before(&self, before_ms: i64) -> Result<Vec<LeaseRecordRow>, HmcmError> {
         let (tx, rx) = channel();
         self.tx
-            .send(StoreCmd::LeaseExpiring { before_ms, reply: tx })
+            .send(StoreCmd::LeaseExpiring {
+                before_ms,
+                reply: tx,
+            })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Insert or replace a review request by id.
@@ -456,7 +490,8 @@ impl Store {
         self.tx
             .send(StoreCmd::ReviewRequestUpsert { row, reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Transition a review request's status.
@@ -469,25 +504,37 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Fetch one review request (None if absent).
     pub fn review_request_get(&self, id: &str) -> Result<Option<ReviewRequestRow>, HmcmError> {
         let (tx, rx) = channel();
         self.tx
-            .send(StoreCmd::ReviewRequestGet { id: id.to_string(), reply: tx })
+            .send(StoreCmd::ReviewRequestGet {
+                id: id.to_string(),
+                reply: tx,
+            })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Review requests with expires_at <= `before_ms`.
-    pub fn review_requests_expiring(&self, before_ms: i64) -> Result<Vec<ReviewRequestRow>, HmcmError> {
+    pub fn review_requests_expiring(
+        &self,
+        before_ms: i64,
+    ) -> Result<Vec<ReviewRequestRow>, HmcmError> {
         let (tx, rx) = channel();
         self.tx
-            .send(StoreCmd::ReviewRequestsExpiring { before_ms, reply: tx })
+            .send(StoreCmd::ReviewRequestsExpiring {
+                before_ms,
+                reply: tx,
+            })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Insert or replace a reviewer verdict (UNIQUE request_id+reviewer).
@@ -496,11 +543,15 @@ impl Store {
         self.tx
             .send(StoreCmd::ReviewVerdictUpsert { row, reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// All verdicts for one review request.
-    pub fn review_verdicts_for_request(&self, request_id: &str) -> Result<Vec<ReviewVerdictRow>, HmcmError> {
+    pub fn review_verdicts_for_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<ReviewVerdictRow>, HmcmError> {
         let (tx, rx) = channel();
         self.tx
             .send(StoreCmd::ReviewVerdictsForRequest {
@@ -508,16 +559,21 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Read a `meta` KV value (None if absent).
     pub fn meta_get(&self, key: &str) -> Result<Option<String>, HmcmError> {
         let (tx, rx) = channel();
         self.tx
-            .send(StoreCmd::MetaGet { key: key.to_string(), reply: tx })
+            .send(StoreCmd::MetaGet {
+                key: key.to_string(),
+                reply: tx,
+            })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Upsert a `meta` KV value.
@@ -530,7 +586,8 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
     /// Current ledger health (read-side; may lag one record).
@@ -585,7 +642,10 @@ fn sweep_replace(
     rows: &[SweepIndexRow],
 ) -> Result<(), HmcmError> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM sweep_index WHERE root=?1", [root.to_string_lossy().as_ref()])?;
+    tx.execute(
+        "DELETE FROM sweep_index WHERE root=?1",
+        [root.to_string_lossy().as_ref()],
+    )?;
     {
         let mut st = tx.prepare(
             "INSERT INTO sweep_index (root, dev, ino, file_id, path, kind,
@@ -595,9 +655,15 @@ fn sweep_replace(
         for r in rows {
             st.execute(rusqlite::params![
                 root.to_string_lossy().as_ref(),
-                r.dev as i64, r.ino as i64, r.file_id as i64,
-                r.path.to_string_lossy().as_ref(), r.kind,
-                r.size_bytes as i64, r.mtime_ns, r.nlink as i64, r.fs_flags as i64,
+                r.dev as i64,
+                r.ino as i64,
+                r.file_id as i64,
+                r.path.to_string_lossy().as_ref(),
+                r.kind,
+                r.size_bytes as i64,
+                r.mtime_ns,
+                r.nlink as i64,
+                r.fs_flags as i64,
             ])?;
         }
     }

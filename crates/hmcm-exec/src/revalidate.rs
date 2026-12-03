@@ -115,11 +115,7 @@ pub trait L4Hooks: Send + Sync {
 
     /// Worktree ops: git_dirs resolve + state re-check + !locked (E7).
     /// `Ok(())` = still safe to proceed.
-    fn worktree_recheck(
-        &self,
-        _repo: &Path,
-        _worktree: &Path,
-    ) -> Result<(), SkipReason> {
+    fn worktree_recheck(&self, _repo: &Path, _worktree: &Path) -> Result<(), SkipReason> {
         Ok(())
     }
 
@@ -161,12 +157,10 @@ pub trait L4Hooks: Send + Sync {
     /// NEVER `worktree lock` beforehand (§24.2). If git refuses → the
     /// caller aborts+preserves. Concurrency guard = hmcm-internal
     /// meta lock `lock:<canon>` (the impl owns it).
-    fn git_worktree_remove(
-        &self,
-        _repo: &Path,
-        _worktree: &Path,
-    ) -> Result<(), HmcmError> {
-        Err(HmcmError::Unsupported("git worktree remove not wired".into()))
+    fn git_worktree_remove(&self, _repo: &Path, _worktree: &Path) -> Result<(), HmcmError> {
+        Err(HmcmError::Unsupported(
+            "git worktree remove not wired".into(),
+        ))
     }
 
     /// GitWorktreePrune is REPORT_ONLY in v1 (§24.2 v2.2): the daemon lists
@@ -255,9 +249,7 @@ pub fn revalidate_l4(op: &CleanOp, ctx: &L4Context) -> Result<(), SkipReason> {
         CleanOp::DeleteTree { fingerprint, .. }
         | CleanOp::DeleteEmptyDirs { fingerprint, .. }
         | CleanOp::TruncateLog { fingerprint, .. }
-        | CleanOp::QuarantineMove { fingerprint, .. } => {
-            revalidate_path_op(ctx, fingerprint)
-        }
+        | CleanOp::QuarantineMove { fingerprint, .. } => revalidate_path_op(ctx, fingerprint),
         CleanOp::GitWorktreeRemove { repo, worktree, .. } => {
             // worktree: git_dirs resolve + state re-check + !locked (E7)
             // plus the worktree path itself must still exist.
@@ -319,7 +311,9 @@ fn revalidate_path_op(ctx: &L4Context, fp: &PathFingerprint) -> Result<(), SkipR
     }
 
     // ---- kind probe to choose the right pinned open --------------------
-    let meta0 = fs.stat_path(canon).map_err(|_| SkipReason::IdentityUnavailable)?;
+    let meta0 = fs
+        .stat_path(canon)
+        .map_err(|_| SkipReason::IdentityUnavailable)?;
     let Some(meta0) = meta0 else {
         return Err(SkipReason::PathGone);
     };
@@ -331,7 +325,8 @@ fn revalidate_path_op(ctx: &L4Context, fp: &PathFingerprint) -> Result<(), SkipR
 
     // ---- 1. open pinned fd FIRST (O_NOFOLLOW_ANY) -----------------------
     let fd: SharedFd = if meta0.kind == EntryKind::Dir {
-        fs.open_dir_pinned(canon).map_err(|_| SkipReason::IdentityUnavailable)?
+        fs.open_dir_pinned(canon)
+            .map_err(|_| SkipReason::IdentityUnavailable)?
     } else {
         fs.open_file_at(None, canon, OpenFlags::READ_FILE)
             .map_err(|_| SkipReason::IdentityUnavailable)?
@@ -362,14 +357,16 @@ fn revalidate_path_op(ctx: &L4Context, fp: &PathFingerprint) -> Result<(), SkipR
         .ok_or(SkipReason::PathGone)?;
     if !fp.still_matches(&meta) {
         return Err(match &fp.identity {
-            Some(id) if id.dev != meta.dev || id.ino != meta.ino => {
-                SkipReason::IdentityMismatch
-            }
+            Some(id) if id.dev != meta.dev || id.ino != meta.ino => SkipReason::IdentityMismatch,
             _ => SkipReason::FingerprintChanged,
         });
     }
     if let Some(want) = fp.link_id {
-        let got = if meta.file_id != 0 { Some(meta.file_id) } else { None };
+        let got = if meta.file_id != 0 {
+            Some(meta.file_id)
+        } else {
+            None
+        };
         if got != Some(want) {
             return Err(SkipReason::IdentityMismatch);
         }
@@ -389,15 +386,17 @@ fn revalidate_path_op(ctx: &L4Context, fp: &PathFingerprint) -> Result<(), SkipR
     if resolved != *canon {
         return Err(SkipReason::FingerprintChanged);
     }
-    if let Some(m2) = fs.stat_path(&resolved).map_err(|_| SkipReason::IdentityUnavailable)? {
+    if let Some(m2) = fs
+        .stat_path(&resolved)
+        .map_err(|_| SkipReason::IdentityUnavailable)?
+    {
         if m2.dev != meta.dev || m2.ino != meta.ino {
             return Err(SkipReason::IdentityMismatch);
         }
     } else {
         return Err(SkipReason::PathGone);
     }
-    if !ctx.admitted_roots.is_empty()
-        && path_outside_admitted_roots(&resolved, &ctx.admitted_roots)
+    if !ctx.admitted_roots.is_empty() && path_outside_admitted_roots(&resolved, &ctx.admitted_roots)
     {
         return Err(SkipReason::SymlinkEscape);
     }
@@ -418,7 +417,10 @@ fn revalidate_path_op(ctx: &L4Context, fp: &PathFingerprint) -> Result<(), SkipR
     if ctx.hooks.open_files_stale() {
         let _ = ctx.hooks.refresh_open_files(); // best-effort; check below uses latest
     }
-    let open_files = ctx.hooks.open_files().map_err(|_| SkipReason::OpenScanIncomplete)?;
+    let open_files = ctx
+        .hooks
+        .open_files()
+        .map_err(|_| SkipReason::OpenScanIncomplete)?;
     if open_files_hit(canon, &meta, &open_files) {
         return Err(SkipReason::ProcessUsing);
     }

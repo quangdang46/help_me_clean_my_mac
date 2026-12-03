@@ -303,15 +303,15 @@ impl LeaseManager {
                 .or_else(|| recs.last());
             let Some(rec) = pick else { continue };
 
-            let remaining_wall_ms = u64::try_from(rec.lease.expires_at.sub(now_wall).as_millis())
-                .unwrap_or(u64::MAX);
+            let remaining_wall_ms =
+                u64::try_from(rec.lease.expires_at.sub(now_wall).as_millis()).unwrap_or(u64::MAX);
             let remaining_ms = remaining_wall_ms.min(max_ms);
             let expires_mono_ms = now_mono.saturating_add(remaining_ms);
-            let acquired_age_ms = u64::try_from(now_wall.sub(rec.lease.acquired_at).as_millis())
-                .unwrap_or(u64::MAX);
+            let acquired_age_ms =
+                u64::try_from(now_wall.sub(rec.lease.acquired_at).as_millis()).unwrap_or(u64::MAX);
             let acquired_mono_ms = now_mono.saturating_sub(acquired_age_ms);
-            let heartbeat_age_ms = u64::try_from(now_wall.sub(rec.lease.heartbeat_at).as_millis())
-                .unwrap_or(u64::MAX);
+            let heartbeat_age_ms =
+                u64::try_from(now_wall.sub(rec.lease.heartbeat_at).as_millis()).unwrap_or(u64::MAX);
             let heartbeat_mono_ms = now_mono.saturating_sub(heartbeat_age_ms);
 
             let entry = LeaseEntry {
@@ -378,7 +378,8 @@ impl LeaseManager {
 
     /// True while `lock:<canon(path)>` is held.
     pub fn is_locked(&self, path: &Path) -> bool {
-        self.cleanup_locks.contains(&cleanup_lock_key(&canon_path(path)))
+        self.cleanup_locks
+            .contains(&cleanup_lock_key(&canon_path(path)))
     }
 
     // ---------- acquire / heartbeat / release ----------
@@ -470,9 +471,7 @@ impl LeaseManager {
                 k.owner == owner
                     && k.session_id == sess
                     && !e.is_released()
-                    && canon_filter
-                        .as_ref()
-                        .map_or(true, |c| *c == k.path)
+                    && canon_filter.as_ref().map_or(true, |c| *c == k.path)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -518,9 +517,7 @@ impl LeaseManager {
 
         // Extend: expires = min(now + ttl, acquired + max_ttl).
         let cap = entry.acquired_mono_ms.saturating_add(self.max_ttl_ms());
-        let new_expiry = now
-            .saturating_add(self.ttl_ms())
-            .min(cap);
+        let new_expiry = now.saturating_add(self.ttl_ms()).min(cap);
         let wall = self.wall();
         let mut updated = entry.clone();
         updated.heartbeat_mono_ms = now;
@@ -607,12 +604,7 @@ impl LeaseManager {
 
     /// Release live leases matching (owner, session, optional path).
     /// Returns how many leases were released.
-    pub fn release(
-        &mut self,
-        owner: &str,
-        session_id: Option<&str>,
-        path: Option<&Path>,
-    ) -> usize {
+    pub fn release(&mut self, owner: &str, session_id: Option<&str>, path: Option<&Path>) -> usize {
         let sess = session_id.unwrap_or("");
         let canon_filter = path.map(canon_path);
         let keys: Vec<LeaseKey> = self
@@ -622,9 +614,7 @@ impl LeaseManager {
                 k.owner == owner
                     && k.session_id == sess
                     && !e.is_released()
-                    && canon_filter
-                        .as_ref()
-                        .map_or(true, |c| *c == k.path)
+                    && canon_filter.as_ref().map_or(true, |c| *c == k.path)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -653,15 +643,15 @@ impl LeaseManager {
         let keys: Vec<LeaseKey> = self.entries.keys().cloned().collect();
         let mut report = SweepReport::default();
         for k in keys {
-            let Some(e) = self.entries.get(&k).cloned() else { continue };
+            let Some(e) = self.entries.get(&k).cloned() else {
+                continue;
+            };
             if e.is_released() {
                 continue;
             }
             let new_state = match e.state {
                 LeaseState::Active if now > e.expires_mono_ms => LeaseState::SuspectedIdle,
-                LeaseState::SuspectedIdle
-                    if now.saturating_sub(e.state_since_mono_ms) > grace =>
-                {
+                LeaseState::SuspectedIdle if now.saturating_sub(e.state_since_mono_ms) > grace => {
                     LeaseState::StaleCandidate
                 }
                 _ => continue,
@@ -674,9 +664,7 @@ impl LeaseManager {
             }
             match new_state {
                 LeaseState::SuspectedIdle => report.to_suspected_idle.push(e.lease_id.clone()),
-                LeaseState::StaleCandidate => {
-                    report.to_stale_candidate.push(e.lease_id.clone())
-                }
+                LeaseState::StaleCandidate => report.to_stale_candidate.push(e.lease_id.clone()),
                 _ => {}
             }
         }
@@ -720,9 +708,7 @@ impl LeaseManager {
         let q = canon_path(path);
         let mut out: Vec<LeaseEntry> = self
             .all_slots()
-            .filter(|e| {
-                !e.is_released() && (e.lease.path == q || q.starts_with(&e.lease.path))
-            })
+            .filter(|e| !e.is_released() && (e.lease.path == q || q.starts_with(&e.lease.path)))
             .cloned()
             .collect();
         out.sort_by(|a, b| a.lease.path.cmp(&b.lease.path));
@@ -883,7 +869,11 @@ mod tests {
         mc.advance(30_000); // < 60s debounce
         let out = m.heartbeat("devin", Some("s1"), None);
         assert!(matches!(out[0], HeartbeatOutcome::Debounced { .. }));
-        assert_eq!(m.all_entries()[0].expires_mono_ms, exp0, "debounced = no extension");
+        assert_eq!(
+            m.all_entries()[0].expires_mono_ms,
+            exp0,
+            "debounced = no extension"
+        );
 
         mc.advance(31_000); // 61s since acquire
         let out = m.heartbeat("devin", Some("s1"), None);
@@ -904,7 +894,11 @@ mod tests {
         // Heartbeat just past the 24h cap → rotation, not expiry.
         mc.advance(24 * 3600_000 + 1_000);
         let out = m.heartbeat("devin", Some("long-session"), None);
-        let HeartbeatOutcome::Rotated { old_lease_id, new_lease_id } = &out[0] else {
+        let HeartbeatOutcome::Rotated {
+            old_lease_id,
+            new_lease_id,
+        } = &out[0]
+        else {
             panic!("expected rotation, got {out:?}");
         };
         assert_eq!(old_lease_id, &old_id);
@@ -912,7 +906,10 @@ mod tests {
 
         // Same session_id retained; continuity recorded.
         let entries = m.all_entries();
-        let live = entries.iter().find(|e| e.lease_id == *new_lease_id).unwrap();
+        let live = entries
+            .iter()
+            .find(|e| e.lease_id == *new_lease_id)
+            .unwrap();
         assert_eq!(live.lease.session_id.as_deref(), Some("long-session"));
         assert_eq!(live.state, LeaseState::Active);
         assert_eq!(m.rotations().len(), 1);
@@ -1009,8 +1006,15 @@ mod tests {
 
         let active = m.active_leases();
         assert!(active.is_empty(), "active = strictly Active state");
-        assert_eq!(m.leases_for_path(Path::new("/a")).len(), 1, "idle still covers");
-        assert!(m.leases_for_path(Path::new("/b")).is_empty(), "released holds nothing");
+        assert_eq!(
+            m.leases_for_path(Path::new("/a")).len(),
+            1,
+            "idle still covers"
+        );
+        assert!(
+            m.leases_for_path(Path::new("/b")).is_empty(),
+            "released holds nothing"
+        );
     }
 
     // ---------- cross-check never extends TTL ----------
@@ -1029,11 +1033,12 @@ mod tests {
 
         let verdict = m.cross_check(&e.lease_id).unwrap();
         assert_eq!(verdict, ProbeResult::Unknown);
-        assert_eq!(m.all_entries()[0].expires_mono_ms, exp0, "probe must not extend TTL");
         assert_eq!(
-            m.all_entries()[0].last_probe,
-            Some(ProbeResult::Unknown)
+            m.all_entries()[0].expires_mono_ms,
+            exp0,
+            "probe must not extend TTL"
         );
+        assert_eq!(m.all_entries()[0].last_probe, Some(ProbeResult::Unknown));
 
         // Dead lease (no live process) still expires normally.
         mc.advance(901_000);
@@ -1057,12 +1062,7 @@ mod tests {
             acquire(&mut m, "/a/b", "s1");
         }
         // "Restart": new manager over the same store AND same clock.
-        let mut m2 = LeaseManager::new(
-            LeaseConfig::default(),
-            c1,
-            store,
-            Arc::new(NoopProbe),
-        );
+        let mut m2 = LeaseManager::new(LeaseConfig::default(), c1, store, Arc::new(NoopProbe));
         let entries = m2.all_entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].lease.session_id.as_deref(), Some("s1"));
@@ -1076,7 +1076,10 @@ mod tests {
     fn mc_advance_check(m: &mut LeaseManager) {
         let out = m.heartbeat("devin", Some("s1"), None);
         assert!(
-            matches!(out[0], HeartbeatOutcome::Extended { .. } | HeartbeatOutcome::Debounced { .. }),
+            matches!(
+                out[0],
+                HeartbeatOutcome::Extended { .. } | HeartbeatOutcome::Debounced { .. }
+            ),
             "reloaded lease must accept heartbeats, got {out:?}"
         );
     }

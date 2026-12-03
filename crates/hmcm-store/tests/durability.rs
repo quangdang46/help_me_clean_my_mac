@@ -112,7 +112,11 @@ fn ledger_midfile_corruption_skips_line_keeps_neighbors() {
     }
     // corrupt line 3's crc (index 2)
     let seg = ld.join("ledger.0000.jsonl");
-    let mut lines: Vec<String> = fs::read_to_string(&seg).unwrap().lines().map(String::from).collect();
+    let mut lines: Vec<String> = fs::read_to_string(&seg)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
     assert_eq!(lines.len(), 5);
     // keep valid json, break crc — change a payload value so crc mismatches
     lines[2] = lines[2].replace("\"i\":2", "\"i\":3");
@@ -160,11 +164,16 @@ fn ledger_rotates_at_segment_boundary_and_resumes_seq() {
     // seq resumes from filler line's seq+1 = 901 (scan_last_record trusts
     // last parseable line — documented behavior for crash-mid-rotate)
     assert_eq!(seq, 901);
-    assert!(ld.join("ledger.0001.jsonl").exists(), "rotation must create next segment");
+    assert!(
+        ld.join("ledger.0001.jsonl").exists(),
+        "rotation must create next segment"
+    );
 
     // read_range spans both segments
     let l3 = Ledger::open(&ld).unwrap();
-    let recs = l3.read_range(0, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP]).unwrap();
+    let recs = l3
+        .read_range(0, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP])
+        .unwrap();
     assert_eq!(recs.len(), 3); // 2 heartbeats in seg0 + 1 clean_op in seg1
 }
 

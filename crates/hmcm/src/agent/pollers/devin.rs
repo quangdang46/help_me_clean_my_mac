@@ -337,7 +337,11 @@ impl DevinPoller {
         locks: Arc<dyn LockSource>,
         pid_probe: Arc<dyn PidProbe>,
     ) -> Self {
-        DevinPoller { db, locks, pid_probe }
+        DevinPoller {
+            db,
+            locks,
+            pid_probe,
+        }
     }
 
     /// Production constructor for the default CLI location.
@@ -362,9 +366,7 @@ impl SessionPoller for DevinPoller {
         let rows = match self.db.rows() {
             Ok(r) => r,
             Err(e) => {
-                report
-                    .warnings
-                    .push(format!("sessions.db unreadable: {e}"));
+                report.warnings.push(format!("sessions.db unreadable: {e}"));
                 Vec::new()
             }
         };
@@ -392,9 +394,9 @@ impl SessionPoller for DevinPoller {
                 .map(str::trim)
                 .filter(|d| !d.is_empty())
             else {
-                report.warnings.push(
-                    "sessions.db row without working_directory skipped".into(),
-                );
+                report
+                    .warnings
+                    .push("sessions.db row without working_directory skipped".into());
                 continue;
             };
 
@@ -441,9 +443,7 @@ impl SessionPoller for DevinPoller {
             .filter(|l| {
                 !matched_slugs.contains(&l.slug.as_str())
                     && l.pid
-                        .map(|p| {
-                            self.pid_probe.liveness_for(p, "devin") == PidLiveness::Alive
-                        })
+                        .map(|p| self.pid_probe.liveness_for(p, "devin") == PidLiveness::Alive)
                         .unwrap_or(false)
             })
             .count();
@@ -460,7 +460,7 @@ impl SessionPoller for DevinPoller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::pollers::{PollReport, PidLiveness};
+    use crate::agent::pollers::{PidLiveness, PollReport};
     use std::sync::Mutex;
 
     // ----- fakes -----

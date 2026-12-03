@@ -68,6 +68,9 @@ pub struct LoadedConfig {
 pub struct ResolvedPaths {
     pub roots: Vec<PathBuf>,
     pub exclude_roots: Vec<PathBuf>,
+    /// `canary.roots` — S52.3 canary allowlist, expanded + canonicalized.
+    /// Empty ⇒ canary scope matches nothing (fail-closed).
+    pub canary_roots: Vec<PathBuf>,
     pub quarantine_root_template: PathBuf,
     pub adapters_dir: PathBuf,
     pub policy_file: PathBuf,
@@ -80,10 +83,31 @@ pub struct ResolvedPaths {
 // ---------------------------------------------------------------------------
 
 const TOP_KEYS: &[&str] = &[
-    "version", "mode", "roots", "exclude_roots", "pressure", "scan", "classify",
-    "worktrees", "leases", "agents", "quarantine", "exec", "review", "regret",
-    "modes", "notify", "self_monitor", "policy", "classes", "adapters_dir",
-    "policy_file", "data_root", "socket_path", "log_level",
+    "version",
+    "mode",
+    "roots",
+    "exclude_roots",
+    "pressure",
+    "scan",
+    "classify",
+    "worktrees",
+    "leases",
+    "agents",
+    "quarantine",
+    "exec",
+    "review",
+    "regret",
+    "modes",
+    "canary",
+    "notify",
+    "self_monitor",
+    "policy",
+    "classes",
+    "adapters_dir",
+    "policy_file",
+    "data_root",
+    "socket_path",
+    "log_level",
 ];
 
 fn section_keys(section: &str) -> &'static [&'static str] {
@@ -91,53 +115,124 @@ fn section_keys(section: &str) -> &'static [&'static str] {
         "pressure" => &["sample_interval_secs", "hysteresis", "levels", "forecast"],
         "hysteresis" => &["up_ticks", "down_ticks"],
         "levels" => &[
-            "green_min_free_pct", "yellow_min_free_pct", "orange_min_free_pct",
-            "red_min_free_pct", "critical_min_free_pct", "min_free_bytes",
+            "green_min_free_pct",
+            "yellow_min_free_pct",
+            "orange_min_free_pct",
+            "red_min_free_pct",
+            "critical_min_free_pct",
+            "min_free_bytes",
         ],
-        "forecast" => &["horizon_hours", "early_warn_hours", "rate_window_samples", "min_rate_samples"],
+        "forecast" => &[
+            "horizon_hours",
+            "early_warn_hours",
+            "rate_window_samples",
+            "min_rate_samples",
+        ],
         "scan" => &[
-            "max_parallel_walkers", "max_depth", "cpu_budget_pct", "io_nice",
-            "max_entries_per_dir", "max_walk_entries_per_pass", "incremental",
-            "rescan_interval_hours", "stowaway_budget_entries", "stowaway_max_depth",
+            "max_parallel_walkers",
+            "max_depth",
+            "cpu_budget_pct",
+            "io_nice",
+            "max_entries_per_dir",
+            "max_walk_entries_per_pass",
+            "incremental",
+            "rescan_interval_hours",
+            "stowaway_budget_entries",
+            "stowaway_max_depth",
             "fd_budget",
         ],
         "classify" => &[
-            "min_idle_days_default", "fs_idle_days", "descendant_audit_max_entries",
+            "min_idle_days_default",
+            "fs_idle_days",
+            "descendant_audit_max_entries",
             "location_priors",
         ],
         "worktrees" => &[
-            "idle_threshold_days", "session_idle_days", "grace_after_lease_expiry_days",
-            "require_clean", "require_no_unpushed", "merged_policy", "check_locks",
-            "check_ignored_regenerable", "exclude_submodules", "safe_action",
-            "uncertain_action", "dual_review",
+            "idle_threshold_days",
+            "session_idle_days",
+            "grace_after_lease_expiry_days",
+            "require_clean",
+            "require_no_unpushed",
+            "merged_policy",
+            "check_locks",
+            "check_ignored_regenerable",
+            "exclude_submodules",
+            "safe_action",
+            "uncertain_action",
+            "dual_review",
         ],
-        "leases" => &["default_ttl_secs", "max_ttl_secs", "sweep_interval_secs", "heartbeat_debounce_secs"],
-        "agents" => &["enabled", "hooks_install", "poll_fallback", "session_poll_interval_secs"],
+        "leases" => &[
+            "default_ttl_secs",
+            "max_ttl_secs",
+            "sweep_interval_secs",
+            "heartbeat_debounce_secs",
+        ],
+        "agents" => &[
+            "enabled",
+            "hooks_install",
+            "poll_fallback",
+            "session_poll_interval_secs",
+        ],
         "quarantine" => &[
-            "retention_days", "min_purge_interval_secs", "max_bytes_per_cycle_gb",
-            "max_total_bytes_per_volume_gb", "max_total_pct_of_volume",
-            "suspend_on_critical_pressure", "restore_collision", "journal_fsync",
+            "retention_days",
+            "min_purge_interval_secs",
+            "max_bytes_per_cycle_gb",
+            "max_total_bytes_per_volume_gb",
+            "max_total_pct_of_volume",
+            "suspend_on_critical_pressure",
+            "restore_collision",
+            "journal_fsync",
         ],
         "exec" => &[
-            "max_bytes_per_cycle_gb", "max_items_per_cycle", "per_kind_hourly_cap",
-            "circuit_breaker_failures", "circuit_breaker_suspend_secs",
-            "volume_reserve_bytes", "shutdown_timeout_secs", "require_healthy_journal",
+            "max_bytes_per_cycle_gb",
+            "max_items_per_cycle",
+            "per_kind_hourly_cap",
+            "circuit_breaker_failures",
+            "circuit_breaker_suspend_secs",
+            "volume_reserve_bytes",
+            "shutdown_timeout_secs",
+            "require_healthy_journal",
             "disabled_ops",
         ],
         "review" => &[
-            "enabled", "quorum", "reviewers", "approval_ttl_secs", "request_ttl_secs",
-            "max_cycles_per_day", "max_tokens_per_day", "max_concurrency", "prompts",
+            "enabled",
+            "quorum",
+            "reviewers",
+            "approval_ttl_secs",
+            "request_ttl_secs",
+            "max_cycles_per_day",
+            "max_tokens_per_day",
+            "max_concurrency",
+            "prompts",
         ],
         "regret" => &[
-            "watch_window_secs", "window_days", "min_samples", "suspend_confidence",
-            "alpha_definite", "alpha_other", "re_enable",
+            "watch_window_secs",
+            "window_days",
+            "min_samples",
+            "suspend_confidence",
+            "alpha_definite",
+            "alpha_other",
+            "re_enable",
         ],
         "modes" => &[
-            "min_shadow_days", "min_canary_cycles", "auto_promote", "fallback_safe",
+            "min_shadow_days",
+            "min_canary_cycles",
+            "auto_promote",
+            "fallback_safe",
             "auto_recover_to",
         ],
-        "notify" => &["enabled", "min_interval_per_category_secs", "critical_free_pct"],
-        "self_monitor" => &["max_rss_mb", "critical_rss_mb", "ledger_max_bytes", "degrade_after_cycles"],
+        "canary" => &["roots"],
+        "notify" => &[
+            "enabled",
+            "min_interval_per_category_secs",
+            "critical_free_pct",
+        ],
+        "self_monitor" => &[
+            "max_rss_mb",
+            "critical_rss_mb",
+            "ledger_max_bytes",
+            "degrade_after_cycles",
+        ],
         "policy" => &["extra_files"],
         "classes" => &["disabled", "review", "disabled_ops"],
         _ => &[],
@@ -157,7 +252,9 @@ const FREE_FORM_PATHS: &[&str] = &[
 /// dotted path OF THIS MAPPING ("" = top level). serde_yaml 0.9
 /// `Value::Mapping` preserves order; we only need key names.
 fn collect_unknown_keys(v: &serde_yaml::Value, path: &str, out: &mut Vec<String>) {
-    let serde_yaml::Value::Mapping(m) = v else { return };
+    let serde_yaml::Value::Mapping(m) = v else {
+        return;
+    };
     if FREE_FORM_PATHS.contains(&path) {
         return;
     }
@@ -321,8 +418,14 @@ fn references_floor_pattern(s: &str) -> bool {
     let comps: Vec<&str> = l.split('/').filter(|c| !c.is_empty()).collect();
     // Whole-component protected names.
     for stem in [
-        ".git", ".ssh", ".gnupg", ".aws", ".beads", ".hmcm-quarantine",
-        ".hmcm-protect", "keychains",
+        ".git",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".beads",
+        ".hmcm-quarantine",
+        ".hmcm-protect",
+        "keychains",
     ] {
         if comps.iter().any(|c| *c == stem) {
             return true;
@@ -410,17 +513,29 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
     }
     let p = &cfg.pressure;
     if !(5..=60).contains(&p.sample_interval_secs) {
-        errs.push(format!("pressure.sample_interval_secs {} outside 5–60", p.sample_interval_secs));
+        errs.push(format!(
+            "pressure.sample_interval_secs {} outside 5–60",
+            p.sample_interval_secs
+        ));
     }
     let f = &p.forecast;
     if !(6..=72).contains(&f.horizon_hours) {
-        errs.push(format!("pressure.forecast.horizon_hours {} outside 6–72", f.horizon_hours));
+        errs.push(format!(
+            "pressure.forecast.horizon_hours {} outside 6–72",
+            f.horizon_hours
+        ));
     }
     if !(1..=24).contains(&f.early_warn_hours) {
-        errs.push(format!("pressure.forecast.early_warn_hours {} outside 1–24", f.early_warn_hours));
+        errs.push(format!(
+            "pressure.forecast.early_warn_hours {} outside 1–24",
+            f.early_warn_hours
+        ));
     }
     if !(10..=200).contains(&f.rate_window_samples) {
-        errs.push(format!("pressure.forecast.rate_window_samples {} outside 10–200", f.rate_window_samples));
+        errs.push(format!(
+            "pressure.forecast.rate_window_samples {} outside 10–200",
+            f.rate_window_samples
+        ));
     }
 
     // --- scan -------------------------------------------------------------
@@ -430,9 +545,19 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
         ("max_depth", s.max_depth, 8, 256),
         ("cpu_budget_pct", s.cpu_budget_pct, 5, 80),
         ("max_entries_per_dir", s.max_entries_per_dir, 1_000, 500_000),
-        ("max_walk_entries_per_pass", s.max_walk_entries_per_pass, 100_000, 20_000_000),
+        (
+            "max_walk_entries_per_pass",
+            s.max_walk_entries_per_pass,
+            100_000,
+            20_000_000,
+        ),
         ("rescan_interval_hours", s.rescan_interval_hours, 1, 720),
-        ("stowaway_budget_entries", s.stowaway_budget_entries, 0, 200_000),
+        (
+            "stowaway_budget_entries",
+            s.stowaway_budget_entries,
+            0,
+            200_000,
+        ),
         ("fd_budget", s.fd_budget, 64, 1024),
     ];
     for (name, val, lo, hi) in ranges {
@@ -473,7 +598,10 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
         }
     }
     if !(300..=7200).contains(&r.request_ttl_secs) {
-        errs.push(format!("review.request_ttl_secs {} outside 300–7200", r.request_ttl_secs));
+        errs.push(format!(
+            "review.request_ttl_secs {} outside 300–7200",
+            r.request_ttl_secs
+        ));
     }
     for (k, v) in &r.prompts {
         if v.len() > 32 * 1024 {
@@ -487,7 +615,10 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
         errs.push("exec.per_kind_hourly_cap contains a cap < 1".into());
     }
     if e.max_items_per_cycle < 10 {
-        errs.push(format!("exec.max_items_per_cycle {} < 10", e.max_items_per_cycle));
+        errs.push(format!(
+            "exec.max_items_per_cycle {} < 10",
+            e.max_items_per_cycle
+        ));
     }
     if !(1..=10).contains(&e.circuit_breaker_failures) {
         errs.push(format!(
@@ -511,7 +642,10 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
     // --- regret (S48) ------------------------------------------------------
     let g = &cfg.regret;
     if !(300..=86_400).contains(&g.watch_window_secs) {
-        errs.push(format!("regret.watch_window_secs {} outside 300–86400", g.watch_window_secs));
+        errs.push(format!(
+            "regret.watch_window_secs {} outside 300–86400",
+            g.watch_window_secs
+        ));
     }
     if g.min_samples == 0 {
         errs.push("regret.min_samples must be ≥ 1".into());
@@ -532,10 +666,16 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
     // --- modes --------------------------------------------------------------
     let m = &cfg.modes;
     if !(1..=90).contains(&m.min_shadow_days) {
-        errs.push(format!("modes.min_shadow_days {} outside 1–90", m.min_shadow_days));
+        errs.push(format!(
+            "modes.min_shadow_days {} outside 1–90",
+            m.min_shadow_days
+        ));
     }
     if !(1..=30).contains(&m.min_canary_cycles) {
-        errs.push(format!("modes.min_canary_cycles {} outside 1–30", m.min_canary_cycles));
+        errs.push(format!(
+            "modes.min_canary_cycles {} outside 1–30",
+            m.min_canary_cycles
+        ));
     }
     match m.auto_recover_to.as_str() {
         "observe" | "canary" => {}
@@ -547,7 +687,10 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
     // --- quarantine ---------------------------------------------------------
     let q = &cfg.quarantine;
     if !(1..=90).contains(&q.retention_days) {
-        errs.push(format!("quarantine.retention_days {} outside 1–90", q.retention_days));
+        errs.push(format!(
+            "quarantine.retention_days {} outside 1–90",
+            q.retention_days
+        ));
     }
     if !(60..=86_400).contains(&q.min_purge_interval_secs) {
         errs.push(format!(
@@ -574,7 +717,10 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
     // --- self_monitor --------------------------------------------------------
     let sm = &cfg.self_monitor;
     if !(256..=8192).contains(&sm.max_rss_mb) {
-        errs.push(format!("self_monitor.max_rss_mb {} outside 256–8192", sm.max_rss_mb));
+        errs.push(format!(
+            "self_monitor.max_rss_mb {} outside 256–8192",
+            sm.max_rss_mb
+        ));
     }
     if !(64_000_000..=10_000_000_000).contains(&sm.ledger_max_bytes) {
         errs.push(format!(
@@ -588,7 +734,10 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
         cfg.log_level.as_str(),
         "trace" | "debug" | "info" | "warn" | "error"
     ) {
-        errs.push(format!("log_level {:?} must be trace|debug|info|warn|error", cfg.log_level));
+        errs.push(format!(
+            "log_level {:?} must be trace|debug|info|warn|error",
+            cfg.log_level
+        ));
     }
 
     // --- version ------------------------------------------------------------------
@@ -629,8 +778,8 @@ pub fn load_from_str(raw: &str, source: &Path) -> Result<LoadedConfig, LoadError
     collect_unknown_keys(&value, "", &mut warnings);
 
     // 2. Deserialize typed config — type errors / missing required FAIL.
-    let mut config: GuardianConfig = serde_yaml::from_value(value)
-        .map_err(|e| LoadError::Schema(e.to_string()))?;
+    let mut config: GuardianConfig =
+        serde_yaml::from_value(value).map_err(|e| LoadError::Schema(e.to_string()))?;
 
     // 3. Optional `classes:` block (schema extension — §28 has none).
     let classes: ClassesConfig = {
@@ -712,6 +861,11 @@ pub fn load_from_str(raw: &str, source: &Path) -> Result<LoadedConfig, LoadError
     for raw_root in &config.roots {
         paths.roots.push(expand_path(raw_root, &ctx));
     }
+    // canary.roots — the ONLY real-cache roots mode:canary may mutate
+    // (S52.3). Same template expansion + canonicalization as `roots`.
+    for raw_root in &config.canary.roots {
+        paths.canary_roots.push(expand_path(raw_root, &ctx));
+    }
 
     // policy.extra_files — expand + canonicalize (explicit allowlist only).
     config.policy.extra_files = config
@@ -730,6 +884,16 @@ pub fn load_from_str(raw: &str, source: &Path) -> Result<LoadedConfig, LoadError
     // 6. policy_version stamp.
     let digest = Sha256::digest(raw.as_bytes());
     let policy_version = format!("sha256:{}", hex::encode(digest));
+
+    // S52.3: mode:canary with an empty canary.roots allowlist can never
+    // mutate anything (fail-closed) — surface that loudly, not silently.
+    if config.mode() == Ok(hmcm_core::Mode::Canary) && config.canary.roots.is_empty() {
+        warnings.push(
+            "mode:canary with empty canary.roots — canary scope matches \
+             nothing; canary ops are fail-closed until roots are listed"
+                .into(),
+        );
+    }
 
     Ok(LoadedConfig {
         config,

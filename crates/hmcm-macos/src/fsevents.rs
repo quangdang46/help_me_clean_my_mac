@@ -32,7 +32,7 @@
 //!   `statfs(2)` fstypename check; policy layer should still exclude
 //!   network roots.
 
-use std::ffi::{c_void, CString, CStr};
+use std::ffi::{c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,9 +91,7 @@ struct FseStreamContext {
     info: *mut c_void,
     retain: Option<unsafe extern "C" fn(CFTypeRef, *const c_void) -> CFTypeRef>,
     release: Option<unsafe extern "C" fn(CFTypeRef, *const c_void)>,
-    copy_description: Option<
-        unsafe extern "C" fn(CFTypeRef, *const c_void) -> CFTypeRef,
-    >,
+    copy_description: Option<unsafe extern "C" fn(CFTypeRef, *const c_void) -> CFTypeRef>,
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -299,9 +297,7 @@ unsafe extern "C" fn fsevents_callback(
             // char* array of numEvents NUL-terminated UTF-8 strings,
             // valid for the duration of this callback.
             let c_path = unsafe { CStr::from_ptr(path_ptr) };
-            let path = PathBuf::from(
-                std::ffi::OsStr::from_bytes(c_path.to_bytes()),
-            );
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(c_path.to_bytes()));
             let flags = unsafe { *event_flags.add(i) };
             let event_id = unsafe { *event_ids.add(i) };
             max_id = max_id.max(event_id);
@@ -404,11 +400,7 @@ impl FseStream {
         // array ourselves after FSEventStreamCreate has copied them.
         // SAFETY: standard CoreFoundation create/copy rules.
         let cf_path = unsafe {
-            CFStringCreateWithCString(
-                std::ptr::null(),
-                root_c.as_ptr(),
-                K_CF_STRING_ENCODING_UTF8,
-            )
+            CFStringCreateWithCString(std::ptr::null(), root_c.as_ptr(), K_CF_STRING_ENCODING_UTF8)
         };
         if cf_path.is_null() {
             unsafe {
@@ -421,14 +413,8 @@ impl FseStream {
             ));
         }
         let values = [cf_path];
-        let paths = unsafe {
-            CFArrayCreate(
-                std::ptr::null(),
-                values.as_ptr(),
-                1,
-                std::ptr::null(),
-            )
-        };
+        let paths =
+            unsafe { CFArrayCreate(std::ptr::null(), values.as_ptr(), 1, std::ptr::null()) };
         // NOTE: the array was created with NULL call-backs so it does
         // NOT retain cf_path — keep the string alive until
         // FSEventStreamCreate has copied the paths, then release both.
@@ -476,9 +462,7 @@ impl FseStream {
                 drop(Box::from_raw(shared_ptr));
                 dispatch_release(queue);
             }
-            return Err(MacOsError::Unsupported(
-                "FSEventStreamCreate returned NULL",
-            ));
+            return Err(MacOsError::Unsupported("FSEventStreamCreate returned NULL"));
         }
 
         // Record the stream ref, schedule on the serial queue, start.
@@ -498,9 +482,7 @@ impl FseStream {
             unsafe {
                 dispatch_sync_f(queue, shared_ptr as *mut c_void, teardown_work);
             }
-            return Err(MacOsError::Unsupported(
-                "FSEventStreamStart returned false",
-            ));
+            return Err(MacOsError::Unsupported("FSEventStreamStart returned false"));
         }
 
         Ok(Self {
@@ -533,11 +515,7 @@ impl FseStream {
         // it. If the queue is somehow gone this would be UB, but the
         // queue is owned by Shared and only released inside teardown.
         unsafe {
-            dispatch_sync_f(
-                (*ptr).queue,
-                ptr as *mut c_void,
-                teardown_work,
-            );
+            dispatch_sync_f((*ptr).queue, ptr as *mut c_void, teardown_work);
         }
     }
 }
@@ -578,7 +556,6 @@ pub fn fsevents_supported(path: &Path) -> bool {
         .to_ascii_lowercase();
     !matches!(
         name.as_str(),
-        "nfs" | "smbfs" | "afpfs" | "webdav" | "osxfuse" | "macfuse" | "fuse"
-            | "ftp" | "devfs"
+        "nfs" | "smbfs" | "afpfs" | "webdav" | "osxfuse" | "macfuse" | "fuse" | "ftp" | "devfs"
     )
 }

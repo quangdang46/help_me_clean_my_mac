@@ -22,8 +22,8 @@ use hmcm_store::fsync::{durable_append, DurableKind};
 use hmcm_store::journal::Journal;
 use hmcm_store::ledger::{kinds, Ledger, SEGMENT_MAX_BYTES};
 use hmcm_testkit::benchutil::{
-    bench_enabled, env_u64, gzip_ratio, project_ledger_growth, BenchReport,
-    BenchTimer, LatencyCollector, PROJ_RETENTION_DAYS,
+    bench_enabled, env_u64, gzip_ratio, project_ledger_growth, BenchReport, BenchTimer,
+    LatencyCollector, PROJ_RETENTION_DAYS,
 };
 use serde_json::{json, Map, Value};
 
@@ -35,7 +35,10 @@ fn payload(fields: usize, tag: &str) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("bench".into(), json!(tag));
     for i in 0..fields {
-        m.insert(format!("f{i:03}"), json!(format!("value-{tag}-{i}-{}", "x".repeat(8))));
+        m.insert(
+            format!("f{i:03}"),
+            json!(format!("value-{tag}-{i}-{}", "x".repeat(8))),
+        );
     }
     m
 }
@@ -118,8 +121,16 @@ fn ledger_growth_and_rotation() {
     report.metric("bytes_per_record", bytes_per_record, "bytes");
     report.metric("bytes_per_day", bytes_per_day, "bytes");
     report.metric("records_per_day", records_per_day, "records");
-    report.metric("mix_append_elapsed_ms", mix_elapsed.as_millis() as f64, "ms");
-    report.metric("ledger_telemetry_health", ledger.degraded_writes as f64, "degraded_writes");
+    report.metric(
+        "mix_append_elapsed_ms",
+        mix_elapsed.as_millis() as f64,
+        "ms",
+    );
+    report.metric(
+        "ledger_telemetry_health",
+        ledger.degraded_writes as f64,
+        "degraded_writes",
+    );
 
     // ---- compression sample on the real segment ---------------------------
     let ratio = gzip_ratio(&seg0);
@@ -137,19 +148,19 @@ fn ledger_growth_and_rotation() {
         ratio,
     );
     report.metric("projected_raw_bytes_365d", proj.raw_bytes_total, "bytes");
-    report.metric("projected_segments_365d", proj.segment_count as f64, "segments");
+    report.metric(
+        "projected_segments_365d",
+        proj.segment_count as f64,
+        "segments",
+    );
     report.metric("segments_per_day", proj.segments_per_day, "segments/day");
     report.metric("est_archived_bytes_365d", proj.est_archived_bytes, "bytes");
-    report.metric_json(
-        "growth_projection",
-        serde_json::to_value(&proj).unwrap(),
-    );
+    report.metric_json("growth_projection", serde_json::to_value(&proj).unwrap());
 
     // Rotation math: segments/day must be ≥1 for this traffic level and
     // segment_count must equal ceil(raw/64MB) — assert the arithmetic the
     // Ledger::rotate() boundary relies on.
-    let expected_segments =
-        (proj.raw_bytes_total / SEGMENT_MAX_BYTES as f64).ceil() as u64;
+    let expected_segments = (proj.raw_bytes_total / SEGMENT_MAX_BYTES as f64).ceil() as u64;
     report.bound(
         "rotation_segment_count_math",
         proj.segment_count as f64,
@@ -179,8 +190,17 @@ fn ledger_growth_and_rotation() {
         .append(kinds::HEARTBEAT, Map::new(), &*c, false)
         .unwrap();
     let rotated = ledger_dir.join("ledger.0001.jsonl").exists();
-    report.metric("segment_rotated_64mb", if rotated { 1.0 } else { 0.0 }, "bool");
-    report.bound("rotation_creates_next_segment", if rotated {1.0} else {0.0}, Some(1.0), Some(1.0));
+    report.metric(
+        "segment_rotated_64mb",
+        if rotated { 1.0 } else { 0.0 },
+        "bool",
+    );
+    report.bound(
+        "rotation_creates_next_segment",
+        if rotated { 1.0 } else { 0.0 },
+        Some(1.0),
+        Some(1.0),
+    );
     drop(ledger2);
     drop(ledger);
 
@@ -281,8 +301,7 @@ fn journal_fullfsync_cost_under_load() {
         if (i + 1) as usize % note_batch == 0 {
             let bytes = std::mem::take(&mut buf);
             let t = std::time::Instant::now();
-            durable_append(&mut batch_file, &bytes, DurableKind::Telemetry)
-                .expect("batch flush");
+            durable_append(&mut batch_file, &bytes, DurableKind::Telemetry).expect("batch flush");
             let d = t.elapsed();
             batch.record(d);
             batch_amortized.record_ms(d.as_secs_f64() * 1000.0 / note_batch as f64);
@@ -300,11 +319,24 @@ fn journal_fullfsync_cost_under_load() {
     let b = batch.summary();
     let ba = batch_amortized.summary();
 
-    report.metric_json("authoritative_per_record", serde_json::to_value(&a).unwrap());
-    report.metric_json("note_unbatched_per_record", serde_json::to_value(&n).unwrap());
+    report.metric_json(
+        "authoritative_per_record",
+        serde_json::to_value(&a).unwrap(),
+    );
+    report.metric_json(
+        "note_unbatched_per_record",
+        serde_json::to_value(&n).unwrap(),
+    );
     report.metric_json("note_batched_per_flush", serde_json::to_value(&b).unwrap());
-    report.metric_json("note_batched_amortized_per_record", serde_json::to_value(&ba).unwrap());
-    report.metric("journal_file_bytes", fs::metadata(&jp).unwrap().len() as f64, "bytes");
+    report.metric_json(
+        "note_batched_amortized_per_record",
+        serde_json::to_value(&ba).unwrap(),
+    );
+    report.metric(
+        "journal_file_bytes",
+        fs::metadata(&jp).unwrap().len() as f64,
+        "bytes",
+    );
 
     // Executor-rate context: S9.4 per-kind hourly caps sum ≈ 2020 ops/hr
     // ⇒ ~0.56 ops/s × ~3 journal records/op ≈ 1.7 authoritative records/s
@@ -341,7 +373,11 @@ fn journal_fullfsync_cost_under_load() {
     // Amortized per-record cost of batching should beat unbatched.
     report.metric(
         "batching_win_ratio",
-        if ba.mean_ms > 0.0 { n.mean_ms / ba.mean_ms } else { 0.0 },
+        if ba.mean_ms > 0.0 {
+            n.mean_ms / ba.mean_ms
+        } else {
+            0.0
+        },
         "x",
     );
 
@@ -352,7 +388,15 @@ fn journal_fullfsync_cost_under_load() {
          batched flush p99={:.2}ms ({} notes/flush, amortized {:.3}ms/rec)",
         a.p50_ms, a.p99_ms, a.max_ms, n.p99_ms, b.p99_ms, note_batch, ba.mean_ms,
     );
-    assert!(ok_auth, "authoritative fsync p99 {:.2}ms exceeds bound {}ms", a.p99_ms, p99_bound);
-    assert!(ok_batch, "batched flush p99 {:.2}ms exceeds bound {}ms", b.p99_ms, p99_bound);
+    assert!(
+        ok_auth,
+        "authoritative fsync p99 {:.2}ms exceeds bound {}ms",
+        a.p99_ms, p99_bound
+    );
+    assert!(
+        ok_batch,
+        "batched flush p99 {:.2}ms exceeds bound {}ms",
+        b.p99_ms, p99_bound
+    );
     assert!(report.bounds_pass());
 }

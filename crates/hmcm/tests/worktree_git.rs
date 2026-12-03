@@ -39,7 +39,6 @@ use std::time::Duration;
 
 use hmcm::agent::{LeaseConfig, LeaseManager};
 use hmcm::worktree_ops::{GitWorktreeOps, WorktreeHooks};
-use hmcm_exec::revalidate::L4Hooks;
 use hmcm_core::clock::{system_clock, Timestamp};
 use hmcm_core::coverage::{Coverage, TccCoverage};
 use hmcm_core::fingerprint::PathFingerprint;
@@ -48,6 +47,7 @@ use hmcm_core::traits::FsOps;
 use hmcm_core::verdict::Tier;
 use hmcm_core::worktree::{WorktreeEvidence, WorktreeState};
 use hmcm_core::CleanOp;
+use hmcm_exec::revalidate::L4Hooks;
 use hmcm_macos::pal::MacOsPal;
 use hmcm_scan::stowaway::{stowaway_scan, StowawayConfig};
 use hmcm_scan::veto::StowawayScan;
@@ -192,10 +192,7 @@ fn leases() -> Arc<Mutex<LeaseManager>> {
 }
 
 fn fingerprint_of(fs: &Arc<dyn FsOps>, canon_path: &Path) -> PathFingerprint {
-    let meta = fs
-        .stat_path(canon_path)
-        .unwrap()
-        .expect("stat worktree");
+    let meta = fs.stat_path(canon_path).unwrap().expect("stat worktree");
     PathFingerprint::from_meta(canon_path.to_path_buf(), &meta, Timestamp::now_wall())
 }
 
@@ -219,9 +216,19 @@ fn assert_no_plan(tag: &str, ev: &WorktreeEvidence, cls: &Classification) {
     let journal = MemoryJournal::new();
     let fp = dummy_fp();
     let plan = f
-        .plan(ev, cls, fp, "test-policy", ReviewDecision::Proceed, &journal)
+        .plan(
+            ev,
+            cls,
+            fp,
+            "test-policy",
+            ReviewDecision::Proceed,
+            &journal,
+        )
         .unwrap();
-    assert!(plan.is_none(), "[{tag}] non-reclaimable must not plan: {plan:?}");
+    assert!(
+        plan.is_none(),
+        "[{tag}] non-reclaimable must not plan: {plan:?}"
+    );
 }
 
 /// The abort-path guard: after ANY remove/abort, the porcelain entry must
@@ -274,7 +281,10 @@ fn repo_with_remote() -> (GitFixture, Vec<String>) {
     let remote = fx.init_bare("remote.git").expect("init bare remote");
     log_cmd(&mut cmds, format!("git init --bare {}", remote.display()));
     fx.add_remote("origin", &remote).expect("remote add");
-    log_cmd(&mut cmds, format!("git remote add origin {}", remote.display()));
+    log_cmd(
+        &mut cmds,
+        format!("git remote add origin {}", remote.display()),
+    );
     fx.push_upstream(&fx.repo, "main").expect("push main");
     log_cmd(&mut cmds, "git -C repo push -u origin main");
     (fx, cmds)
@@ -306,10 +316,16 @@ fn pushed_worktree(
 ) -> (PathBuf, Vec<String>) {
     let mut cmds = Vec::new();
     let wt = fx.add_worktree(name, Some(branch)).expect("worktree add");
-    log_cmd(&mut cmds, format!("git -C repo worktree add {name} -b {branch}"));
+    log_cmd(
+        &mut cmds,
+        format!("git -C repo worktree add {name} -b {branch}"),
+    );
     fx.commit_file_in(&wt, file, "work\n", "feature work")
         .expect("commit in worktree");
-    log_cmd(&mut cmds, format!("git -C {name} add -A; git commit -m 'feature work'"));
+    log_cmd(
+        &mut cmds,
+        format!("git -C {name} add -A; git commit -m 'feature work'"),
+    );
     fx.push_upstream(&wt, branch).expect("push branch");
     log_cmd(&mut cmds, format!("git -C {name} push -u origin {branch}"));
     (canon(&wt), cmds)
@@ -335,13 +351,25 @@ fn clean_repo_reclaimable_and_executes() {
     dump_evidence(tag, &ev0);
     assert_eq!(ev0.git.dirty, Some(false), "[{tag}] dirty evidence");
     assert_eq!(ev0.git.unpushed_count, Some(0), "[{tag}] unpushed evidence");
-    assert!(ev0.vetoes.is_empty(), "[{tag}] collector vetoes: {:?}", ev0.vetoes);
+    assert!(
+        ev0.vetoes.is_empty(),
+        "[{tag}] collector vetoes: {:?}",
+        ev0.vetoes
+    );
 
     let (ev, cls) = classify_wt(tag, &repo, &wt, true);
-    assert_eq!(cls.state, WorktreeState::Reclaimable, "[{tag}] notes: {:?}", cls.notes);
+    assert_eq!(
+        cls.state,
+        WorktreeState::Reclaimable,
+        "[{tag}] notes: {:?}",
+        cls.notes
+    );
     // abandoned-via-remotes (not merged-into-main) → UNCERTAIN tier needing review
     assert_eq!(cls.tier, Tier::Uncertain, "[{tag}] tier");
-    assert!(!cls.verdict.quarantine_eligible, "[{tag}] worktrees never quarantine (v1)");
+    assert!(
+        !cls.verdict.quarantine_eligible,
+        "[{tag}] worktrees never quarantine (v1)"
+    );
 
     // plan → execute with the REAL GitWorktreeOps → Committed
     let fs = fs_ops();
@@ -349,7 +377,14 @@ fn clean_repo_reclaimable_and_executes() {
     let journal = MemoryJournal::new();
     let f = fsm();
     let plan = f
-        .plan(&ev, &cls, fp, "test-policy", ReviewDecision::Proceed, &journal)
+        .plan(
+            &ev,
+            &cls,
+            fp,
+            "test-policy",
+            ReviewDecision::Proceed,
+            &journal,
+        )
         .unwrap()
         .expect("reclaimable+review-proceed must plan");
     assert!(
@@ -358,7 +393,10 @@ fn clean_repo_reclaimable_and_executes() {
     );
     let mut ops = GitWorktreeOps::for_plan(&plan, leases(), fs);
     let out = f.execute(&plan, &mut ops, &journal).unwrap();
-    assert!(matches!(out, ExecuteOutcome::Committed { .. }), "[{tag}] got {out:?}");
+    assert!(
+        matches!(out, ExecuteOutcome::Committed { .. }),
+        "[{tag}] got {out:?}"
+    );
     assert!(!wt.exists(), "[{tag}] worktree dir must be gone");
     assert_absent_from_list(tag, &repo, &wt);
 }
@@ -371,10 +409,15 @@ fn clean_repo_reclaimable_and_executes() {
 fn dirty_untracked_protected() {
     let tag = "dirty_untracked";
     let (fx, mut cmds) = repo_with_remote();
-    let wt = fx.add_worktree("wt-dirty", Some("feat-dirty")).expect("worktree add");
+    let wt = fx
+        .add_worktree("wt-dirty", Some("feat-dirty"))
+        .expect("worktree add");
     log_cmd(&mut cmds, "git -C repo worktree add wt-dirty -b feat-dirty");
     std::fs::write(wt.join("dirty.txt"), "uncommitted\n").unwrap();
-    log_cmd(&mut cmds, "write wt-dirty/dirty.txt (untracked, uncommitted)");
+    log_cmd(
+        &mut cmds,
+        "write wt-dirty/dirty.txt (untracked, uncommitted)",
+    );
     dump_cmds(tag, &cmds);
     let repo = canon(&fx.repo);
     let wt = canon(&wt);
@@ -398,7 +441,9 @@ fn dirty_untracked_protected() {
 fn dirty_ignored_env_protected() {
     let tag = "dirty_ignored_env";
     let (fx, mut cmds) = repo_with_remote_and_gitignore();
-    let wt = fx.add_worktree("wt-env", Some("feat-env")).expect("worktree add");
+    let wt = fx
+        .add_worktree("wt-env", Some("feat-env"))
+        .expect("worktree add");
     log_cmd(&mut cmds, "git -C repo worktree add wt-env -b feat-env");
     // ignored-but-NOT-regenerable content: .env file + secrets/ dir;
     // target/ IS regenerable and must NOT appear in the veto list.
@@ -417,7 +462,11 @@ fn dirty_ignored_env_protected() {
 
     let (ev, cls) = classify_wt(tag, &repo, &wt, true);
     // edge #37: ignored entries are NOT dirt — dirty must be Some(false)…
-    assert_eq!(ev.git.dirty, Some(false), "[{tag}] ignored entries must not count as dirty");
+    assert_eq!(
+        ev.git.dirty,
+        Some(false),
+        "[{tag}] ignored entries must not count as dirty"
+    );
     // …but "ignored" ≠ "safe": non-regenerable ignored entries veto.
     assert!(
         ev.git.ignored_non_regenerable.iter().any(|p| p == ".env"),
@@ -425,12 +474,18 @@ fn dirty_ignored_env_protected() {
         ev.git.ignored_non_regenerable
     );
     assert!(
-        ev.git.ignored_non_regenerable.iter().any(|p| p == "secrets/"),
+        ev.git
+            .ignored_non_regenerable
+            .iter()
+            .any(|p| p == "secrets/"),
         "[{tag}] secrets/ must be flagged: {:?}",
         ev.git.ignored_non_regenerable
     );
     assert!(
-        !ev.git.ignored_non_regenerable.iter().any(|p| p.starts_with("target")),
+        !ev.git
+            .ignored_non_regenerable
+            .iter()
+            .any(|p| p.starts_with("target")),
         "[{tag}] regenerable target/ must NOT be flagged: {:?}",
         ev.git.ignored_non_regenerable
     );
@@ -451,11 +506,19 @@ fn dirty_ignored_env_protected() {
 fn unpushed_protected() {
     let tag = "unpushed";
     let (fx, mut cmds) = repo_with_remote();
-    let wt = fx.add_worktree("wt-unpushed", Some("feat-unpushed")).expect("worktree add");
-    log_cmd(&mut cmds, "git -C repo worktree add wt-unpushed -b feat-unpushed");
+    let wt = fx
+        .add_worktree("wt-unpushed", Some("feat-unpushed"))
+        .expect("worktree add");
+    log_cmd(
+        &mut cmds,
+        "git -C repo worktree add wt-unpushed -b feat-unpushed",
+    );
     fx.commit_file_in(&wt, "local.txt", "local only\n", "unpushed commit")
         .expect("commit");
-    log_cmd(&mut cmds, "git -C wt-unpushed add -A; git commit (NOT pushed)");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-unpushed add -A; git commit (NOT pushed)",
+    );
     dump_cmds(tag, &cmds);
     let repo = canon(&fx.repo);
     let wt = canon(&wt);
@@ -484,7 +547,10 @@ fn squash_merged_reclaimable_safe() {
     log_cmd(&mut cmds, "git -C repo worktree add wt-squash -b squashbr");
     fx.commit_file_in(&wt, "squash.txt", "squashed work\n", "squash work")
         .expect("commit");
-    log_cmd(&mut cmds, "git -C wt-squash add -A; git commit -m 'squash work'");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-squash add -A; git commit -m 'squash work'",
+    );
     // push so origin/squashbr exists, then squash-merge into main on the
     // repo side — the classic edge-#38 shape (branch deleted upstream is
     // equivalent for our purposes; we then re-point @{u} at origin/main so
@@ -506,7 +572,10 @@ fn squash_merged_reclaimable_safe() {
     log_cmd(&mut cmds, "git -C repo push origin --delete squashbr");
     fx.git_in(&fx.repo, &["fetch", "--prune", "origin"])
         .expect("prune remote-tracking");
-    log_cmd(&mut cmds, "git -C repo fetch --prune origin  (origin/squashbr gone)");
+    log_cmd(
+        &mut cmds,
+        "git -C repo fetch --prune origin  (origin/squashbr gone)",
+    );
     // upstream = origin/main → `cherry` compares patch-ids against the
     // squashed commit (marked `-`), NOT raw SHAs.
     fx.git_in(&wt, &["config", "branch.squashbr.remote", "origin"])
@@ -528,7 +597,10 @@ fn squash_merged_reclaimable_safe() {
         .git_out(&wt, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
         .expect("rev-list");
     eprintln!("[{tag}] raw `rev-list --count HEAD --not --remotes` = {raw} (pre-cherry)");
-    assert_eq!(raw, "1", "[{tag}] fixture must reproduce the rev-list false positive");
+    assert_eq!(
+        raw, "1",
+        "[{tag}] fixture must reproduce the rev-list false positive"
+    );
 
     let (ev, cls) = classify_wt(tag, &repo, &wt, true);
     assert_eq!(
@@ -541,8 +613,17 @@ fn squash_merged_reclaimable_safe() {
         Some(true),
         "[{tag}] squash-merge must be detected merged (tree-equality/cherry)"
     );
-    assert_eq!(cls.state, WorktreeState::Reclaimable, "[{tag}] notes: {:?}", cls.notes);
-    assert_eq!(cls.tier, Tier::Safe, "[{tag}] merged-into-main is the strong signal");
+    assert_eq!(
+        cls.state,
+        WorktreeState::Reclaimable,
+        "[{tag}] notes: {:?}",
+        cls.notes
+    );
+    assert_eq!(
+        cls.tier,
+        Tier::Safe,
+        "[{tag}] merged-into-main is the strong signal"
+    );
     assert!(cls.vetoes.is_empty(), "[{tag}] vetoes: {:?}", cls.vetoes);
     assert!(!cls.verdict.quarantine_eligible);
 
@@ -552,13 +633,23 @@ fn squash_merged_reclaimable_safe() {
     let journal = MemoryJournal::new();
     let f = fsm();
     let plan = f
-        .plan(&ev, &cls, fp, "test-policy", ReviewDecision::Proceed, &journal)
+        .plan(
+            &ev,
+            &cls,
+            fp,
+            "test-policy",
+            ReviewDecision::Proceed,
+            &journal,
+        )
         .unwrap()
         .expect("reclaimable must plan");
     assert!(matches!(plan.op, CleanOp::GitWorktreeRemove { .. }));
     let mut ops = GitWorktreeOps::for_plan(&plan, leases(), fs);
     let out = f.execute(&plan, &mut ops, &journal).unwrap();
-    assert!(matches!(out, ExecuteOutcome::Committed { .. }), "[{tag}] got {out:?}");
+    assert!(
+        matches!(out, ExecuteOutcome::Committed { .. }),
+        "[{tag}] got {out:?}"
+    );
     assert!(!wt.exists());
     assert_absent_from_list(tag, &repo, &wt);
 }
@@ -573,9 +664,15 @@ fn detached_reclaimable() {
     let (fx, mut cmds) = repo_with_remote();
     let wt = fx.root.join("wt-detached");
     let wt_s = wt.to_string_lossy().into_owned();
-    fx.git_in(&fx.repo, &["worktree", "add", "--detach", wt_s.as_str(), "HEAD"])
-        .expect("worktree add --detach");
-    log_cmd(&mut cmds, "git -C repo worktree add --detach wt-detached HEAD");
+    fx.git_in(
+        &fx.repo,
+        &["worktree", "add", "--detach", wt_s.as_str(), "HEAD"],
+    )
+    .expect("worktree add --detach");
+    log_cmd(
+        &mut cmds,
+        "git -C repo worktree add --detach wt-detached HEAD",
+    );
     dump_cmds(tag, &cmds);
     let repo = canon(&fx.repo);
     let wt = canon(&wt);
@@ -583,7 +680,12 @@ fn detached_reclaimable() {
     let (ev, cls) = classify_wt(tag, &repo, &wt, true);
     assert!(ev.detached, "[{tag}] evidence.detached");
     assert_eq!(ev.branch, None, "[{tag}] detached has no branch");
-    assert_eq!(cls.state, WorktreeState::Reclaimable, "[{tag}] notes: {:?}", cls.notes);
+    assert_eq!(
+        cls.state,
+        WorktreeState::Reclaimable,
+        "[{tag}] notes: {:?}",
+        cls.notes
+    );
     // HEAD == main → merged-into-main → Safe tier
     assert_eq!(cls.tier, Tier::Safe, "[{tag}]");
     assert!(cls.vetoes.is_empty(), "[{tag}] vetoes: {:?}", cls.vetoes);
@@ -593,7 +695,14 @@ fn detached_reclaimable() {
     let journal = MemoryJournal::new();
     let fp = dummy_fp();
     let plan = f
-        .plan(&ev, &cls, fp, "test-policy", ReviewDecision::Proceed, &journal)
+        .plan(
+            &ev,
+            &cls,
+            fp,
+            "test-policy",
+            ReviewDecision::Proceed,
+            &journal,
+        )
         .unwrap();
     assert!(plan.is_some(), "[{tag}] detached reclaimable must plan");
     assert!(wt.exists());
@@ -612,7 +721,10 @@ fn locked_worktree_protected_and_abort_preserves() {
     cmds.extend(c);
     fx.worktree_lock(&wt, Some("user hold — do not touch"))
         .expect("worktree lock");
-    log_cmd(&mut cmds, "git -C repo worktree lock --reason 'user hold' wt-locked");
+    log_cmd(
+        &mut cmds,
+        "git -C repo worktree lock --reason 'user hold' wt-locked",
+    );
     dump_cmds(tag, &cmds);
     let repo = canon(&fx.repo);
 
@@ -627,7 +739,9 @@ fn locked_worktree_protected_and_abort_preserves() {
     // L4 revalidation sees fresh WorktreeLocked veto → ABORTED. ---
     let fs = fs_ops();
     let fp = fingerprint_of(&fs, &wt);
-    let head = fx.git_out(&wt, &["rev-parse", "HEAD"]).expect("rev-parse HEAD");
+    let head = fx
+        .git_out(&wt, &["rev-parse", "HEAD"])
+        .expect("rev-parse HEAD");
     let now = Timestamp::now_wall();
     let plan = hmcm_scan::worktree_fsm::WorktreePlan {
         path: wt.clone(),
@@ -662,7 +776,10 @@ fn locked_worktree_protected_and_abort_preserves() {
     // --- abort path 2: git's own refusal. Plain `worktree remove` (never
     // --force) must fail AND must not leave the entry prunable. ---
     let res = hmcm_scan::worktree::worktree_remove(&repo, &wt);
-    assert!(res.is_err(), "[{tag}] git must refuse locked worktree remove");
+    assert!(
+        res.is_err(),
+        "[{tag}] git must refuse locked worktree remove"
+    );
     eprintln!("[{tag}] git worktree remove refused: {}", res.unwrap_err());
     assert!(wt.exists(), "[{tag}] still preserved after refused remove");
     let listed = list_worktrees(&repo).unwrap();
@@ -670,8 +787,14 @@ fn locked_worktree_protected_and_abort_preserves() {
         .iter()
         .find(|e| canon(&e.path) == wt)
         .expect("entry must remain listed");
-    assert!(entry.locked, "[{tag}] user lock must survive — hmcm never unlocks");
-    assert!(entry.prunable_reason.is_none(), "[{tag}] non-prunable after refusal");
+    assert!(
+        entry.locked,
+        "[{tag}] user lock must survive — hmcm never unlocks"
+    );
+    assert!(
+        entry.prunable_reason.is_none(),
+        "[{tag}] non-prunable after refusal"
+    );
 
     // dispatch-path recheck refuses locked worktrees too
     let hooks = WorktreeHooks::new(leases());
@@ -710,10 +833,17 @@ fn submodule_wt_excluded_from_all_auto_ops() {
         ],
     )
     .expect("submodule add");
-    log_cmd(&mut cmds, "git -C wt-sub -c protocol.file.allow=always submodule add <src> vendor/lib");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-sub -c protocol.file.allow=always submodule add <src> vendor/lib",
+    );
     fx.git_in(&wt, &["add", "-A"]).expect("stage submodule");
-    fx.git_in(&wt, &["commit", "-m", "add submodule"]).expect("commit");
-    log_cmd(&mut cmds, "git -C wt-sub add -A; git commit -m 'add submodule'");
+    fx.git_in(&wt, &["commit", "-m", "add submodule"])
+        .expect("commit");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-sub add -A; git commit -m 'add submodule'",
+    );
     fx.push_upstream(&wt, "feat-sub").expect("push branch");
     log_cmd(&mut cmds, "git -C wt-sub push -u origin feat-sub");
     dump_cmds(tag, &cmds);
@@ -728,7 +858,10 @@ fn submodule_wt_excluded_from_all_auto_ops() {
     // EXCLUDED from ALL auto-ops: no plan, no quarantine eligibility, and
     // the exec-dispatch L4 recheck refuses before any git invocation.
     assert_no_plan(tag, &ev, &cls);
-    assert!(!cls.verdict.quarantine_eligible, "[{tag}] submodule worktrees never quarantine");
+    assert!(
+        !cls.verdict.quarantine_eligible,
+        "[{tag}] submodule worktrees never quarantine"
+    );
     let hooks = WorktreeHooks::new(leases());
     assert_eq!(
         L4Hooks::worktree_recheck(&hooks, &repo, &wt),
@@ -753,17 +886,26 @@ fn in_progress_merge_protected() {
     log_cmd(&mut cmds, "git -C repo worktree add wt-merge -b feat-merge");
     fx.commit_file_in(&wt, "feature.txt", "feature\n", "feature commit")
         .expect("commit");
-    log_cmd(&mut cmds, "git -C wt-merge add -A; git commit -m 'feature commit'");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-merge add -A; git commit -m 'feature commit'",
+    );
     fx.push_upstream(&wt, "feat-merge").expect("push");
     log_cmd(&mut cmds, "git -C wt-merge push -u origin feat-merge");
     // diverge main, then start a merge inside the worktree and leave it
     // UNCOMMITTED → MERGE_HEAD in the worktree's admin dir.
     fx.commit_file("main.txt", "main side\n", "main commit")
         .expect("main commit");
-    log_cmd(&mut cmds, "write repo/main.txt; git add -A; git commit (main)");
+    log_cmd(
+        &mut cmds,
+        "write repo/main.txt; git add -A; git commit (main)",
+    );
     fx.git_in(&wt, &["merge", "--no-ff", "--no-commit", "main"])
         .expect("merge --no-commit");
-    log_cmd(&mut cmds, "git -C wt-merge merge --no-ff --no-commit main  (MERGE_HEAD left)");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-merge merge --no-ff --no-commit main  (MERGE_HEAD left)",
+    );
     dump_cmds(tag, &cmds);
     let repo = canon(&fx.repo);
     let wt = canon(&wt);
@@ -795,7 +937,9 @@ fn bare_never_a_delete_candidate() {
     cmds.clear();
     let repo = canon(&fx.repo);
 
-    let all = WorktreeCollector::default().collect(&repo).expect("collect");
+    let all = WorktreeCollector::default()
+        .collect(&repo)
+        .expect("collect");
     assert_eq!(all.len(), 1, "[{tag}] bare repo lists exactly itself");
     let ev0 = &all[0];
     dump_evidence(tag, ev0);
@@ -832,9 +976,15 @@ fn nested_gitfile_allowed() {
     // inner/.git is a FILE (gitfile pointer), explicitly allowed by #43.
     let inner = wt.join("inner-wt");
     let inner_s = inner.to_string_lossy().into_owned();
-    fx.git_in(&wt, &["worktree", "add", "--detach", inner_s.as_str(), "HEAD"])
-        .expect("nested worktree add");
-    log_cmd(&mut cmds, "git -C wt-outer worktree add --detach inner-wt HEAD  (inner/.git = FILE)");
+    fx.git_in(
+        &wt,
+        &["worktree", "add", "--detach", inner_s.as_str(), "HEAD"],
+    )
+    .expect("nested worktree add");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-outer worktree add --detach inner-wt HEAD  (inner/.git = FILE)",
+    );
     dump_cmds(tag, &cmds);
     let repo = canon(&fx.repo);
 
@@ -849,8 +999,7 @@ fn nested_gitfile_allowed() {
 
     // stowaway layer: .git FILE is allowed → Clean (no sacred marker).
     let fs = fs_ops();
-    let report = stowaway_scan(&*fs, &wt, &StowawayConfig::default(), None)
-        .expect("stowaway scan");
+    let report = stowaway_scan(&*fs, &wt, &StowawayConfig::default(), None).expect("stowaway scan");
     eprintln!(
         "[{tag}] stowaway scan: {:?} sacred_paths={:?} entries={}",
         report.scan,
@@ -862,13 +1011,20 @@ fn nested_gitfile_allowed() {
         StowawayScan::Clean,
         "[{tag}] .git FILE must not be a sacred stowaway"
     );
-    assert!(report.sacred_paths.is_empty(), "[{tag}] no sacred paths expected");
+    assert!(
+        report.sacred_paths.is_empty(),
+        "[{tag}] no sacred paths expected"
+    );
 
     // FSM layer note: the nested checkout makes the outer worktree dirty
     // (untracked inner-wt/) → ProtectedClass — conservative, and exactly
     // why the .git-file/DIR distinction lives in the stowaway layer.
     let (_ev, cls) = classify_wt(tag, &repo, &wt, true);
-    assert_eq!(cls.state, WorktreeState::Protected, "[{tag}] nested repo dirties outer wt");
+    assert_eq!(
+        cls.state,
+        WorktreeState::Protected,
+        "[{tag}] nested repo dirties outer wt"
+    );
     assert_veto(&cls, SkipReason::ProtectedClass);
 }
 
@@ -882,9 +1038,21 @@ fn nested_gitdir_vetoed() {
     cmds.extend(c);
     // real `git clone` inside the worktree → nested/.git is a DIRECTORY.
     let src = sub.repo.to_string_lossy().into_owned();
-    fx.git_in(&wt, &["-c", "protocol.file.allow=always", "clone", src.as_str(), "nested"])
-        .expect("nested clone");
-    log_cmd(&mut cmds, "git -C wt-nested -c protocol.file.allow=always clone <src> nested  (nested/.git = DIR)");
+    fx.git_in(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            src.as_str(),
+            "nested",
+        ],
+    )
+    .expect("nested clone");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-nested -c protocol.file.allow=always clone <src> nested  (nested/.git = DIR)",
+    );
     dump_cmds(tag, &cmds);
     let _repo = canon(&fx.repo);
 
@@ -895,8 +1063,7 @@ fn nested_gitdir_vetoed() {
 
     // stowaway layer: .git DIR is sacred → Found (SacredStowaway upstream).
     let fs = fs_ops();
-    let report = stowaway_scan(&*fs, &wt, &StowawayConfig::default(), None)
-        .expect("stowaway scan");
+    let report = stowaway_scan(&*fs, &wt, &StowawayConfig::default(), None).expect("stowaway scan");
     eprintln!(
         "[{tag}] stowaway scan: {:?} sacred_paths={:?} entries={}",
         report.scan,
@@ -934,7 +1101,11 @@ fn other_volume_base(fx_root: &Path) -> (tempfile::TempDir, bool, String) {
             // tempfile::TempDir can't wrap an existing dir; return a tempdir
             // in /tmp as the keep-alive and signal the real path via note.
             let keep = tempfile::tempdir().expect("keepalive tempdir");
-            return (keep, dev_diff, format!("env HMCM_TEST_WT_VOL2={}", p.display()));
+            return (
+                keep,
+                dev_diff,
+                format!("env HMCM_TEST_WT_VOL2={}", p.display()),
+            );
         }
     }
     // 2. scan /Volumes for a writable mount on a different st_dev
@@ -950,7 +1121,11 @@ fn other_volume_base(fx_root: &Path) -> (tempfile::TempDir, bool, String) {
             }
             if let Ok(td) = tempfile::tempdir_in(&p) {
                 let real = dev_of(td.path()) != root_dev;
-                return (td, real, format!("/Volumes/{}", p.file_name().unwrap().to_string_lossy()));
+                return (
+                    td,
+                    real,
+                    format!("/Volumes/{}", p.file_name().unwrap().to_string_lossy()),
+                );
             }
         }
     }
@@ -982,12 +1157,21 @@ fn worktree_on_other_volume_preserved_never_quarantined() {
     };
     let wt_vol = vol_parent.join("wt-vol");
     let wt_vol_s = wt_vol.to_string_lossy().into_owned();
-    fx.git_in(&fx.repo, &["worktree", "add", wt_vol_s.as_str(), "-b", "feat-vol"])
-        .expect("worktree add on vol2");
-    log_cmd(&mut cmds, format!("git -C repo worktree add {} -b feat-vol", wt_vol.display()));
+    fx.git_in(
+        &fx.repo,
+        &["worktree", "add", wt_vol_s.as_str(), "-b", "feat-vol"],
+    )
+    .expect("worktree add on vol2");
+    log_cmd(
+        &mut cmds,
+        format!("git -C repo worktree add {} -b feat-vol", wt_vol.display()),
+    );
     fx.commit_file_in(&wt_vol, "vol.txt", "on other volume\n", "vol commit")
         .expect("commit");
-    log_cmd(&mut cmds, "git -C wt-vol add -A; git commit -m 'vol commit'");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-vol add -A; git commit -m 'vol commit'",
+    );
     fx.push_upstream(&wt_vol, "feat-vol").expect("push");
     log_cmd(&mut cmds, "git -C wt-vol push -u origin feat-vol");
     dump_cmds(tag, &cmds);
@@ -1008,11 +1192,21 @@ fn worktree_on_other_volume_preserved_never_quarantined() {
     // what the collector produces before the walker runs): v1 rule is
     // preserve-in-place + report. NO quarantine exists for worktrees at all.
     let (ev, cls) = classify_wt(tag, &repo, &wt_vol, false);
-    assert_ne!(cls.state, WorktreeState::Reclaimable, "[{tag}] unproven-idle must not reclaim");
+    assert_ne!(
+        cls.state,
+        WorktreeState::Reclaimable,
+        "[{tag}] unproven-idle must not reclaim"
+    );
     assert_eq!(cls.tier, Tier::Uncertain, "[{tag}] tier");
-    assert!(!cls.verdict.quarantine_eligible, "[{tag}] worktrees NEVER quarantine in v1");
+    assert!(
+        !cls.verdict.quarantine_eligible,
+        "[{tag}] worktrees NEVER quarantine in v1"
+    );
     assert_no_plan(tag, &ev, &cls);
-    assert!(wt_vol.exists(), "[{tag}] cross-volume worktree must be preserved");
+    assert!(
+        wt_vol.exists(),
+        "[{tag}] cross-volume worktree must be preserved"
+    );
     assert_listed_non_prunable(tag, &repo, &wt_vol);
     // sanity: the OTHER (same-volume, clean) worktree is unaffected
     let _ = wt;
@@ -1026,7 +1220,9 @@ fn worktree_on_other_volume_preserved_never_quarantined() {
 fn stale_prunable_unknown_and_report_only() {
     let tag = "stale_prunable";
     let (fx, mut cmds) = repo_with_remote();
-    let wt = fx.add_worktree("wt-gone", Some("feat-gone")).expect("worktree add");
+    let wt = fx
+        .add_worktree("wt-gone", Some("feat-gone"))
+        .expect("worktree add");
     log_cmd(&mut cmds, "git -C repo worktree add wt-gone -b feat-gone");
     // canonicalize BEFORE the dir disappears — post-delete canonicalize
     // fails and the lexical /var vs /private/var prefix would mismatch
@@ -1034,25 +1230,39 @@ fn stale_prunable_unknown_and_report_only() {
     let wt_canon = canon(&wt);
     fx.commit_file_in(&wt, "gone.txt", "gone\n", "gone commit")
         .expect("commit");
-    log_cmd(&mut cmds, "git -C wt-gone add -A; git commit -m 'gone commit'");
+    log_cmd(
+        &mut cmds,
+        "git -C wt-gone add -A; git commit -m 'gone commit'",
+    );
     fx.push_upstream(&wt, "feat-gone").expect("push");
     log_cmd(&mut cmds, "git -C wt-gone push -u origin feat-gone");
     // externally delete the worktree dir → git marks the entry prunable
     fx.remove_dir("wt-gone").expect("delete worktree dir");
-    log_cmd(&mut cmds, "rm -rf wt-gone  (external delete — simulates crash/lost dir)");
+    log_cmd(
+        &mut cmds,
+        "rm -rf wt-gone  (external delete — simulates crash/lost dir)",
+    );
     dump_cmds(tag, &cmds);
     let repo = canon(&fx.repo);
     let wt = wt_canon;
 
     // collector sees the prunable entry
-    let all = WorktreeCollector::default().collect(&repo).expect("collect");
+    let all = WorktreeCollector::default()
+        .collect(&repo)
+        .expect("collect");
     let ev0 = all
         .iter()
         .find(|e| canon(&e.path) == wt)
         .expect("prunable entry must still be listed");
     dump_evidence(tag, ev0);
-    assert!(ev0.prunable_reason.is_some(), "[{tag}] prunable_reason evidence");
-    assert!(ev0.vetoes.contains(&SkipReason::PathGone), "[{tag}] PathGone veto");
+    assert!(
+        ev0.prunable_reason.is_some(),
+        "[{tag}] prunable_reason evidence"
+    );
+    assert!(
+        ev0.vetoes.contains(&SkipReason::PathGone),
+        "[{tag}] PathGone veto"
+    );
 
     // classify → UNKNOWN (evidence conflict: prunable-but-present metadata)
     let mut ev = ev0.clone();
@@ -1079,7 +1289,9 @@ fn stale_prunable_unknown_and_report_only() {
     assert!(cands.iter().all(|c| !c.reason.is_empty()));
     let listed = list_worktrees(&repo).unwrap();
     assert!(
-        listed.iter().any(|e| canon(&e.path) == wt && e.prunable_reason.is_some()),
+        listed
+            .iter()
+            .any(|e| canon(&e.path) == wt && e.prunable_reason.is_some()),
         "[{tag}] admin entry must remain (report-only — nothing pruned)"
     );
 }

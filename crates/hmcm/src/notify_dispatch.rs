@@ -149,8 +149,11 @@ pub enum Channel {
 impl Channel {
     pub fn as_str(self) -> &'static str {
         match self {
-            Channel::OsLog | Channel::OsLogInfo | Channel::OsLogWarn
-            | Channel::OsLogError | Channel::OsLogFault => "os_log",
+            Channel::OsLog
+            | Channel::OsLogInfo
+            | Channel::OsLogWarn
+            | Channel::OsLogError
+            | Channel::OsLogFault => "os_log",
             Channel::Osascript => "osascript",
             Channel::CliList => "cli_list",
         }
@@ -245,11 +248,7 @@ impl ThrottleStore for MemThrottleStore {
 /// Window semantics: a delivery is allowed while `count < max` inside
 /// `[window_start, window_start+window)`; the first delivery after the
 /// window expires opens a fresh window.
-pub fn throttle_allows(
-    cat: Category,
-    state: &mut ThrottleState,
-    now_ms: i64,
-) -> bool {
+pub fn throttle_allows(cat: Category, state: &mut ThrottleState, now_ms: i64) -> bool {
     let Some((window, max)) = cat.throttle() else {
         return true; // immediate — bypass, still ledger-recorded
     };
@@ -294,7 +293,10 @@ pub struct StoreLedger {
 impl LedgerSink for StoreLedger {
     fn append_notify(&self, category: &str, channel: &str, rc: &str, extra: Value) {
         let mut payload = Map::new();
-        payload.insert("ts".into(), json!(hmcm_core::Timestamp::now_wall().as_millis()));
+        payload.insert(
+            "ts".into(),
+            json!(hmcm_core::Timestamp::now_wall().as_millis()),
+        );
         payload.insert("category".into(), json!(category));
         payload.insert("channel".into(), json!(channel));
         payload.insert("rc".into(), json!(rc));
@@ -390,7 +392,8 @@ impl NotifyDispatcher {
         };
         for &ch in cat.channels() {
             let rc = self.deliver(ch, cat, title, body);
-            self.ledger.append_notify(cat.as_str(), ch.as_str(), rc, json!({}));
+            self.ledger
+                .append_notify(cat.as_str(), ch.as_str(), rc, json!({}));
             report.deliveries.push((ch, rc));
         }
         report
@@ -443,7 +446,11 @@ impl NotifyDispatcher {
                     Channel::OsLogFault => OsLogLevel::Fault,
                     _ => cat.log_level(),
                 };
-                notify::hmcm_log(level, notify::categories::NOTIFY, &format!("[{title}] {body}"));
+                notify::hmcm_log(
+                    level,
+                    notify::categories::NOTIFY,
+                    &format!("[{title}] {body}"),
+                );
                 "logged"
             }
         }
@@ -512,7 +519,10 @@ mod tests {
         ] {
             assert_eq!(cat.throttle(), None, "{} must be immediate", cat.as_str());
         }
-        assert_eq!(Category::parse("critical_free"), Some(Category::CriticalFree));
+        assert_eq!(
+            Category::parse("critical_free"),
+            Some(Category::CriticalFree)
+        );
         assert_eq!(Category::parse("nope"), None);
     }
 
@@ -522,9 +532,9 @@ mod tests {
         let cat = Category::CriticalFree; // 1/hr
         assert!(throttle_allows(cat, &mut st, 1_000));
         assert!(!throttle_allows(cat, &mut st, 2_000)); // same window, count=max
-        // window is 3600s = 3_600_000 ms
+                                                        // window is 3600s = 3_600_000 ms
         assert!(throttle_allows(cat, &mut st, 1_000 + 3_600_000)); // new window
-        // forecast_warn allows 4/hr
+                                                                   // forecast_warn allows 4/hr
         let mut st2 = ThrottleState::default();
         let fw = Category::ForecastWarn;
         for i in 0..4 {
@@ -577,7 +587,9 @@ mod tests {
         let r = d.dispatch(Category::SelfFault, "fault", "breaker trip");
         assert!(r.deliveries.iter().any(|(_, rc)| *rc == "denied"));
         let recs = ledger.records.lock().unwrap();
-        assert!(recs.iter().any(|(_, ch, rc)| ch == "osascript" && rc == "denied"));
+        assert!(recs
+            .iter()
+            .any(|(_, ch, rc)| ch == "osascript" && rc == "denied"));
     }
 
     #[test]
@@ -594,6 +606,10 @@ mod tests {
         let store2 = JsonThrottleStore::open(path);
         let mut st2 = store2.load();
         assert!(!throttle_allows(Category::PlanReady, &mut st2, 43));
-        assert!(throttle_allows(Category::PlanReady, &mut st2, 43 + 3_600_000));
+        assert!(throttle_allows(
+            Category::PlanReady,
+            &mut st2,
+            43 + 3_600_000
+        ));
     }
 }

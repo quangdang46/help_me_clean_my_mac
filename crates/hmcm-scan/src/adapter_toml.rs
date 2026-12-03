@@ -260,8 +260,12 @@ pub struct ArtifactToml {
 
 impl ArtifactToml {
     fn validate(&self, file: &AdapterFile) -> Result<()> {
-        validate_name_pattern(&self.name)
-            .map_err(|e| invalid(format!("file '{}': artifact name '{}': {e}", file.id, self.name)))?;
+        validate_name_pattern(&self.name).map_err(|e| {
+            invalid(format!(
+                "file '{}': artifact name '{}': {e}",
+                file.id, self.name
+            ))
+        })?;
         AdapterClass::parse(&self.class).ok_or_else(|| {
             invalid(format!(
                 "file '{}': artifact '{}': unknown class '{}'",
@@ -471,7 +475,10 @@ impl AgentPathToml {
     fn validate(&self) -> Result<()> {
         validate_braces(&self.path)?;
         AdapterClass::parse(&self.class).ok_or_else(|| {
-            invalid(format!("agent path '{}': unknown class '{}'", self.path, self.class))
+            invalid(format!(
+                "agent path '{}': unknown class '{}'",
+                self.path, self.class
+            ))
         })?;
         if let Some(a) = &self.action {
             AdapterAction::parse(a).ok_or_else(|| {
@@ -680,7 +687,9 @@ pub fn validate_braces(s: &str) -> Result<()> {
                     return Err(invalid(format!("empty '{{}}' group in '{s}'")));
                 }
                 if inner.split(',').any(|a| a.trim().is_empty()) {
-                    return Err(invalid(format!("empty alternative in '{{{inner}}}' of '{s}'")));
+                    return Err(invalid(format!(
+                        "empty alternative in '{{{inner}}}' of '{s}'"
+                    )));
                 }
                 depth = 0;
             }
@@ -706,11 +715,10 @@ pub fn validate_name_pattern(name: &str) -> Result<()> {
             "artifact name '{name}' must be relative (suffix match)"
         )));
     }
-    if name.split('/').any(|c| c == "..")
-        || name.contains("//")
-        || name.ends_with('/')
-    {
-        return Err(invalid(format!("artifact name '{name}' has empty/'..' component")));
+    if name.split('/').any(|c| c == "..") || name.contains("//") || name.ends_with('/') {
+        return Err(invalid(format!(
+            "artifact name '{name}' has empty/'..' component"
+        )));
     }
     Ok(())
 }
@@ -752,13 +760,11 @@ pub fn expand_placeholders(s: &str, home: Option<&str>) -> Result<String> {
         }
         let replacement = match std::env::var(var) {
             Ok(v) if !v.is_empty() => v,
-            _ => env_default(var)
-                .map(|d| d.to_string())
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "cannot resolve '{{env:{var}}}' in '{s}': env unset and no default"
-                    ))
-                })?,
+            _ => env_default(var).map(|d| d.to_string()).ok_or_else(|| {
+                invalid(format!(
+                    "cannot resolve '{{env:{var}}}' in '{s}': env unset and no default"
+                ))
+            })?,
         };
         out.replace_range(start..=end, &replacement);
     }
@@ -771,13 +777,11 @@ pub fn expand_placeholders(s: &str, home: Option<&str>) -> Result<String> {
 /// Parse one adapter file's text into a validated [`AdapterFile`].
 /// `source` is only used for error context.
 pub fn parse_strict(text: &str, source: &str) -> Result<AdapterFile> {
-    let file: AdapterFile = toml::from_str(text).map_err(|e| {
-        invalid(format!("{source}: TOML parse error: {e}"))
+    let file: AdapterFile =
+        toml::from_str(text).map_err(|e| invalid(format!("{source}: TOML parse error: {e}")))?;
+    file.validate().map_err(|e| match e {
+        HmcmError::InvalidInput(m) => HmcmError::InvalidInput(format!("{source}: {m}")),
+        other => other,
     })?;
-    file.validate()
-        .map_err(|e| match e {
-            HmcmError::InvalidInput(m) => HmcmError::InvalidInput(format!("{source}: {m}")),
-            other => other,
-        })?;
     Ok(file)
 }

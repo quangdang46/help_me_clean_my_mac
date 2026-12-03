@@ -98,9 +98,7 @@ pub struct EmptyDirsStats {
 impl EmptyDirsStats {
     fn finish(&mut self, o: EmptyDirsOutcome) {
         self.outcome = Some(match o {
-            EmptyDirsOutcome::Completed
-                if self.anomalies.iter().any(|a| !a.benign) =>
-            {
+            EmptyDirsOutcome::Completed if self.anomalies.iter().any(|a| !a.benign) => {
                 EmptyDirsOutcome::Partial
             }
             other => other,
@@ -208,7 +206,10 @@ pub fn delete_empty_dirs(
                             rel_path: PathBuf::from(&entry.name),
                             class: FailureClass::Other,
                             skip: Some(crate::fsutil::veto_flag_skip(entry.fs_flags)),
-                            detail: format!("live hard-veto flag on {}", entry.name.to_string_lossy()),
+                            detail: format!(
+                                "live hard-veto flag on {}",
+                                entry.name.to_string_lossy()
+                            ),
                             benign: false,
                         });
                         stats.finish(if stats.dirs_removed > 0 {
@@ -470,15 +471,17 @@ pub fn truncate_log(
     if !fingerprint.still_matches(&meta) {
         stats.outcome = TruncateOutcome::Skipped;
         stats.skip = Some(match &fingerprint.identity {
-            Some(id) if id.dev != meta.dev || id.ino != meta.ino => {
-                SkipReason::IdentityMismatch
-            }
+            Some(id) if id.dev != meta.dev || id.ino != meta.ino => SkipReason::IdentityMismatch,
             _ => SkipReason::FingerprintChanged,
         });
         return Ok(stats);
     }
     if let Some(want) = fingerprint.link_id {
-        let got = if meta.file_id != 0 { Some(meta.file_id) } else { None };
+        let got = if meta.file_id != 0 {
+            Some(meta.file_id)
+        } else {
+            None
+        };
         if got != Some(want) {
             stats.outcome = TruncateOutcome::Skipped;
             stats.skip = Some(SkipReason::IdentityMismatch);
@@ -494,10 +497,7 @@ pub fn truncate_log(
         name.to_string_lossy(),
         sanitize_component(op_id)
     ));
-    let tmp_path = canon
-        .parent()
-        .unwrap_or(Path::new("/"))
-        .join(&tmp_name);
+    let tmp_path = canon.parent().unwrap_or(Path::new("/")).join(&tmp_name);
     stats.tmp_path = Some(tmp_path.clone());
     stats.mode = Some(TruncateMode::RotateCreate);
 
@@ -755,19 +755,25 @@ mod tests {
         fs.insert_file("/cache/app/keep.txt", b"x"); // blocks /cache/app removal
         let canon = fs.canonicalize(Path::new("/cache/app")).unwrap();
         let meta = fs.stat_path(&canon).unwrap().unwrap();
-        let fp = PathFingerprint::from_meta(
-            canon.clone(),
-            &meta,
-            hmcm_core::Timestamp::from_millis(0),
-        );
+        let fp =
+            PathFingerprint::from_meta(canon.clone(), &meta, hmcm_core::Timestamp::from_millis(0));
         let clock = manual_clock();
         let stats = delete_empty_dirs(&fs, &*clock, &canon, &fp, 8, true, &mkcancel()).unwrap();
         eprintln!("empty_dirs stats: {stats:?}");
         assert_eq!(stats.outcome, Some(EmptyDirsOutcome::Completed));
         // sub1/sub2 removed; app kept (keep.txt inside); keep.txt untouched
-        assert!(fs.stat_path(Path::new("/cache/app/sub1")).unwrap().is_none());
-        assert!(fs.stat_path(Path::new("/cache/app/sub2")).unwrap().is_none());
-        assert!(fs.stat_path(Path::new("/cache/app/keep.txt")).unwrap().is_some());
+        assert!(fs
+            .stat_path(Path::new("/cache/app/sub1"))
+            .unwrap()
+            .is_none());
+        assert!(fs
+            .stat_path(Path::new("/cache/app/sub2"))
+            .unwrap()
+            .is_none());
+        assert!(fs
+            .stat_path(Path::new("/cache/app/keep.txt"))
+            .unwrap()
+            .is_some());
         assert!(fs.stat_path(Path::new("/cache/app")).unwrap().is_some());
     }
 
@@ -777,11 +783,8 @@ mod tests {
         fs.insert_dir("/cache/app");
         let canon = fs.canonicalize(Path::new("/cache/app")).unwrap();
         let meta = fs.stat_path(&canon).unwrap().unwrap();
-        let fp = PathFingerprint::from_meta(
-            canon.clone(),
-            &meta,
-            hmcm_core::Timestamp::from_millis(0),
-        );
+        let fp =
+            PathFingerprint::from_meta(canon.clone(), &meta, hmcm_core::Timestamp::from_millis(0));
         let clock = manual_clock();
         // first run removes root (empty)
         let s1 = delete_empty_dirs(&fs, &*clock, &canon, &fp, 8, true, &mkcancel()).unwrap();

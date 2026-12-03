@@ -65,17 +65,29 @@ fn kind_of(meta: &fs::Metadata) -> EntryKind {
 /// varied file sizes, dir+file symlinks, one broken symlink.
 fn build_tree(root: &Path) {
     let dirs = [
-        "src", "src/nested/deep", "target", "my proj",
-        "café dir", ".hidden/nested", "a.b.c",
+        "src",
+        "src/nested/deep",
+        "target",
+        "my proj",
+        "café dir",
+        ".hidden/nested",
+        "a.b.c",
     ];
     for d in dirs {
         fs::create_dir_all(root.join(d)).unwrap();
     }
     for (i, f) in [
-        "src/main.rs", "src/lib.rs", "src/nested/deep/x.o",
-        "target/build.o", "my proj/readme.txt", "café dir/数据.bin",
-        ".hidden/nested/secret.txt", "a.b.c/config", "Cargo.toml",
-        "file with spaces.txt", ".dotfile",
+        "src/main.rs",
+        "src/lib.rs",
+        "src/nested/deep/x.o",
+        "target/build.o",
+        "my proj/readme.txt",
+        "café dir/数据.bin",
+        ".hidden/nested/secret.txt",
+        "a.b.c/config",
+        "Cargo.toml",
+        "file with spaces.txt",
+        ".dotfile",
     ]
     .iter()
     .enumerate()
@@ -123,20 +135,19 @@ fn real_pal_walk_matches_naive_model() {
         .map(|c| (c.walk.path.clone(), c.walk.kind))
         .collect();
 
-    let actual_only: Vec<_> = actual
-        .keys()
-        .filter(|k| !model.contains_key(*k))
-        .collect();
-    let model_only: Vec<_> = model
-        .keys()
-        .filter(|k| !actual.contains_key(*k))
-        .collect();
+    let actual_only: Vec<_> = actual.keys().filter(|k| !model.contains_key(*k)).collect();
+    let model_only: Vec<_> = model.keys().filter(|k| !actual.contains_key(*k)).collect();
     assert!(
         actual_only.is_empty() && model_only.is_empty(),
         "path-set mismatch\nactual-only: {actual_only:?}\nmodel-only: {model_only:?}"
     );
     for (p, kind) in &model {
-        assert_eq!(actual.get(p), Some(kind), "kind mismatch at {}", p.display());
+        assert_eq!(
+            actual.get(p),
+            Some(kind),
+            "kind mismatch at {}",
+            p.display()
+        );
     }
 
     // file sizes through real ATTR_FILE_TOTALSIZE
@@ -145,7 +156,10 @@ fn real_pal_walk_matches_naive_model() {
         .iter()
         .find(|c| c.walk.path.ends_with("Cargo.toml"))
         .expect("Cargo.toml candidate");
-    assert_eq!(cargo.walk.size_bytes, fs::metadata(root.join("Cargo.toml")).unwrap().len());
+    assert_eq!(
+        cargo.walk.size_bytes,
+        fs::metadata(root.join("Cargo.toml")).unwrap().len()
+    );
 
     // symlink recorded but not descended
     let link = res
@@ -157,5 +171,8 @@ fn real_pal_walk_matches_naive_model() {
     assert!(link.child_names.is_empty());
     // broken symlink still enumerated as an entry
     assert!(model.contains_key(&root.join("broken_link")));
-    assert_eq!(actual.get(&root.join("broken_link")), Some(&EntryKind::Symlink));
+    assert_eq!(
+        actual.get(&root.join("broken_link")),
+        Some(&EntryKind::Symlink)
+    );
 }

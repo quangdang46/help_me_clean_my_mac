@@ -47,7 +47,10 @@ pub struct Journal {
 impl Journal {
     /// Open (or create) the journal, truncating a torn tail.
     /// Returns (journal, all_records) — records are needed by recovery.
-    pub fn open(path: &Path, _clock: &dyn hmcm_core::Clock) -> Result<(Self, Vec<JournalRecord>), HmcmError> {
+    pub fn open(
+        path: &Path,
+        _clock: &dyn hmcm_core::Clock,
+    ) -> Result<(Self, Vec<JournalRecord>), HmcmError> {
         std::fs::create_dir_all(path.parent().unwrap_or(path))?;
         let mut file = OpenOptions::new()
             .read(true)
@@ -72,7 +75,11 @@ impl Journal {
             let offset = valid_len + line.len() + 1;
             match parse_record_line(line, last_hash.as_deref()) {
                 Ok(rec) => {
-                    last_hash = rec.payload.get("_hash").and_then(|v| v.as_str()).map(String::from)
+                    last_hash = rec
+                        .payload
+                        .get("_hash")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
                         .or_else(|| compute_record_hash(&rec).into());
                     next_seq = rec.seq + 1;
                     valid_len = offset;
@@ -188,7 +195,9 @@ fn compute_record_hash(rec: &JournalRecord) -> String {
 fn parse_record_line(line: &[u8], expected_prev: Option<&str>) -> Result<JournalRecord, HmcmError> {
     let v: Value = serde_json::from_slice(line)
         .map_err(|_| HmcmError::InvalidInput("journal line parse".into()))?;
-    let obj = v.as_object().ok_or_else(|| HmcmError::InvalidInput("journal not object".into()))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| HmcmError::InvalidInput("journal not object".into()))?;
     let stored_crc = obj.get("crc32c").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
     // recompute crc over line with crc32c field zeroed is complex; instead
     // we serialize the parsed value back — serde preserves field order? Not
@@ -226,7 +235,11 @@ pub fn read_all(path: &Path) -> Result<Vec<JournalRecord>, HmcmError> {
         }
         match parse_record_line(line, prev.as_deref()) {
             Ok(rec) => {
-                prev = rec.payload.get("_hash").and_then(|v| v.as_str()).map(String::from);
+                prev = rec
+                    .payload
+                    .get("_hash")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 out.push(rec);
             }
             Err(_) => break, // torn tail — stop
@@ -239,7 +252,10 @@ pub fn read_all(path: &Path) -> Result<Vec<JournalRecord>, HmcmError> {
 pub fn ensure_private_dir(path: &Path) -> Result<(), HmcmError> {
     use std::os::unix::fs::DirBuilderExt;
     if !path.exists() {
-        std::fs::DirBuilder::new().mode(0o700).recursive(true).create(path)?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)?;
     }
     Ok(())
 }

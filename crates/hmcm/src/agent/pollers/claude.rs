@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use hmcm_core::clock::Timestamp;
 use hmcm_core::lease::{AgentSession, RegistryKind};
-use hmcm_macos::fsevents::{FseStream, FSEVENT_ID_SINCE_NOW, DEFAULT_LATENCY};
+use hmcm_macos::fsevents::{FseStream, DEFAULT_LATENCY, FSEVENT_ID_SINCE_NOW};
 
 use super::{PidLiveness, PidProbe, PollError, PollReport, SessionPoller};
 
@@ -56,9 +56,7 @@ impl FsClaudeJsonSource {
 }
 
 impl ClaudeJsonSource for FsClaudeJsonSource {
-    fn session_files(
-        &self,
-    ) -> Result<Vec<(PathBuf, Option<ClaudeSessionFile>)>, PollError> {
+    fn session_files(&self) -> Result<Vec<(PathBuf, Option<ClaudeSessionFile>)>, PollError> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -139,7 +137,9 @@ impl ClaudePoller {
     /// Production constructor for `~/.claude/sessions`.
     pub fn for_home(home: &Path) -> Self {
         ClaudePoller::new(
-            Arc::new(FsClaudeJsonSource::new(home.join(DEFAULT_CLAUDE_SESSIONS_DIR))),
+            Arc::new(FsClaudeJsonSource::new(
+                home.join(DEFAULT_CLAUDE_SESSIONS_DIR),
+            )),
             Arc::new(super::ProcPidProbe),
         )
     }
@@ -158,9 +158,12 @@ impl ClaudePoller {
             return None;
         }
         let mut cb = on_change;
-        FseStream::start(dir, FSEVENT_ID_SINCE_NOW, DEFAULT_LATENCY, Box::new(
-            move |_batch| cb(),
-        ))
+        FseStream::start(
+            dir,
+            FSEVENT_ID_SINCE_NOW,
+            DEFAULT_LATENCY,
+            Box::new(move |_batch| cb()),
+        )
         .ok()
     }
 }
@@ -197,12 +200,7 @@ impl SessionPoller for ClaudePoller {
                     .and_then(|s| s.to_str())
                     .map(str::to_string)
             });
-            let Some(cwd) = f
-                .cwd
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-            else {
+            let Some(cwd) = f.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
                 report.warnings.push(format!(
                     "claude session file {} without cwd skipped",
                     path.display()
@@ -212,9 +210,7 @@ impl SessionPoller for ClaudePoller {
 
             let state = match f.pid {
                 Some(pid) => match self.pid_probe.liveness_for(pid, "claude") {
-                    PidLiveness::Alive => {
-                        f.status.clone().unwrap_or_else(|| "active".into())
-                    }
+                    PidLiveness::Alive => f.status.clone().unwrap_or_else(|| "active".into()),
                     PidLiveness::Dead => {
                         let stale = f
                             .mtime_ms
@@ -249,15 +245,13 @@ impl SessionPoller for ClaudePoller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::pollers::{PollReport, PidProbe};
+    use crate::agent::pollers::{PidProbe, PollReport};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
     struct FakeSource(Mutex<Vec<(PathBuf, Option<ClaudeSessionFile>)>>);
     impl ClaudeJsonSource for FakeSource {
-        fn session_files(
-            &self,
-        ) -> Result<Vec<(PathBuf, Option<ClaudeSessionFile>)>, PollError> {
+        fn session_files(&self) -> Result<Vec<(PathBuf, Option<ClaudeSessionFile>)>, PollError> {
             Ok(self.0.lock().unwrap().clone())
         }
     }

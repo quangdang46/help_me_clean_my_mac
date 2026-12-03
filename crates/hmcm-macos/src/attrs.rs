@@ -261,7 +261,13 @@ pub struct AttrSpec {
 
 impl AttrSpec {
     pub const fn new() -> Self {
-        Self { common: 0, vol: 0, dir: 0, file: 0, fork: 0 }
+        Self {
+            common: 0,
+            vol: 0,
+            dir: 0,
+            file: 0,
+            fork: 0,
+        }
     }
     pub const fn common(mut self, bits: u32) -> Self {
         self.common = bits;
@@ -283,7 +289,6 @@ impl AttrSpec {
         self.fork = bits;
         self
     }
-
 }
 
 /// `timespec` as returned by the kernel (16 bytes on LP64).
@@ -300,7 +305,9 @@ impl Timespec {
     }
     /// Milliseconds since epoch, saturating.
     pub fn to_millis(&self) -> i64 {
-        self.sec.saturating_mul(1000).saturating_add(self.nsec / 1_000_000)
+        self.sec
+            .saturating_mul(1000)
+            .saturating_add(self.nsec / 1_000_000)
     }
 }
 
@@ -534,7 +541,6 @@ impl AttrSet {
 // (u_short bitmapcount, u_int16_t reserved, 5 × u32 groups = 24 bytes).
 // ---------------------------------------------------------------------------
 
-
 // ---------------------------------------------------------------------------
 // Attribute size table + cursor parser
 // ---------------------------------------------------------------------------
@@ -550,7 +556,11 @@ struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     fn new(buf: &'a [u8], pos: usize) -> Self {
-        Self { buf, pos, refs: Vec::new() }
+        Self {
+            buf,
+            pos,
+            refs: Vec::new(),
+        }
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -619,7 +629,10 @@ impl<'a> Cursor<'a> {
                 "getattrlist",
                 format!(
                     "attrreference out of bounds: field@{} off={} len={} buf={}",
-                    field_pos, off, len, self.buf.len()
+                    field_pos,
+                    off,
+                    len,
+                    self.buf.len()
                 ),
             ));
         }
@@ -636,7 +649,10 @@ impl<'a> Cursor<'a> {
             capabilities[i] = u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
             valid[i] = u32::from_le_bytes(b[16 + i * 4..20 + i * 4].try_into().unwrap());
         }
-        Ok(VolCapabilities { capabilities, valid })
+        Ok(VolCapabilities {
+            capabilities,
+            valid,
+        })
     }
 
     /// ATTR_VOL_ATTRIBUTES payload: validattr attribute_set + nativeattr
@@ -763,7 +779,10 @@ pub(crate) fn parse_attribute_data(
             m::ERROR => set.error = Some(cur.u32()?),
             m::DATA_PROTECT_FLAGS => set.data_protect_flags = Some(cur.u32()?),
             _ => {
-                return Err(perr(format!("returned common attr bit 0x{:08x} has no known payload size", mask)));
+                return Err(perr(format!(
+                    "returned common attr bit 0x{:08x} has no known payload size",
+                    mask
+                )));
             }
         }
     }
@@ -806,9 +825,12 @@ pub(crate) fn parse_attribute_data(
             m::FSTYPENAME => set.vol_fstypename = Some(cur.attr_ref()?),
             m::FSSUBTYPE => set.vol_fssubtype = Some(cur.u32()?),
             m::OWNER => set.vol_owner = Some(cur.u32()?),
-            m::INFO => {},
+            m::INFO => {}
             _ => {
-                return Err(perr(format!("returned vol attr bit 0x{:08x} has no known payload size", bit)));
+                return Err(perr(format!(
+                    "returned vol attr bit 0x{:08x} has no known payload size",
+                    bit
+                )));
             }
         }
     }
@@ -836,7 +858,10 @@ pub(crate) fn parse_attribute_data(
             m::IOBLOCKSIZE => set.dir_ioblocksize = Some(cur.u32()?),
             m::DATALENGTH => set.dir_datalength = Some(cur.u64()?),
             _ => {
-                return Err(perr(format!("returned dir attr bit 0x{:08x} has no known payload size", mask)));
+                return Err(perr(format!(
+                    "returned dir attr bit 0x{:08x} has no known payload size",
+                    mask
+                )));
             }
         }
     }
@@ -860,7 +885,10 @@ pub(crate) fn parse_attribute_data(
             m::RSRCLENGTH => set.file_rsrclength = Some(cur.u64()?),
             m::RSRCALLOCSIZE => set.file_rsrcallocsize = Some(cur.u64()?),
             _ => {
-                return Err(perr(format!("returned file attr bit 0x{:08x} has no known payload size", mask)));
+                return Err(perr(format!(
+                    "returned file attr bit 0x{:08x} has no known payload size",
+                    mask
+                )));
             }
         }
     }
@@ -884,7 +912,10 @@ pub(crate) fn parse_attribute_data(
             m::ATTRIBUTION_TAG => set.attribution_tag = Some(cur.u64()?),
             m::CLONE_REFCNT => set.clone_refcnt = Some(cur.u32()?),
             _ => {
-                return Err(perr(format!("returned fork attr bit 0x{:08x} has no known payload size", mask)));
+                return Err(perr(format!(
+                    "returned fork attr bit 0x{:08x} has no known payload size",
+                    mask
+                )));
             }
         }
     }
@@ -1070,7 +1101,12 @@ pub fn fgetattrlist(fd: RawFd, spec: &AttrSpec, options: u32) -> Result<AttrSet>
 /// `getattrlistat(dirfd, name, ...)` — attrs for `name` relative to `dirfd`.
 /// `name` is a single path component or relative path; it is NOT resolved
 /// against the process cwd. Pass `fsopt::NOFOLLOW` for lstat semantics.
-pub fn getattrlistat(dirfd: RawFd, name: &std::ffi::OsStr, spec: &AttrSpec, options: u32) -> Result<AttrSet> {
+pub fn getattrlistat(
+    dirfd: RawFd,
+    name: &std::ffi::OsStr,
+    spec: &AttrSpec,
+    options: u32,
+) -> Result<AttrSet> {
     let mut s = *spec;
     s.common |= cmn::RETURNED_ATTRS;
     let al = AttrListRaw::new(&s);
@@ -1138,8 +1174,7 @@ pub(crate) fn parse_bulk_entries(buf: &[u8], count: i32) -> Result<Vec<AttrSet>>
         if pos + 24 > buf.len() {
             return Err(perr("bulk entry header out of bounds"));
         }
-        let entry_len =
-            u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        let entry_len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
         if entry_len < 24 || pos + entry_len > buf.len() {
             return Err(perr(format!(
                 "bad bulk entry_len {} at offset {} (buf {})",
@@ -1171,15 +1206,23 @@ pub(crate) fn parse_bulk_entries(buf: &[u8], count: i32) -> Result<Vec<AttrSet>>
 mod tests {
     use super::*;
 
-    fn w32(b: &mut Vec<u8>, v: u32) { b.extend_from_slice(&v.to_le_bytes()); }
-    fn w64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
-    fn wi64(b: &mut Vec<u8>, v: i64) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn w32(b: &mut Vec<u8>, v: u32) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn w64(b: &mut Vec<u8>, v: u64) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn wi64(b: &mut Vec<u8>, v: i64) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
 
     /// One getattrlistbulk entry: `[u32 entry_len][5×u32 bitmaps][data]`.
     fn bulk_entry(common: u32, vol: u32, dir: u32, file: u32, fork: u32, data: &[u8]) -> Vec<u8> {
         let mut b = Vec::new();
         w32(&mut b, (24 + data.len()) as u32);
-        for g in [common, vol, dir, file, fork] { w32(&mut b, g); }
+        for g in [common, vol, dir, file, fork] {
+            w32(&mut b, g);
+        }
         b.extend_from_slice(data);
         b
     }
@@ -1196,12 +1239,12 @@ mod tests {
         // data layout: NAME attrref(8) | OBJTYPE u32 | MODTIME ts(16) |
         //              FLAGS u32 | "foo.txt\0" blob
         let mut data = Vec::new();
-        w32(&mut data, 32);            // attr_dataoffset: field@0 → blob@32
-        w32(&mut data, 7);             // attr_length incl NUL
-        w32(&mut data, 1);             // VREG
+        w32(&mut data, 32); // attr_dataoffset: field@0 → blob@32
+        w32(&mut data, 7); // attr_length incl NUL
+        w32(&mut data, 1); // VREG
         wi64(&mut data, 1_700_000_000); // modtime.sec
-        wi64(&mut data, 123);           // modtime.nsec
-        w32(&mut data, 0x20);           // UF_COMPRESSED
+        wi64(&mut data, 123); // modtime.nsec
+        w32(&mut data, 0x20); // UF_COMPRESSED
         data.extend_from_slice(b"foo.txt\0");
 
         let common = cmn::NAME | cmn::OBJTYPE | cmn::MODTIME | cmn::FLAGS | cmn::RETURNED_ATTRS;
@@ -1222,10 +1265,12 @@ mod tests {
     fn bulk_entries_two_records_in_one_buffer() {
         // entry A: NAME only → "a.bin\0"; entry B: NAME only → "b.bin\0"
         let mut da = Vec::new();
-        w32(&mut da, 8); w32(&mut da, 6); // ref → blob@8 len 6
+        w32(&mut da, 8);
+        w32(&mut da, 6); // ref → blob@8 len 6
         da.extend_from_slice(b"a.bin\0");
         let mut db = Vec::new();
-        w32(&mut db, 8); w32(&mut db, 6);
+        w32(&mut db, 8);
+        w32(&mut db, 6);
         db.extend_from_slice(b"b.bin\0");
 
         let mut buf = bulk_entry(cmn::NAME, 0, 0, 0, 0, &da);
@@ -1286,7 +1331,8 @@ mod tests {
         // NAME blob covers pos 8..14; append non-zero junk after it that
         // no attrreference covers → Parse error (kernel-contract check).
         let mut data = Vec::new();
-        w32(&mut data, 8); w32(&mut data, 6);
+        w32(&mut data, 8);
+        w32(&mut data, 6);
         data.extend_from_slice(b"a.bin\0");
         data.extend_from_slice(b"JUNK"); // 4 non-zero uncovered bytes
         let buf = bulk_entry(cmn::NAME, 0, 0, 0, 0, &data);
@@ -1297,7 +1343,8 @@ mod tests {
     fn bulk_entry_zero_trailing_padding_ok() {
         // same as above but padding is zero → accepted (kernel pads records)
         let mut data = Vec::new();
-        w32(&mut data, 8); w32(&mut data, 6);
+        w32(&mut data, 8);
+        w32(&mut data, 6);
         data.extend_from_slice(b"a.bin\0");
         data.extend_from_slice(&[0u8; 8]);
         let buf = bulk_entry(cmn::NAME, 0, 0, 0, 0, &data);
@@ -1310,11 +1357,17 @@ mod tests {
         // common=OBJID, file=ALLOCSIZE|DATALENGTH, fork=LINKID
         let mut data = Vec::new();
         w64(&mut data, 0x1234_5678_9ABC_DEF0); // OBJID
-        w64(&mut data, 4096);                   // ALLOCSIZE
-        w64(&mut data, 100);                    // DATALENGTH
-        w64(&mut data, 0x5555_6666);            // LINKID
-        let buf = bulk_entry(cmn::OBJID, 0, 0,
-            file::ALLOCSIZE | file::DATALENGTH, cmnext::LINKID, &data);
+        w64(&mut data, 4096); // ALLOCSIZE
+        w64(&mut data, 100); // DATALENGTH
+        w64(&mut data, 0x5555_6666); // LINKID
+        let buf = bulk_entry(
+            cmn::OBJID,
+            0,
+            0,
+            file::ALLOCSIZE | file::DATALENGTH,
+            cmnext::LINKID,
+            &data,
+        );
         let sets = parse_bulk_entries(&buf, 1).expect("parse");
         let s = &sets[0];
         assert_eq!(s.objid, Some(0x1234_5678_9ABC_DEF0));
@@ -1339,10 +1392,18 @@ mod tests {
         // bitmap-block variant (bitmap_block=true), as getattrlist uses.
         let mut data = Vec::new();
         // 20-byte returned-bitmap block: common = FLAGS only
-        for _ in 0..5 { w32(&mut data, 0); }
+        for _ in 0..5 {
+            w32(&mut data, 0);
+        }
         data[0..4].copy_from_slice(&cmn::FLAGS.to_le_bytes());
         w32(&mut data, 0x8000_0004); // SF_NOUNLINK | SF_IMMUTABLE-ish bits
-        let bits = GroupBits { common: cmn::FLAGS, vol: 0, dir: 0, file: 0, fork: 0 };
+        let bits = GroupBits {
+            common: cmn::FLAGS,
+            vol: 0,
+            dir: 0,
+            file: 0,
+            fork: 0,
+        };
         let set = parse_attribute_data(&data, &bits, true).expect("parse");
         assert_eq!(set.flags, Some(0x8000_0004));
     }

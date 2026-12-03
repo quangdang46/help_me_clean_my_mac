@@ -60,12 +60,7 @@ pub enum OsLogLevel {
 /// `hmcm.oslog` target with `subsystem`/`category` fields — this IS
 /// the baseline until the binary layer wires real `os_log` (see
 /// module docs). Never fails, never blocks.
-pub fn os_log_write(
-    level: OsLogLevel,
-    subsystem: &str,
-    category: &str,
-    message: &str,
-) {
+pub fn os_log_write(level: OsLogLevel, subsystem: &str, category: &str, message: &str) {
     match level {
         OsLogLevel::Debug | OsLogLevel::Info | OsLogLevel::Default => {
             tracing::debug!(target: "hmcm.oslog", subsystem, category, "{message}")
@@ -144,10 +139,7 @@ fn build_script(title: &str, message: &str) -> String {
 /// Run a command with a hard timeout: poll `try_wait`, kill on
 /// expiry, then collect whatever output was buffered. Returns
 /// `(timed_out, output)`. Never panics.
-fn run_capture(
-    mut cmd: Command,
-    timeout: Duration,
-) -> io::Result<(bool, Output)> {
+fn run_capture(mut cmd: Command, timeout: Duration) -> io::Result<(bool, Output)> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     let deadline = Instant::now() + timeout;
@@ -220,10 +212,7 @@ pub fn osascript_notify(title: &str, message: &str) -> DeliveryStatus {
 /// Non-blocking variant: spawns a thread and returns its join handle.
 /// The caller may `.join()` later (e.g. before writing the ledger
 /// record) or drop it for fire-and-forget.
-pub fn osascript_notify_async(
-    title: &str,
-    message: &str,
-) -> JoinHandle<DeliveryStatus> {
+pub fn osascript_notify_async(title: &str, message: &str) -> JoinHandle<DeliveryStatus> {
     let t = title.to_string();
     let m = message.to_string();
     std::thread::spawn(move || osascript_once(&t, &m))

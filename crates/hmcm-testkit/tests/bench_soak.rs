@@ -20,9 +20,7 @@
 //!
 //! HARD RULE: synthetic replay data only — no filesystem access at all.
 
-use hmcm_testkit::benchutil::{
-    bench_enabled, env_u64, sample_rss_bytes, BenchReport, BenchTimer,
-};
+use hmcm_testkit::benchutil::{bench_enabled, env_u64, sample_rss_bytes, BenchReport, BenchTimer};
 use hmcm_testkit::replay::{
     replay, CaseDecider, FixtureMeta, ReplayCase, ReplayFixture, ReplayOptions,
 };
@@ -173,7 +171,11 @@ fn rss_24h_soak_replay_cycles() {
     if let Some(r) = rss_end {
         report.metric("rss_end_bytes", r as f64, "bytes");
         if let Some(s) = rss_start {
-            report.metric("rss_growth_bytes", (r as i64 - s as i64).max(0) as f64, "bytes");
+            report.metric(
+                "rss_growth_bytes",
+                (r as i64 - s as i64).max(0) as f64,
+                "bytes",
+            );
         }
     }
     report.metric("unexplained_regressions", unexplained as f64, "count");
@@ -205,9 +207,7 @@ fn rss_24h_soak_replay_cycles() {
         Some(0.0),
     );
 
-    let path = report
-        .write_default()
-        .expect("bench report write");
+    let path = report.write_default().expect("bench report write");
     eprintln!("bench_soak report: {}", path.display());
     eprintln!(
         "rss soak: {} cycles × {} cases in {:.1}s, peak RSS {:.1} MiB (bound {:.0} MiB)",

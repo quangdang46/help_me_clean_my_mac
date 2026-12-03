@@ -69,7 +69,11 @@ pub fn restore_entry(
     };
     if let Err(failures) = revalidate::check_in_quarantine(&entry, &ctx) {
         return Err(QError::RevalidationFailed(
-            failures.iter().map(|f| f.to_string()).collect::<Vec<_>>().join("; "),
+            failures
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
         ));
     }
 
@@ -105,9 +109,7 @@ pub fn restore_entry(
     // stat_at is lstat-equivalent relative to the pinned parent fd.
     let mut dst_name = orig_name_os.clone();
     let mut collision_suffix = false;
-    let occupied = fs
-        .stat_at(Some(orig_fd.as_ref()), &orig_name_os)?
-        .is_some();
+    let occupied = fs.stat_at(Some(orig_fd.as_ref()), &orig_name_os)?.is_some();
     if occupied {
         collision_suffix = true;
         // bounded suffix search — each candidate re-checked; the final
@@ -155,7 +157,10 @@ pub fn restore_entry(
     let mut jp = Map::new();
     jp.insert("entry_id".into(), Value::String(entry.id.clone()));
     jp.insert("result".into(), Value::String("restored".into()));
-    jp.insert("restored_path".into(), Value::String(restored_path.to_string_lossy().into_owned()));
+    jp.insert(
+        "restored_path".into(),
+        Value::String(restored_path.to_string_lossy().into_owned()),
+    );
     jp.insert("collision_suffix".into(), Value::Bool(collision_suffix));
     jp.insert("moved_at".into(), Value::from(clock.wall().as_millis()));
     let _ = audit.journal_authoritative("note", jp.clone());

@@ -59,7 +59,7 @@ impl Default for PurgeConfig {
         PurgeConfig {
             max_total_bytes_per_volume: 100 * 1024 * 1024 * 1024, // 100GB
             max_bytes_per_cycle: 10 * 1024 * 1024 * 1024,         // 10GB
-            volume_reserve_bytes: 5 * 1024 * 1024 * 1024,          // 5GB
+            volume_reserve_bytes: 5 * 1024 * 1024 * 1024,         // 5GB
             meta_overhead_per_entry: 4 * 1024,
             min_purge_interval: Duration::from_secs(600),
             suspend_on_critical_pressure: true,
@@ -206,7 +206,11 @@ pub fn purge_entry(
 ) -> Result<PurgeOutcome, QError> {
     let now = clock.wall();
     let volume_key_json = serde_json::to_string(&entry.volume).map_err(HmcmError::Json)?;
-    let vol_bytes = index::volume_bytes(db, &volume_key_json, &["quarantined", "move_in_progress", "intent"])?;
+    let vol_bytes = index::volume_bytes(
+        db,
+        &volume_key_json,
+        &["quarantined", "move_in_progress", "intent"],
+    )?;
     let vol_count = index::volume_entry_count(db, &volume_key_json)?;
     let attempt_allowed = tracker.allow_attempt(&entry.id, now, cfg.min_purge_interval);
 
@@ -267,7 +271,13 @@ pub fn purge_entry(
     let parent_fd: SharedFd = fs.open_dir_pinned(&parent_canon)?;
 
     let mut stats = DeleteStats::default();
-    match delete_tree_at(fs.as_ref(), parent_fd.as_ref(), &name_os, cfg.delete_entry_cap, &mut stats) {
+    match delete_tree_at(
+        fs.as_ref(),
+        parent_fd.as_ref(),
+        &name_os,
+        cfg.delete_entry_cap,
+        &mut stats,
+    ) {
         Ok(()) => {
             let _ = fs.fullfsync_dir(parent_fd.as_ref());
             // durable purge record + index update
@@ -345,14 +355,14 @@ fn delete_node(
     let meta = fs
         .stat_at(Some(dirfd), name)
         .map_err(DeleteError::Fs)?
-        .ok_or(DeleteError::Fs(HmcmError::NotFound(name.to_string_lossy().into_owned())))?;
+        .ok_or(DeleteError::Fs(HmcmError::NotFound(
+            name.to_string_lossy().into_owned(),
+        )))?;
     stats.entries += 1;
 
     if meta.kind == hmcm_core::types::EntryKind::Dir {
         // open child dirfd relative to parent — pinned, no path strings
-        let child_fd = fs
-            .open_dir_at(dirfd, name)
-            .map_err(DeleteError::Fs)?;
+        let child_fd = fs.open_dir_at(dirfd, name).map_err(DeleteError::Fs)?;
         // enumerate + delete children post-order
         loop {
             let batch = fs
@@ -366,7 +376,8 @@ fn delete_node(
             }
         }
         // child dir's entries changed → fsync it BEFORE rmdir (§52.4 STRICT)
-        fs.fullfsync_dir(child_fd.as_ref()).map_err(DeleteError::Fs)?;
+        fs.fullfsync_dir(child_fd.as_ref())
+            .map_err(DeleteError::Fs)?;
         // dir now empty → AT_REMOVEDIR via parent dirfd
         fs.unlink_at(
             dirfd,
@@ -419,7 +430,9 @@ fn delete_bulk(
         // recurse via open_dir_at on the child name
         let child_fd = fs.open_dir_at(dirfd, &e.name).map_err(DeleteError::Fs)?;
         loop {
-            let batch = fs.bulk_entries(child_fd.as_ref(), 1024).map_err(DeleteError::Fs)?;
+            let batch = fs
+                .bulk_entries(child_fd.as_ref(), 1024)
+                .map_err(DeleteError::Fs)?;
             if batch.is_empty() {
                 break;
             }
@@ -427,7 +440,8 @@ fn delete_bulk(
                 delete_bulk(fs, child_fd.as_ref(), &sub, cap, stats)?;
             }
         }
-        fs.fullfsync_dir(child_fd.as_ref()).map_err(DeleteError::Fs)?;
+        fs.fullfsync_dir(child_fd.as_ref())
+            .map_err(DeleteError::Fs)?;
         fs.unlink_at(
             dirfd,
             &e.name,
@@ -515,9 +529,18 @@ mod tests {
         assert!(e.ttl_expired(now));
         // but with revalidation failing → Revalidation gate, not Eligible
         let gate = evaluate_eligibility(
-            &e, now, 0, 1, 0, None, PressureLevel::Green, &cfg(),
+            &e,
+            now,
+            0,
+            1,
+            0,
+            None,
+            PressureLevel::Green,
+            &cfg(),
             &Err(vec![revalidate::CheckFailure::BadState("x".into())]),
-            true, false, true,
+            true,
+            false,
+            true,
         );
         assert_eq!(gate, PurgeGate::Revalidation);
     }
@@ -527,8 +550,18 @@ mod tests {
         let now = Timestamp(1_000);
         let e = entry(QState::Quarantined, 100, 9_999_999);
         let gate = evaluate_eligibility(
-            &e, now, 0, 1, 0, None, PressureLevel::Green, &cfg(),
-            &Ok(()), true, false, true,
+            &e,
+            now,
+            0,
+            1,
+            0,
+            None,
+            PressureLevel::Green,
+            &cfg(),
+            &Ok(()),
+            true,
+            false,
+            true,
         );
         assert_eq!(gate, PurgeGate::TtlNotExpired);
     }
@@ -545,8 +578,18 @@ mod tests {
         let now = Timestamp(10_000_000);
         let e = entry(QState::Quarantined, 400_000, 5_000_000);
         let gate = evaluate_eligibility(
-            &e, now, 0, 1, 200_000, None, PressureLevel::Green, &cfg(),
-            &Ok(()), true, false, true,
+            &e,
+            now,
+            0,
+            1,
+            200_000,
+            None,
+            PressureLevel::Green,
+            &cfg(),
+            &Ok(()),
+            true,
+            false,
+            true,
         );
         assert_eq!(gate, PurgeGate::CapacityCycle);
     }
@@ -556,8 +599,18 @@ mod tests {
         let now = Timestamp(10_000_000);
         let e = entry(QState::Quarantined, 100, 5_000_000);
         let gate = evaluate_eligibility(
-            &e, now, 0, 1, 0, None, PressureLevel::Critical, &cfg(),
-            &Ok(()), true, false, true,
+            &e,
+            now,
+            0,
+            1,
+            0,
+            None,
+            PressureLevel::Critical,
+            &cfg(),
+            &Ok(()),
+            true,
+            false,
+            true,
         );
         assert_eq!(gate, PurgeGate::PressureSuspend);
     }
@@ -569,8 +622,18 @@ mod tests {
         let mut c = cfg();
         c.suspend_on_critical_pressure = false;
         let gate = evaluate_eligibility(
-            &e, now, 0, 1, 0, None, PressureLevel::Critical, &c,
-            &Ok(()), true, false, true,
+            &e,
+            now,
+            0,
+            1,
+            0,
+            None,
+            PressureLevel::Critical,
+            &c,
+            &Ok(()),
+            true,
+            false,
+            true,
         );
         assert_eq!(gate, PurgeGate::Eligible);
     }
@@ -595,8 +658,18 @@ mod tests {
             coverage: Default::default(),
         };
         let gate = evaluate_eligibility(
-            &e, now, 0, 1, 0, Some(&s), PressureLevel::Green, &cfg(),
-            &Ok(()), true, false, true,
+            &e,
+            now,
+            0,
+            1,
+            0,
+            Some(&s),
+            PressureLevel::Green,
+            &cfg(),
+            &Ok(()),
+            true,
+            false,
+            true,
         );
         assert_eq!(gate, PurgeGate::Headroom);
     }
@@ -606,13 +679,33 @@ mod tests {
         let now = Timestamp(10_000_000);
         let e = entry(QState::Quarantined, 100, 5_000_000);
         let g = evaluate_eligibility(
-            &e, now, 0, 1, 0, None, PressureLevel::Green, &cfg(),
-            &Ok(()), true, true, true,
+            &e,
+            now,
+            0,
+            1,
+            0,
+            None,
+            PressureLevel::Green,
+            &cfg(),
+            &Ok(()),
+            true,
+            true,
+            true,
         );
         assert_eq!(g, PurgeGate::Lease);
         let g = evaluate_eligibility(
-            &e, now, 0, 1, 0, None, PressureLevel::Green, &cfg(),
-            &Ok(()), false, false, true,
+            &e,
+            now,
+            0,
+            1,
+            0,
+            None,
+            PressureLevel::Green,
+            &cfg(),
+            &Ok(()),
+            false,
+            false,
+            true,
         );
         assert_eq!(g, PurgeGate::Policy);
     }
@@ -622,8 +715,18 @@ mod tests {
         let now = Timestamp(10_000_000);
         let e = entry(QState::Quarantined, 100, 5_000_000);
         let gate = evaluate_eligibility(
-            &e, now, 0, 1, 0, None, PressureLevel::Green, &cfg(),
-            &Ok(()), true, false, false,
+            &e,
+            now,
+            0,
+            1,
+            0,
+            None,
+            PressureLevel::Green,
+            &cfg(),
+            &Ok(()),
+            true,
+            false,
+            false,
         );
         assert_eq!(gate, PurgeGate::MinInterval);
     }
@@ -633,8 +736,18 @@ mod tests {
         let now = Timestamp(10_000_000);
         let e = entry(QState::Quarantined, 100, 5_000_000);
         let gate = evaluate_eligibility(
-            &e, now, 0, 1, 0, None, PressureLevel::Green, &cfg(),
-            &Ok(()), true, false, true,
+            &e,
+            now,
+            0,
+            1,
+            0,
+            None,
+            PressureLevel::Green,
+            &cfg(),
+            &Ok(()),
+            true,
+            false,
+            true,
         );
         assert_eq!(gate, PurgeGate::Eligible);
     }

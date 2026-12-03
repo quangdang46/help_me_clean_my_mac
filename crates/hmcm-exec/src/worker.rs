@@ -50,9 +50,7 @@ use crate::empty_dirs::{delete_empty_dirs, truncate_log, EmptyDirsOutcome, Trunc
 use crate::quarantine::{QuarantineMoveOutcome, QuarantineTxn};
 use crate::ratelimit::{ExecLimits, RateLimiter};
 use crate::revalidate::{revalidate_l4, L4Context, L4Hooks};
-use crate::taxonomy::{
-    classify_hmcm_error, contract_for_op, FailureClass, TerminalState,
-};
+use crate::taxonomy::{classify_hmcm_error, contract_for_op, FailureClass, TerminalState};
 use crate::verify::{schedule_points, Confounders, VerificationRecord};
 
 // ---------------------------------------------------------------------------
@@ -101,9 +99,21 @@ pub struct ExecRequest {
 }
 
 impl ExecRequest {
-    pub fn new(op: CleanOp, ctx: OpExecContext, cancel: SharedCancel) -> (Self, Receiver<ExecResult>) {
+    pub fn new(
+        op: CleanOp,
+        ctx: OpExecContext,
+        cancel: SharedCancel,
+    ) -> (Self, Receiver<ExecResult>) {
         let (tx, rx) = channel();
-        (ExecRequest { op, ctx, cancel, reply: tx }, rx)
+        (
+            ExecRequest {
+                op,
+                ctx,
+                cancel,
+                reply: tx,
+            },
+            rx,
+        )
     }
 }
 
@@ -418,9 +428,7 @@ impl ExecEngine {
             self.clock.mono_ms().saturating_sub(t0),
             &dispatch.detail,
         );
-        let commit_res = self
-            .store
-            .journal_authoritative("commit", commit_payload);
+        let commit_res = self.store.journal_authoritative("commit", commit_payload);
 
         // ---- 10. terminal state resolution --------------------------------
         let (terminal, failure, detail) = match commit_res {
@@ -433,7 +441,10 @@ impl ExecEngine {
                 (
                     TerminalState::Unrecorded,
                     Some(FailureClass::Unrecorded),
-                    format!("commit journal failed post-mutation: {e}; dispatch={:?}", dispatch.terminal),
+                    format!(
+                        "commit journal failed post-mutation: {e}; dispatch={:?}",
+                        dispatch.terminal
+                    ),
                 )
             }
             Ok(_) => {
@@ -455,7 +466,14 @@ impl ExecEngine {
         // ---- 11. sqlite txn + ledger clean_op + verification schedule -----
         let _ = self.store.ledger_append(
             "clean_op",
-            clean_op_ledger_payload(&op_id, op, terminal, delta, dispatch.quarantined_bytes, &detail),
+            clean_op_ledger_payload(
+                &op_id,
+                op,
+                terminal,
+                delta,
+                dispatch.quarantined_bytes,
+                &detail,
+            ),
             true,
         );
         let verification = VerificationRecord {
@@ -601,12 +619,10 @@ impl ExecEngine {
                 // NEVER-list + fixed-argv + version gate re-validation
                 // happen inside tool_preflight (L4Hooks) AND again inside
                 // run_tool_prune (wp8 toolprune.rs — defense in depth).
-                match self.hooks.run_tool_prune(
-                    *tool,
-                    argv,
-                    cwd.as_deref(),
-                    tool_version_detected,
-                ) {
+                match self
+                    .hooks
+                    .run_tool_prune(*tool, argv, cwd.as_deref(), tool_version_detected)
+                {
                     Ok(out) => {
                         // §11/§24.2 REPORT_ONLY: version gate or
                         // report_only cls — nothing was executed; record
@@ -848,10 +864,14 @@ impl DispatchOutcome {
 fn walk_outcome(stats: &DeleteStats, _kind: &str) -> DispatchOutcome {
     let (terminal, failure) = match (stats.outcome, stats.skip) {
         (Some(WalkOutcome::Completed), _) => (TerminalState::Committed, None),
-        (Some(WalkOutcome::Partial), _) => (TerminalState::Partial, Some(FailureClass::PartialDelete)),
+        (Some(WalkOutcome::Partial), _) => {
+            (TerminalState::Partial, Some(FailureClass::PartialDelete))
+        }
         (Some(WalkOutcome::Aborted), Some(_skip)) => (TerminalState::Skipped, None),
         (Some(WalkOutcome::Aborted), None) => (TerminalState::Aborted, Some(FailureClass::Other)),
-        (Some(WalkOutcome::Cancelled), _) => (TerminalState::Aborted, Some(FailureClass::Cancelled)),
+        (Some(WalkOutcome::Cancelled), _) => {
+            (TerminalState::Aborted, Some(FailureClass::Cancelled))
+        }
         (None, Some(skip)) => {
             // identity/fingerprint skip — correct behavior, not failure
             let _ = skip;
@@ -954,12 +974,12 @@ fn op_intent_payload(op_id: &str, op: &CleanOp, req: &ExecRequest) -> Map<String
     let mut m = Map::new();
     m.insert("op_id".into(), Value::String(op_id.into()));
     m.insert("op_kind".into(), Value::String(op.kind_name().into()));
-    m.insert(
-        "op".into(),
-        serde_json::to_value(op).unwrap_or(Value::Null),
-    );
+    m.insert("op".into(), serde_json::to_value(op).unwrap_or(Value::Null));
     m.insert("cycle_id".into(), Value::from(req.ctx.cycle_id));
-    m.insert("candidate_id".into(), Value::String(req.ctx.candidate_id.clone()));
+    m.insert(
+        "candidate_id".into(),
+        Value::String(req.ctx.candidate_id.clone()),
+    );
     m.insert("est_bytes".into(), Value::from(req.ctx.est_bytes));
     m
 }
@@ -1122,7 +1142,9 @@ fn worker_loop(mut engine: ExecEngine, rx: Receiver<WorkerMsg>) {
                 if draining && std::time::Instant::now() >= drain_deadline {
                     // past drain budget — refuse honestly, never start a
                     // new mutation during shutdown overflow.
-                    let _ = req.reply.send(refused_result(&req, "shutdown drain deadline"));
+                    let _ = req
+                        .reply
+                        .send(refused_result(&req, "shutdown drain deadline"));
                     continue;
                 }
                 let result = engine.execute(&req);
@@ -1218,11 +1240,15 @@ mod tests {
     }
 
     fn req_for(op: CleanOp) -> (ExecRequest, Receiver<ExecResult>) {
-        ExecRequest::new(op, OpExecContext {
-            mode: Mode::Enforce,
-            admitted_roots: vec![PathBuf::from("/")],
-            ..Default::default()
-        }, crate::cancel::never_cancel())
+        ExecRequest::new(
+            op,
+            OpExecContext {
+                mode: Mode::Enforce,
+                admitted_roots: vec![PathBuf::from("/")],
+                ..Default::default()
+            },
+            crate::cancel::never_cancel(),
+        )
     }
 
     #[test]
@@ -1245,11 +1271,14 @@ mod tests {
         let (mut engine, _dir) = engine_with(fs.clone(), 0);
         let (req, _rx) = req_for(op);
         let result = engine.execute(&req);
-        eprintln!("exec result: {:?} detail={}", result.terminal, result.detail);
+        eprintln!(
+            "exec result: {:?} detail={}",
+            result.terminal, result.detail
+        );
         assert_eq!(result.terminal, TerminalState::Committed);
         assert!(result.bytes_freed_measured.is_some()); // FakeFs statfs is constant → delta 0, still measured
         assert!(fs.stat_path(Path::new("/root")).unwrap().is_none()); // root removed too
-        // bead ian: the CleanOpRecord is ledger-ready with final stats
+                                                                      // bead ian: the CleanOpRecord is ledger-ready with final stats
         assert_eq!(result.record.status, "committed");
         assert_eq!(result.record.op_kind, "delete_tree");
         assert!(result.record.bytes_freed_measured.is_some());
@@ -1313,7 +1342,10 @@ mod tests {
         };
         let (req, _rx) = req_for(op);
         let result = engine.execute(&req);
-        eprintln!("journal-fail result: {:?} {}", result.terminal, result.detail);
+        eprintln!(
+            "journal-fail result: {:?} {}",
+            result.terminal, result.detail
+        );
         // health() reads the Arc<Mutex<LedgerHealth>> — shutdown doesn't
         // necessarily set Failed; journal send will fail → Abted or Refused.
         assert!(matches!(
@@ -1363,15 +1395,8 @@ mod tests {
         let q: Arc<dyn QuarantineTxn> = Arc::new(Q);
         let hooks: Arc<dyn crate::revalidate::L4Hooks> =
             Arc::new(crate::quarantine::QuarantineL4Hooks(q.clone()));
-        let mut engine = ExecEngine::new(
-            Arc::new(fs),
-            store,
-            clock,
-            hooks,
-            q,
-            test_limits(),
-        )
-        .with_settle_ms(0);
+        let mut engine =
+            ExecEngine::new(Arc::new(fs), store, clock, hooks, q, test_limits()).with_settle_ms(0);
         let op = CleanOp::QuarantineMove {
             path: canon,
             fingerprint: fp,
@@ -1451,14 +1476,13 @@ commands = [
             ),
         );
         let fs_arc: Arc<dyn hmcm_core::traits::FsOps> = Arc::new(fs);
-        let hooks: Arc<dyn crate::revalidate::L4Hooks> = Arc::new(
-            crate::toolprune::ToolPruneHooks::new(
+        let hooks: Arc<dyn crate::revalidate::L4Hooks> =
+            Arc::new(crate::toolprune::ToolPruneHooks::new(
                 Arc::new(crate::revalidate::NoopL4Hooks),
                 registry,
                 runner,
                 fs_arc.clone(),
-            ),
-        );
+            ));
         let engine = ExecEngine::new(
             fs_arc,
             store,
@@ -1578,5 +1602,4 @@ commands = [
         assert_eq!(result.skip, Some(SkipReason::ToolNeverAllowed));
         assert!(!npm_ran(&tooldir));
     }
-
 }

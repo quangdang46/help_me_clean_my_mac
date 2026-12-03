@@ -172,7 +172,10 @@ enum EntryStep {
     /// raced away (ENOENT) — not an anomaly
     Gone,
     /// anomaly recorded; `continue_walk` = policy decision
-    Anomaly { anomaly: Anomaly, continue_walk: bool },
+    Anomaly {
+        anomaly: Anomaly,
+        continue_walk: bool,
+    },
     /// hard-veto flag found live — abort the WHOLE unit (P0.1: no
     /// partial_policy override; there is no "unlink anyway" path)
     VetoAbort(SkipReason),
@@ -268,9 +271,7 @@ pub fn delete_tree(
                         stop = true;
                         break;
                     }
-                    if stats.entries_seen % CANCEL_POLL_EVERY == 0
-                        && cancel.check(clock)
-                    {
+                    if stats.entries_seen % CANCEL_POLL_EVERY == 0 && cancel.check(clock) {
                         stats.finish(WalkOutcome::Cancelled);
                         stop = true;
                         break;
@@ -556,7 +557,13 @@ mod tests {
         Arc::new(CancelToken::new())
     }
 
-    fn run(fs: &FakeFs, canon: &Path, fp: &PathFingerprint, policy: PartialPolicy, max: u32) -> DeleteStats {
+    fn run(
+        fs: &FakeFs,
+        canon: &Path,
+        fp: &PathFingerprint,
+        policy: PartialPolicy,
+        max: u32,
+    ) -> DeleteStats {
         let clock = manual_clock();
         delete_tree(fs, &*clock, canon, fp, policy, max, &mkcancel()).unwrap()
     }
@@ -577,9 +584,15 @@ mod tests {
         eprintln!(
             "DeleteTree stats: outcome={:?} skip={:?} seen={} files={} dirs={} syms={} \
              raced={} fsynced={} anomalies={:?}",
-            stats.outcome, stats.skip, stats.entries_seen, stats.files_removed,
-            stats.dirs_removed, stats.symlinks_removed, stats.raced_dirs,
-            stats.fsynced_dirs, stats.anomalies
+            stats.outcome,
+            stats.skip,
+            stats.entries_seen,
+            stats.files_removed,
+            stats.dirs_removed,
+            stats.symlinks_removed,
+            stats.raced_dirs,
+            stats.fsynced_dirs,
+            stats.anomalies
         );
         assert_eq!(stats.outcome, Some(WalkOutcome::Completed));
         assert_eq!(stats.files_removed, 2);
@@ -598,14 +611,14 @@ mod tests {
         fs.insert_dir("/root");
         fs.insert_file("/root/ok.txt", b"x");
         fs.insert_file("/root/dataless.bin", b"y");
-        fs.set_flags(
-            "/root/dataless.bin",
-            hmcm_core::types::FsFlags::SF_DATALESS,
-        );
+        fs.set_flags("/root/dataless.bin", hmcm_core::types::FsFlags::SF_DATALESS);
         let canon = fs.canonicalize(Path::new("/root")).unwrap();
         let fp = fp_for(&fs, &canon);
         let stats = run(&fs, &canon, &fp, PartialPolicy::KeepRemainder, 100_000);
-        eprintln!("veto stats: {:?} anomalies={:?}", stats.outcome, stats.anomalies);
+        eprintln!(
+            "veto stats: {:?} anomalies={:?}",
+            stats.outcome, stats.anomalies
+        );
         assert!(matches!(
             stats.outcome,
             Some(WalkOutcome::Partial | WalkOutcome::Aborted)
@@ -657,9 +670,16 @@ mod tests {
         let cancel: SharedCancel = Arc::new(CancelToken::new());
         cancel.cancel();
         // cancel is also polled at each Dir task start → stops early
-        let stats =
-            delete_tree(&fs, &*clock, &canon, &fp, PartialPolicy::AbortAll, 1_000_000, &cancel)
-                .unwrap();
+        let stats = delete_tree(
+            &fs,
+            &*clock,
+            &canon,
+            &fp,
+            PartialPolicy::AbortAll,
+            1_000_000,
+            &cancel,
+        )
+        .unwrap();
         assert_eq!(stats.outcome, Some(WalkOutcome::Cancelled));
     }
 
@@ -680,7 +700,9 @@ mod tests {
     #[test]
     fn enotempty_detection() {
         assert!(is_enotempty(&HmcmError::InvalidInput("ENOTEMPTY".into())));
-        assert!(is_enotempty(&HmcmError::Io(std::io::Error::from_raw_os_error(66))));
+        assert!(is_enotempty(&HmcmError::Io(
+            std::io::Error::from_raw_os_error(66)
+        )));
         assert!(!is_enotempty(&HmcmError::NotFound("x".into())));
     }
 
@@ -703,8 +725,12 @@ mod tests {
         let stats = run(&fs, &canon, &fp, PartialPolicy::AbortAll, 100_000);
         eprintln!(
             "anomaly stats: outcome={:?} seen={} files={} dirs={} raced={} anomalies={:?}",
-            stats.outcome, stats.entries_seen, stats.files_removed,
-            stats.dirs_removed, stats.raced_dirs, stats.anomalies
+            stats.outcome,
+            stats.entries_seen,
+            stats.files_removed,
+            stats.dirs_removed,
+            stats.raced_dirs,
+            stats.anomalies
         );
         assert!(matches!(
             stats.outcome,
@@ -712,10 +738,17 @@ mod tests {
         ));
         assert!(!stats.anomalies.is_empty(), "anomaly must be logged");
         assert!(stats.anomalies.iter().any(|a| !a.benign));
-        assert!(stats.anomalies.iter().all(|a| !a.rel_path.as_os_str().is_empty()));
+        assert!(stats
+            .anomalies
+            .iter()
+            .all(|a| !a.rel_path.as_os_str().is_empty()));
         // nothing was force-deleted: the tree is intact
-        assert!(fs.stat_path(Path::new("/root/sub/f.txt")).unwrap().is_some()
-            || fs.stat_path(Path::new("/root/top.txt")).unwrap().is_some());
+        assert!(
+            fs.stat_path(Path::new("/root/sub/f.txt"))
+                .unwrap()
+                .is_some()
+                || fs.stat_path(Path::new("/root/top.txt")).unwrap().is_some()
+        );
     }
 
     #[test]

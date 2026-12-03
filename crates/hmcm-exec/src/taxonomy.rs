@@ -115,7 +115,7 @@ pub fn classify_errno(errno: i32) -> FailureClass {
 pub fn errno_of(err: &HmcmError) -> Option<i32> {
     match err {
         HmcmError::Io(io) => io.raw_os_error(),
-        HmcmError::NotFound(_) => Some(2), // ENOENT
+        HmcmError::NotFound(_) => Some(2),          // ENOENT
         HmcmError::PermissionDenied(_) => Some(13), // EACCES
         HmcmError::Unsupported(_) => Some(45),      // ENOTSUP
         _ => None,
@@ -132,11 +132,10 @@ pub fn classify_hmcm_error(err: &HmcmError) -> FailureClass {
         HmcmError::NotFound(_) => FailureClass::PathGone,
         HmcmError::PermissionDenied(_) => FailureClass::Other,
         HmcmError::Unsupported(_) => FailureClass::Unsupported,
-        HmcmError::Io(io) => {
-            io.raw_os_error()
-                .map(classify_errno)
-                .unwrap_or(FailureClass::Other)
-        }
+        HmcmError::Io(io) => io
+            .raw_os_error()
+            .map(classify_errno)
+            .unwrap_or(FailureClass::Other),
         _ => FailureClass::Other,
     }
 }

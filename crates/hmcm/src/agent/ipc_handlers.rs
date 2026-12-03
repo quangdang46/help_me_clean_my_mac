@@ -243,7 +243,10 @@ impl LeaseIpcHandlers {
             .get("session_id")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let event = args.get("event").and_then(Value::as_str).map(str::to_string);
+        let event = args
+            .get("event")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let debounce = args.get("debounce").and_then(Value::as_bool) != Some(false);
 
         // Fail-closed BEFORE accepting: degraded store ⇒ lease evidence
@@ -340,11 +343,7 @@ impl LeaseIpcHandlers {
         let candidates: Vec<_> = mgr
             .all_entries()
             .into_iter()
-            .filter(|e| {
-                !e.is_released()
-                    && e.key().owner == owner
-                    && e.key().session_id == session
-            })
+            .filter(|e| !e.is_released() && e.key().owner == owner && e.key().session_id == session)
             .collect();
 
         let mut released = Vec::new();
@@ -441,7 +440,11 @@ mod tests {
     fn handlers(
         mgr: LeaseManager,
         clock: SharedClock,
-    ) -> (LeaseIpcHandlers, Arc<Mutex<LeaseManager>>, Arc<RecordingSink>) {
+    ) -> (
+        LeaseIpcHandlers,
+        Arc<Mutex<LeaseManager>>,
+        Arc<RecordingSink>,
+    ) {
         let leases = Arc::new(Mutex::new(mgr));
         let sink = Arc::new(RecordingSink::default());
         let h = LeaseIpcHandlers::new(leases.clone(), sink.clone(), clock);
@@ -466,8 +469,10 @@ mod tests {
         let (mgr, c) = mgr_with(Arc::new(NoopProbe), Arc::new(MemoryLeaseStore::new()));
         let (h, _l, sink) = handlers(mgr, c);
         let r = h
-            .lease_scan(&json!({"path": "/repo", "owner": "devin", "session_id": "s1",
-                                "agent": "devin", "event": "SessionStart", "scope": "cwd"}))
+            .lease_scan(
+                &json!({"path": "/repo", "owner": "devin", "session_id": "s1",
+                                "agent": "devin", "event": "SessionStart", "scope": "cwd"}),
+            )
             .unwrap();
         assert_eq!(r["accepted"], true);
         assert_eq!(r["scope"], "cwd");
@@ -485,13 +490,9 @@ mod tests {
         let c = mc.clone() as SharedClock;
         let mgr = LeaseManager::in_memory(LeaseConfig::default(), c.clone());
         let (h, _l, sink) = handlers(mgr, c);
-        let args = || {
-            json!({"path": "/repo", "owner": "devin", "session_id": "s1", "scope": "cwd"})
-        };
-        assert_eq!(
-            h.lease_scan(&args()).unwrap()["accepted"],
-            true
-        );
+        let args =
+            || json!({"path": "/repo", "owner": "devin", "session_id": "s1", "scope": "cwd"});
+        assert_eq!(h.lease_scan(&args()).unwrap()["accepted"], true);
 
         // Same session+root inside the window → debounced, no sink call.
         let r = h.lease_scan(&args()).unwrap();
@@ -501,19 +502,12 @@ mod tests {
         assert_eq!(sink.hints.lock().unwrap().len(), 1);
 
         // Different session same root → independent debounce key → accepted.
-        let other =
-            json!({"path": "/repo", "owner": "devin", "session_id": "s2", "scope": "cwd"});
-        assert_eq!(
-            h.lease_scan(&other).unwrap()["accepted"],
-            true
-        );
+        let other = json!({"path": "/repo", "owner": "devin", "session_id": "s2", "scope": "cwd"});
+        assert_eq!(h.lease_scan(&other).unwrap()["accepted"], true);
 
         // After the window the original key accepts again.
         mc.advance(61_000);
-        assert_eq!(
-            h.lease_scan(&args()).unwrap()["accepted"],
-            true
-        );
+        assert_eq!(h.lease_scan(&args()).unwrap()["accepted"], true);
         assert_eq!(sink.hints.lock().unwrap().len(), 3);
     }
 
@@ -541,14 +535,8 @@ mod tests {
             json!({"path": "/repo", "owner": "devin", "session_id": "s1",
                    "scope": "cwd", "debounce": false})
         };
-        assert_eq!(
-            h.lease_scan(&args()).unwrap()["accepted"],
-            true
-        );
-        assert_eq!(
-            h.lease_scan(&args()).unwrap()["accepted"],
-            true
-        );
+        assert_eq!(h.lease_scan(&args()).unwrap()["accepted"], true);
+        assert_eq!(h.lease_scan(&args()).unwrap()["accepted"], true);
         assert_eq!(sink.hints.lock().unwrap().len(), 2);
     }
 
@@ -557,9 +545,9 @@ mod tests {
         let (mgr, c) = mgr_with(Arc::new(NoopProbe), Arc::new(MemoryLeaseStore::new()));
         let (h, _l, _s) = handlers(mgr, c);
         for bad in [
-            json!({"owner": "devin"}),                        // no path
-            json!({"path": 42}),                             // path not string
-            json!({"path": "/x", "scope": "bogus"}),         // bad scope
+            json!({"owner": "devin"}),               // no path
+            json!({"path": 42}),                     // path not string
+            json!({"path": "/x", "scope": "bogus"}), // bad scope
         ] {
             let e = h.lease_scan(&bad).unwrap_err();
             assert_eq!(e.code.as_str(), codes::E_ARG);
@@ -630,10 +618,10 @@ mod tests {
         let (mgr, c) = mgr_with(Arc::new(NoopProbe), Arc::new(MemoryLeaseStore::new()));
         let (h, _l, _s) = handlers(mgr, c);
         for bad in [
-            json!({"session_id": "s1"}),                    // no owner
-            json!({"owner": "devin"}),                      // no session_id
-            json!({"owner": "", "session_id": "s1"}),       // empty owner
-            json!({"owner": "devin", "session_id": ""}),    // empty session
+            json!({"session_id": "s1"}),                 // no owner
+            json!({"owner": "devin"}),                   // no session_id
+            json!({"owner": "", "session_id": "s1"}),    // empty owner
+            json!({"owner": "devin", "session_id": ""}), // empty session
         ] {
             let e = h.lease_release_candidate(&bad).unwrap_err();
             assert_eq!(e.code.as_str(), codes::E_ARG);
@@ -730,13 +718,9 @@ mod tests {
     #[test]
     fn system_clock_smoke() {
         // SystemClock is what the daemon will pass at startup.
-        let mgr = LeaseManager::in_memory(
-            LeaseConfig::default(),
-            Arc::new(SystemClock::new()),
-        );
+        let mgr = LeaseManager::in_memory(LeaseConfig::default(), Arc::new(SystemClock::new()));
         let leases = Arc::new(Mutex::new(mgr));
-        let h =
-            LeaseIpcHandlers::with_noop_sink(leases, Arc::new(SystemClock::new()));
+        let h = LeaseIpcHandlers::with_noop_sink(leases, Arc::new(SystemClock::new()));
         let r = h.lease_scan(&json!({"path": "/tmp"})).unwrap();
         assert_eq!(r["accepted"], true);
     }

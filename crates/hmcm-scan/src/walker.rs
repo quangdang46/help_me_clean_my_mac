@@ -40,17 +40,17 @@ use hmcm_core::clock::{Clock, Timestamp};
 use hmcm_core::coverage::Coverage;
 use hmcm_core::error::HmcmError;
 use hmcm_core::fingerprint::PathFingerprint;
+use hmcm_core::traits::MountInfo;
 use hmcm_core::traits::{FsOps, ProcOps, ProcPathRef, VolumeOps};
 use hmcm_core::types::{EntryKind, FsFlags, FsMeta};
 use hmcm_core::verdict::StructuralSignals;
-use hmcm_core::traits::MountInfo;
 use hmcm_core::volume::VolumeKey;
 
 use crate::classify::{AuditReport, ClassifyInput};
 use crate::evidence::CandidateWalk;
 use crate::walkfd::{
-    aggregate, emit_pub, walk_tree, WalkConfig, WalkEvent, WalkEventKind, WalkStats,
-    WalkedEntry, ANCESTOR_DEPTH, NONE,
+    aggregate, emit_pub, walk_tree, WalkConfig, WalkEvent, WalkEventKind, WalkStats, WalkedEntry,
+    ANCESTOR_DEPTH, NONE,
 };
 
 // ---------------------------------------------------------------------------
@@ -256,10 +256,7 @@ impl<'a> VolumeResolver<'a> {
                     if canon.starts_with(&m.path) {
                         let better = match &best {
                             None => true,
-                            Some(b) => {
-                                m.path.components().count()
-                                    > b.path.components().count()
-                            }
+                            Some(b) => m.path.components().count() > b.path.components().count(),
                         };
                         if better {
                             best = Some(m.clone());
@@ -310,7 +307,11 @@ impl<'a> VolumeResolver<'a> {
 // Process sweep — once per scan_root (spec §5.1/§46)
 // ---------------------------------------------------------------------------
 
-fn push_proc_ref(refs: &mut Vec<ProcPathRef>, index: &mut HashMap<(u64, u64), Vec<u32>>, r: ProcPathRef) {
+fn push_proc_ref(
+    refs: &mut Vec<ProcPathRef>,
+    index: &mut HashMap<(u64, u64), Vec<u32>>,
+    r: ProcPathRef,
+) {
     if r.dev != 0 || r.ino != 0 {
         index
             .entry((r.dev, r.ino))
@@ -462,7 +463,10 @@ fn build_candidates(
         let sibling_names = if e.parent != NONE {
             child_lists[e.parent as usize].clone()
         } else {
-            above_root_names.first().cloned().unwrap_or_else(|| empty.clone())
+            above_root_names
+                .first()
+                .cloned()
+                .unwrap_or_else(|| empty.clone())
         };
 
         // ancestor_names: names inside each ancestor dir, nearest first,
@@ -507,7 +511,7 @@ fn build_candidates(
             private_bytes_est: None, // GAP: not in BulkEntry
             fs_flags: e.fs_flags,
             ext_flags: e.ext_flags,
-            clone_id: None,   // GAP: not in BulkEntry
+            clone_id: None,     // GAP: not in BulkEntry
             clone_refcnt: None, // GAP: not in BulkEntry
             dataless: e.fs_flags.contains(FsFlags::SF_DATALESS),
             mtime_ns: e.mtime_ns,
@@ -702,17 +706,25 @@ mod tests {
         let (fs, vol, proc) = fixture();
         let clk = clock();
         let cfg = WalkConfig::default();
-        let res = scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk)
-            .expect("scan");
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
         // root + proj + Cargo.toml + target + a.o + b.o + deep + c.o + link + empty = 10
-        assert_eq!(res.candidates.len(), 10, "candidates: {:?}", res.candidates.iter().map(|c| c.walk.canonical.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            res.candidates.len(),
+            10,
+            "candidates: {:?}",
+            res.candidates
+                .iter()
+                .map(|c| c.walk.canonical.clone())
+                .collect::<Vec<_>>()
+        );
         let target = find(&res.candidates, "target");
         // a.o(100)+b.o(200)+c.o(50) logical; dirs contribute ~0
         assert_eq!(target.walk.file_count, 3);
         assert!(target.walk.size_bytes >= 350);
         assert!(target.walk.allocated_bytes >= 350);
         assert_eq!(target.walk.structural.entry_count_est, 5); // target+deep+3 files
-        // symlink recorded but NOT descended: /scan/link has no children
+                                                               // symlink recorded but NOT descended: /scan/link has no children
         let link = find(&res.candidates, "link");
         assert_eq!(link.walk.kind, EntryKind::Symlink);
         assert!(link.child_names.is_empty());
@@ -737,18 +749,20 @@ mod tests {
         let clk = clock();
         let mut cfg = WalkConfig::default();
         cfg.max_depth = 1; // root(0) + children(1) opened; deeper recorded only
-        let res = scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk)
-            .expect("scan");
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
         // proj opened (depth1); target is depth2 → recorded, not opened ⇒
         // its children (a.o etc.) absent.
         assert!(res
             .candidates
             .iter()
             .all(|c| !c.walk.canonical.ends_with("a.o")));
-        assert!(res
-            .events
-            .iter()
-            .any(|e| matches!(e.kind, WalkEventKind::BudgetExhausted { budget: BudgetKind::MaxDepth })));
+        assert!(res.events.iter().any(|e| matches!(
+            e.kind,
+            WalkEventKind::BudgetExhausted {
+                budget: BudgetKind::MaxDepth
+            }
+        )));
         assert!(res.stats.budget_skipped_dirs > 0);
         // walk itself completed (not a global stop)
         assert_eq!(res.stats.stop, None);
@@ -760,8 +774,8 @@ mod tests {
         let clk = clock();
         let mut cfg = WalkConfig::default();
         cfg.max_entries_total = 3; // root + 2 children
-        let res = scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk)
-            .expect("scan");
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
         assert!(res.candidates.len() <= 4);
         assert_eq!(res.stats.stop, Some(BudgetKind::MaxEntriesTotal));
         assert!(res.stats.budget_skipped_dirs > 0);
@@ -778,16 +792,33 @@ mod tests {
             fn open_dir_pinned(&self, c: &Path) -> Result<hmcm_core::traits::SharedFd, HmcmError> {
                 self.inner.open_dir_pinned(c)
             }
-            fn open_dir_at(&self, d: &dyn hmcm_core::traits::Fd, n: &std::ffi::OsStr) -> Result<hmcm_core::traits::SharedFd, HmcmError> {
+            fn open_dir_at(
+                &self,
+                d: &dyn hmcm_core::traits::Fd,
+                n: &std::ffi::OsStr,
+            ) -> Result<hmcm_core::traits::SharedFd, HmcmError> {
                 self.inner.open_dir_at(d, n)
             }
-            fn open_file_at(&self, d: Option<&dyn hmcm_core::traits::Fd>, p: &Path, f: hmcm_core::traits::OpenFlags) -> Result<hmcm_core::traits::SharedFd, HmcmError> {
+            fn open_file_at(
+                &self,
+                d: Option<&dyn hmcm_core::traits::Fd>,
+                p: &Path,
+                f: hmcm_core::traits::OpenFlags,
+            ) -> Result<hmcm_core::traits::SharedFd, HmcmError> {
                 self.inner.open_file_at(d, p, f)
             }
-            fn bulk_entries(&self, d: &dyn hmcm_core::traits::Fd, m: usize) -> Result<Vec<hmcm_core::traits::BulkEntry>, HmcmError> {
+            fn bulk_entries(
+                &self,
+                d: &dyn hmcm_core::traits::Fd,
+                m: usize,
+            ) -> Result<Vec<hmcm_core::traits::BulkEntry>, HmcmError> {
                 self.inner.bulk_entries(d, m)
             }
-            fn stat_at(&self, d: Option<&dyn hmcm_core::traits::Fd>, n: &std::ffi::OsStr) -> Result<Option<FsMeta>, HmcmError> {
+            fn stat_at(
+                &self,
+                d: Option<&dyn hmcm_core::traits::Fd>,
+                n: &std::ffi::OsStr,
+            ) -> Result<Option<FsMeta>, HmcmError> {
                 let mut r = self.inner.stat_at(d, n)?;
                 if n.to_str() == Some("escape_me") {
                     if let Some(m) = r.as_mut() {
@@ -799,10 +830,22 @@ mod tests {
             fn stat_path(&self, p: &Path) -> Result<Option<FsMeta>, HmcmError> {
                 self.inner.stat_path(p)
             }
-            fn unlink_at(&self, d: &dyn hmcm_core::traits::Fd, n: &std::ffi::OsStr, f: hmcm_core::traits::UnlinkFlags) -> Result<(), HmcmError> {
+            fn unlink_at(
+                &self,
+                d: &dyn hmcm_core::traits::Fd,
+                n: &std::ffi::OsStr,
+                f: hmcm_core::traits::UnlinkFlags,
+            ) -> Result<(), HmcmError> {
                 self.inner.unlink_at(d, n, f)
             }
-            fn rename_atx(&self, a: &dyn hmcm_core::traits::Fd, b: &std::ffi::OsStr, c: &dyn hmcm_core::traits::Fd, d: &std::ffi::OsStr, f: hmcm_core::traits::RenameFlags) -> Result<(), HmcmError> {
+            fn rename_atx(
+                &self,
+                a: &dyn hmcm_core::traits::Fd,
+                b: &std::ffi::OsStr,
+                c: &dyn hmcm_core::traits::Fd,
+                d: &std::ffi::OsStr,
+                f: hmcm_core::traits::RenameFlags,
+            ) -> Result<(), HmcmError> {
                 self.inner.rename_atx(a, b, c, d, f)
             }
             fn fullfsync_file(&self, f: &dyn hmcm_core::traits::Fd) -> Result<(), HmcmError> {
@@ -811,10 +854,18 @@ mod tests {
             fn fullfsync_dir(&self, d: &dyn hmcm_core::traits::Fd) -> Result<(), HmcmError> {
                 self.inner.fullfsync_dir(d)
             }
-            fn write_at(&self, f: &dyn hmcm_core::traits::Fd, b: &[u8]) -> Result<usize, HmcmError> {
+            fn write_at(
+                &self,
+                f: &dyn hmcm_core::traits::Fd,
+                b: &[u8],
+            ) -> Result<usize, HmcmError> {
                 self.inner.write_at(f, b)
             }
-            fn read_at(&self, f: &dyn hmcm_core::traits::Fd, b: &mut [u8]) -> Result<usize, HmcmError> {
+            fn read_at(
+                &self,
+                f: &dyn hmcm_core::traits::Fd,
+                b: &mut [u8],
+            ) -> Result<usize, HmcmError> {
                 self.inner.read_at(f, b)
             }
             fn canonicalize(&self, p: &Path) -> Result<PathBuf, HmcmError> {
@@ -910,14 +961,19 @@ mod tests {
             );
         let clk = clock();
         let cfg = WalkConfig::default();
-        let res = scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk)
-            .expect("scan");
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
         assert_eq!(res.proc.pids_seen, 1);
         assert!(res.proc.fd_sweep_completed);
         assert_eq!(res.proc.refs.len(), 1);
         // cross-check helper: a.o candidate touched by the open fd
         let a = find(&res.candidates, "a.o");
-        let id = a.walk.fingerprint.as_ref().and_then(|f| f.identity).expect("fp");
+        let id = a
+            .walk
+            .fingerprint
+            .as_ref()
+            .and_then(|f| f.identity)
+            .expect("fp");
         let hits = res.proc.refs_touching(id.dev, id.ino, &a.walk.canonical);
         assert_eq!(hits.len(), 1);
     }
@@ -925,12 +981,14 @@ mod tests {
     #[test]
     fn time_budget_stops_walk() {
         let (fs, vol, proc) = fixture();
-        let clk = TickClock { n: AtomicU64::new(0) };
+        let clk = TickClock {
+            n: AtomicU64::new(0),
+        };
         let mut cfg = WalkConfig::default();
         cfg.time_budget = Some(std::time::Duration::from_millis(3));
         // mono advances 1ms per read → deadline fires within a few checks
-        let res = scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk)
-            .expect("scan");
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
         assert_eq!(res.stats.stop, Some(BudgetKind::TimeBudget));
     }
 
@@ -939,8 +997,8 @@ mod tests {
         let (fs, vol, proc) = fixture();
         let clk = clock();
         let cfg = WalkConfig::default();
-        let res = scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk)
-            .expect("scan");
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
         let mut cov = Coverage::default();
         cov.fd_sweep_completed = true;
         cov.region_sweep_completed = true;
@@ -955,8 +1013,8 @@ mod tests {
         let (fs, vol, proc) = fixture();
         let clk = clock();
         let cfg = WalkConfig::default();
-        let res = scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk)
-            .expect("scan");
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
         let proj = find(&res.candidates, "proj");
         let input = proj.classify_input(Path::new("/Users/x"), "macos", None, None);
         assert_eq!(input.canonical, proj.walk.canonical);

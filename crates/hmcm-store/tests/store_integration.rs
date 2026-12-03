@@ -71,8 +71,12 @@ fn journal_append_reopen_replay() {
     {
         let (mut j, recs) = Journal::open(&jp, &*c).unwrap();
         assert!(recs.is_empty());
-        let s1 = j.append("qintent", payload(&[("entry_id", json!("e1"))]), &*c, true).unwrap();
-        let s2 = j.append("qcommit", payload(&[("entry_id", json!("e1"))]), &*c, true).unwrap();
+        let s1 = j
+            .append("qintent", payload(&[("entry_id", json!("e1"))]), &*c, true)
+            .unwrap();
+        let s2 = j
+            .append("qcommit", payload(&[("entry_id", json!("e1"))]), &*c, true)
+            .unwrap();
         assert_eq!(s1, JournalSeq(1));
         assert_eq!(s2, JournalSeq(2));
     }
@@ -94,8 +98,10 @@ fn journal_torn_tail_truncated_on_open() {
 
     {
         let (mut j, _) = Journal::open(&jp, &*c).unwrap();
-        j.append("qintent", payload(&[("entry_id", json!("e1"))]), &*c, true).unwrap();
-        j.append("qcommit", payload(&[("entry_id", json!("e1"))]), &*c, true).unwrap();
+        j.append("qintent", payload(&[("entry_id", json!("e1"))]), &*c, true)
+            .unwrap();
+        j.append("qcommit", payload(&[("entry_id", json!("e1"))]), &*c, true)
+            .unwrap();
     }
     let good_len = fs::metadata(&jp).unwrap().len();
 
@@ -120,7 +126,11 @@ fn journal_crc_corruption_detected() {
         j.append("b", payload(&[]), &*c, true).unwrap();
     }
     // corrupt the FIRST line's payload → crc mismatch → replay stops there
-    let mut lines: Vec<String> = fs::read_to_string(&jp).unwrap().lines().map(String::from).collect();
+    let mut lines: Vec<String> = fs::read_to_string(&jp)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
     lines[0] = lines[0].replace("\"a\"", "\"X\"");
     fs::write(&jp, lines.join("\n") + "\n").unwrap();
     let recs = journal::read_all(&jp).unwrap();
@@ -137,13 +147,23 @@ fn ledger_append_and_read_range() {
     let mut l = Ledger::open(&ld).unwrap();
 
     let t0 = c.wall().as_millis();
-    l.append(kinds::SCAN_CYCLE, payload(&[("cycle", json!(1))]), &*c, false).unwrap();
-    l.append(kinds::CLEAN_OP, payload(&[("op", json!("x"))]), &*c, true).unwrap();
-    l.append(kinds::HEARTBEAT, payload(&[]), &*c, false).unwrap();
+    l.append(
+        kinds::SCAN_CYCLE,
+        payload(&[("cycle", json!(1))]),
+        &*c,
+        false,
+    )
+    .unwrap();
+    l.append(kinds::CLEAN_OP, payload(&[("op", json!("x"))]), &*c, true)
+        .unwrap();
+    l.append(kinds::HEARTBEAT, payload(&[]), &*c, false)
+        .unwrap();
 
     // read back via a fresh Ledger (same dir)
     let l2 = Ledger::open(&ld).unwrap();
-    let recs = l2.read_range(t0 - 1, t0 + 60_000, &[kinds::CLEAN_OP]).unwrap();
+    let recs = l2
+        .read_range(t0 - 1, t0 + 60_000, &[kinds::CLEAN_OP])
+        .unwrap();
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].kind, kinds::CLEAN_OP);
     assert_eq!(recs[0].payload.get("op").unwrap(), &json!("x"));
@@ -211,7 +231,10 @@ struct MapProbe {
 }
 impl FsProbe for MapProbe {
     fn exists(&self, path: &Path) -> bool {
-        *self.files.get(&path.to_string_lossy().to_string()).unwrap_or(&false)
+        *self
+            .files
+            .get(&path.to_string_lossy().to_string())
+            .unwrap_or(&false)
     }
     fn canonical(&self, path: &Path) -> Option<PathBuf> {
         Some(path.to_path_buf())
@@ -228,36 +251,67 @@ fn recovery_classifies_all_four_states() {
     {
         let (mut j, _) = Journal::open(&jp, &*c).unwrap();
         // case 1: intent only, src exists dst absent → Aborted
-        j.append("qintent", payload(&[
-            ("entry_id", json!("a")),
-            ("original", json!("/src/a")),
-            ("quarantine_path", json!("/q/a")),
-        ]), &*c, true).unwrap();
+        j.append(
+            "qintent",
+            payload(&[
+                ("entry_id", json!("a")),
+                ("original", json!("/src/a")),
+                ("quarantine_path", json!("/q/a")),
+            ]),
+            &*c,
+            true,
+        )
+        .unwrap();
         // case 2: intent only, src absent dst exists → MovedUncommitted
-        j.append("qintent", payload(&[
-            ("entry_id", json!("b")),
-            ("original", json!("/src/b")),
-            ("quarantine_path", json!("/q/b")),
-        ]), &*c, true).unwrap();
+        j.append(
+            "qintent",
+            payload(&[
+                ("entry_id", json!("b")),
+                ("original", json!("/src/b")),
+                ("quarantine_path", json!("/q/b")),
+            ]),
+            &*c,
+            true,
+        )
+        .unwrap();
         // case 3: committed → Committed
-        j.append("qintent", payload(&[
-            ("entry_id", json!("c")),
-            ("original", json!("/src/c")),
-            ("quarantine_path", json!("/q/c")),
-        ]), &*c, true).unwrap();
-        j.append("qcommit", payload(&[("entry_id", json!("c"))]), &*c, true).unwrap();
+        j.append(
+            "qintent",
+            payload(&[
+                ("entry_id", json!("c")),
+                ("original", json!("/src/c")),
+                ("quarantine_path", json!("/q/c")),
+            ]),
+            &*c,
+            true,
+        )
+        .unwrap();
+        j.append("qcommit", payload(&[("entry_id", json!("c"))]), &*c, true)
+            .unwrap();
         // case 4: both exist → Unknown
-        j.append("qintent", payload(&[
-            ("entry_id", json!("d")),
-            ("original", json!("/src/d")),
-            ("quarantine_path", json!("/q/d")),
-        ]), &*c, true).unwrap();
+        j.append(
+            "qintent",
+            payload(&[
+                ("entry_id", json!("d")),
+                ("original", json!("/src/d")),
+                ("quarantine_path", json!("/q/d")),
+            ]),
+            &*c,
+            true,
+        )
+        .unwrap();
         // case 5: neither exists → NeitherExists
-        j.append("qintent", payload(&[
-            ("entry_id", json!("e")),
-            ("original", json!("/src/e")),
-            ("quarantine_path", json!("/q/e")),
-        ]), &*c, true).unwrap();
+        j.append(
+            "qintent",
+            payload(&[
+                ("entry_id", json!("e")),
+                ("original", json!("/src/e")),
+                ("quarantine_path", json!("/q/e")),
+            ]),
+            &*c,
+            true,
+        )
+        .unwrap();
     }
 
     let probe = MapProbe {
@@ -316,13 +370,15 @@ fn ledger_health_starts_ok() {
 
 // ---------- §46 sweep index + lease records (store API extensions) ----------
 
-use hmcm_store::rows::{LeaseRecordRow, SweepIndexRow};
 use hmcm_core::clock::Timestamp;
+use hmcm_store::rows::{LeaseRecordRow, SweepIndexRow};
 
 fn sweep_row(root: &Path, dev: u64, ino: u64, path: &str) -> SweepIndexRow {
     SweepIndexRow {
         root: root.to_path_buf(),
-        dev, ino, file_id: ino * 10,
+        dev,
+        ino,
+        file_id: ino * 10,
         path: PathBuf::from(path),
         kind: "file".into(),
         size_bytes: 42,
@@ -340,13 +396,18 @@ fn sweep_index_replace_snapshot_and_root_isolation() {
     let root_a = Path::new("/root/a");
     let root_b = Path::new("/root/b");
 
-    store.sweep_replace(root_a, vec![
-        sweep_row(root_a, 1, 100, "/root/a/f1"),
-        sweep_row(root_a, 1, 101, "/root/a/f2"),
-    ]).unwrap();
-    store.sweep_replace(root_b, vec![
-        sweep_row(root_b, 2, 200, "/root/b/g1"),
-    ]).unwrap();
+    store
+        .sweep_replace(
+            root_a,
+            vec![
+                sweep_row(root_a, 1, 100, "/root/a/f1"),
+                sweep_row(root_a, 1, 101, "/root/a/f2"),
+            ],
+        )
+        .unwrap();
+    store
+        .sweep_replace(root_b, vec![sweep_row(root_b, 2, 200, "/root/b/g1")])
+        .unwrap();
 
     let a = store.sweep_snapshot(root_a).unwrap();
     assert_eq!(a.len(), 2);
@@ -355,7 +416,9 @@ fn sweep_index_replace_snapshot_and_root_isolation() {
     assert_eq!(b.len(), 1);
 
     // replace is delete+insert per root: shrink root_a to one row
-    store.sweep_replace(root_a, vec![sweep_row(root_a, 1, 100, "/root/a/f1")]).unwrap();
+    store
+        .sweep_replace(root_a, vec![sweep_row(root_a, 1, 100, "/root/a/f1")])
+        .unwrap();
     let a2 = store.sweep_snapshot(root_a).unwrap();
     assert_eq!(a2.len(), 1);
     // root_b untouched
@@ -382,13 +445,17 @@ fn lease_records_upsert_delete_load_expiring() {
     };
     let now = c.wall().as_millis();
     store.lease_upsert(mk("L1", now + 60_000)).unwrap();
-    store.lease_upsert(mk("L2", now - 1)).unwrap();       // already expired
+    store.lease_upsert(mk("L2", now - 1)).unwrap(); // already expired
     store.lease_upsert(mk("L3", now + 3_600_000)).unwrap();
 
     // upsert same id replaces
-    store.lease_upsert(LeaseRecordRow {
-        lease_id: "L1".into(), payload: "{\"v\":2}".into(), expires_at: Timestamp(now + 120_000),
-    }).unwrap();
+    store
+        .lease_upsert(LeaseRecordRow {
+            lease_id: "L1".into(),
+            payload: "{\"v\":2}".into(),
+            expires_at: Timestamp(now + 120_000),
+        })
+        .unwrap();
 
     let all = store.lease_load_all().unwrap();
     assert_eq!(all.len(), 3);
@@ -451,19 +518,35 @@ fn review_request_verdict_lifecycle() {
     // absent → None
     assert!(store.review_request_get("R1").unwrap().is_none());
 
-    store.review_request_upsert(req_row("R1", now + 60_000, "pending")).unwrap();
-    store.review_request_upsert(req_row("R2", now - 1, "pending")).unwrap(); // expired
-    store.review_request_upsert(req_row("R3", now + 3_600_000, "pending")).unwrap();
+    store
+        .review_request_upsert(req_row("R1", now + 60_000, "pending"))
+        .unwrap();
+    store
+        .review_request_upsert(req_row("R2", now - 1, "pending"))
+        .unwrap(); // expired
+    store
+        .review_request_upsert(req_row("R3", now + 3_600_000, "pending"))
+        .unwrap();
 
     // upsert replaces in place
     let mut r1 = req_row("R1", now + 60_000, "pending");
     r1.quorum_needed = 3;
     store.review_request_upsert(r1).unwrap();
-    assert_eq!(store.review_request_get("R1").unwrap().unwrap().quorum_needed, 3);
+    assert_eq!(
+        store
+            .review_request_get("R1")
+            .unwrap()
+            .unwrap()
+            .quorum_needed,
+        3
+    );
 
     // candidate_ids round-trips as JSON vec
     let got = store.review_request_get("R1").unwrap().unwrap();
-    assert_eq!(got.candidate_ids, vec!["cand-1".to_string(), "cand-2".to_string()]);
+    assert_eq!(
+        got.candidate_ids,
+        vec!["cand-1".to_string(), "cand-2".to_string()]
+    );
     assert_eq!(got.evidence_hash, "hash-R1");
 
     // expiring sweep
@@ -473,12 +556,21 @@ fn review_request_verdict_lifecycle() {
 
     // status transition
     store.review_request_set_status("R1", "completed").unwrap();
-    assert_eq!(store.review_request_get("R1").unwrap().unwrap().status, "completed");
+    assert_eq!(
+        store.review_request_get("R1").unwrap().unwrap().status,
+        "completed"
+    );
 
     // verdicts: two reviewers, then same-reviewer replace
-    store.review_verdict_upsert(verdict_row("R1", "devin", "approve", 10)).unwrap();
-    store.review_verdict_upsert(verdict_row("R1", "claude", "reject", 20)).unwrap();
-    store.review_verdict_upsert(verdict_row("R1", "devin", "abstain", 30)).unwrap();
+    store
+        .review_verdict_upsert(verdict_row("R1", "devin", "approve", 10))
+        .unwrap();
+    store
+        .review_verdict_upsert(verdict_row("R1", "claude", "reject", 20))
+        .unwrap();
+    store
+        .review_verdict_upsert(verdict_row("R1", "devin", "abstain", 30))
+        .unwrap();
 
     let vs = store.review_verdicts_for_request("R1").unwrap();
     assert_eq!(vs.len(), 2); // devin replaced, not duplicated
@@ -495,7 +587,10 @@ fn review_request_verdict_lifecycle() {
 
     // durability across reopen
     let (store2, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
-    assert_eq!(store2.review_request_get("R1").unwrap().unwrap().status, "completed");
+    assert_eq!(
+        store2.review_request_get("R1").unwrap().unwrap().status,
+        "completed"
+    );
     assert_eq!(store2.review_verdicts_for_request("R1").unwrap().len(), 2);
     store2.shutdown();
 }
@@ -506,20 +601,27 @@ fn meta_kv_get_set_upsert() {
     let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
 
     assert_eq!(store.meta_get("notify.throttle").unwrap(), None);
-    store.meta_set("notify.throttle", "{\"cat\":{\"n\":3}}").unwrap();
+    store
+        .meta_set("notify.throttle", "{\"cat\":{\"n\":3}}")
+        .unwrap();
     assert_eq!(
         store.meta_get("notify.throttle").unwrap().as_deref(),
         Some("{\"cat\":{\"n\":3}}")
     );
     // upsert replaces
-    store.meta_set("notify.throttle", "{\"cat\":{\"n\":4}}").unwrap();
+    store
+        .meta_set("notify.throttle", "{\"cat\":{\"n\":4}}")
+        .unwrap();
     assert_eq!(
         store.meta_get("notify.throttle").unwrap().as_deref(),
         Some("{\"cat\":{\"n\":4}}")
     );
     // unrelated keys independent
     store.meta_set("feature.flag", "on").unwrap();
-    assert_eq!(store.meta_get("feature.flag").unwrap().as_deref(), Some("on"));
+    assert_eq!(
+        store.meta_get("feature.flag").unwrap().as_deref(),
+        Some("on")
+    );
     store.shutdown();
 
     // durable across reopen
@@ -548,9 +650,6 @@ fn store_clone_drop_does_not_kill_shared_worker() {
         store.meta_get("survivor.key").unwrap().as_deref(),
         Some("y")
     );
-    assert_eq!(
-        store.meta_get("clone.key").unwrap().as_deref(),
-        Some("x")
-    );
+    assert_eq!(store.meta_get("clone.key").unwrap().as_deref(), Some("x"));
     store.shutdown();
 }

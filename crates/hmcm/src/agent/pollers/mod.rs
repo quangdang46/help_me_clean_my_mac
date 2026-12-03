@@ -402,17 +402,17 @@ mod tests {
         assert_eq!(req.kind, LeaseKind::AgentSession);
         let meta = req.agent_meta.unwrap();
         assert_eq!(meta.pid, Some(42));
-        assert_eq!(meta.registry, Some(hmcm_core::lease::RegistryKind::ProcOnly));
+        assert_eq!(
+            meta.registry,
+            Some(hmcm_core::lease::RegistryKind::ProcOnly)
+        );
     }
 
     #[test]
     fn session_to_acquire_prefers_worktree_and_skips_no_path() {
         let mut s = session("claude");
         s.worktree = Some(PathBuf::from("/wt"));
-        assert_eq!(
-            session_to_acquire(&s).unwrap().path,
-            PathBuf::from("/wt")
-        );
+        assert_eq!(session_to_acquire(&s).unwrap().path, PathBuf::from("/wt"));
         s.worktree = None;
         s.cwd = None;
         assert!(session_to_acquire(&s).is_none());
@@ -436,14 +436,20 @@ mod tests {
     fn composite_merges_sessions_and_warnings() {
         let c = CompositePoller {
             pollers: vec![
-                Arc::new(FixedPoller("a", PollReport {
-                    sessions: vec![session("a")],
-                    warnings: vec!["w1".into()],
-                })),
-                Arc::new(FixedPoller("b", PollReport {
-                    sessions: vec![session("b")],
-                    warnings: vec![],
-                })),
+                Arc::new(FixedPoller(
+                    "a",
+                    PollReport {
+                        sessions: vec![session("a")],
+                        warnings: vec!["w1".into()],
+                    },
+                )),
+                Arc::new(FixedPoller(
+                    "b",
+                    PollReport {
+                        sessions: vec![session("b")],
+                        warnings: vec![],
+                    },
+                )),
             ],
         };
         let r = c.poll();
@@ -454,7 +460,10 @@ mod tests {
     #[test]
     fn kill_pid_probe_real_pid_is_alive() {
         // Our own pid must report Alive through the real probe.
-        assert_eq!(KillPidProbe.liveness(std::process::id()), PidLiveness::Alive);
+        assert_eq!(
+            KillPidProbe.liveness(std::process::id()),
+            PidLiveness::Alive
+        );
         // pid 0 is never a valid session holder.
         assert_eq!(KillPidProbe.liveness(0), PidLiveness::Dead);
     }

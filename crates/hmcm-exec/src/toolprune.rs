@@ -217,18 +217,14 @@ pub fn version_gate(
     if let Some(min_s) = min_version {
         match parse_tool_version(min_s) {
             None => return VersionGate::ReportOnly("adapter_min_version_unparseable"),
-            Some(min) if det < min => {
-                return VersionGate::ReportOnly("tool_version_below_min")
-            }
+            Some(min) if det < min => return VersionGate::ReportOnly("tool_version_below_min"),
             Some(_) => {}
         }
     }
     if let Some(max_s) = max_version {
         match parse_tool_version(max_s) {
             None => return VersionGate::ReportOnly("adapter_max_version_unparseable"),
-            Some(max) if det >= max => {
-                return VersionGate::ReportOnly("tool_version_above_max")
-            }
+            Some(max) if det >= max => return VersionGate::ReportOnly("tool_version_above_max"),
             Some(_) => {}
         }
     }
@@ -461,9 +457,7 @@ impl ToolPruneRegistry {
         argv: &[String],
     ) -> Result<Vec<ResolvedPrune>, PruneReject> {
         // 1. argv shape
-        if argv.is_empty()
-            || argv.iter().any(|a| a.is_empty() || a.contains('\0'))
-        {
+        if argv.is_empty() || argv.iter().any(|a| a.is_empty() || a.contains('\0')) {
             return Err(PruneReject::BadArgv);
         }
         // 2. argv[0] NEVER check — a never-tool binary can never run even
@@ -473,11 +467,8 @@ impl ToolPruneRegistry {
             return Err(PruneReject::NeverTool(key));
         }
         // 3+4. tables for this tool name
-        let named: Vec<&ToolPruneEntry> = self
-            .entries
-            .iter()
-            .filter(|e| e.tool_key == key)
-            .collect();
+        let named: Vec<&ToolPruneEntry> =
+            self.entries.iter().filter(|e| e.tool_key == key).collect();
         if named.is_empty() {
             return Err(PruneReject::NoAdapterTable);
         }
@@ -532,17 +523,10 @@ impl ToolPruneRegistry {
 /// gates `Execute`, the FIRST candidate is returned with its
 /// ReportOnly gate so the ledger records an honest reason (below-min /
 /// above-max / unknown) instead of silently widening.
-fn select_versioned(
-    candidates: Vec<ResolvedPrune>,
-    version: &str,
-) -> (ResolvedPrune, VersionGate) {
+fn select_versioned(candidates: Vec<ResolvedPrune>, version: &str) -> (ResolvedPrune, VersionGate) {
     let mut first: Option<(ResolvedPrune, VersionGate)> = None;
     for c in candidates {
-        let gate = version_gate(
-            version,
-            c.min_version.as_deref(),
-            c.max_version.as_deref(),
-        );
+        let gate = version_gate(version, c.min_version.as_deref(), c.max_version.as_deref());
         if gate == VersionGate::Execute {
             return (c, gate);
         }
@@ -799,10 +783,7 @@ impl ToolPruneHooks {
     }
 
     /// Convenience: builtin adapter tables + default runner.
-    pub fn with_builtin_registry(
-        inner: Arc<dyn L4Hooks>,
-        fs: Arc<dyn FsOps>,
-    ) -> Self {
+    pub fn with_builtin_registry(inner: Arc<dyn L4Hooks>, fs: Arc<dyn FsOps>) -> Self {
         Self::new(
             inner,
             ToolPruneRegistry::builtin(),
@@ -873,8 +854,8 @@ impl ToolPruneHooks {
     /// Best-effort on owner check — failure to prove ⇒ skip (fail closed).
     fn check_binary(&self, argv0: &str) -> Result<(), SkipReason> {
         use std::os::unix::fs::MetadataExt;
-        let path = resolve_on_path(argv0, &self.runner.path_env)
-            .ok_or(SkipReason::CoverageDegraded)?;
+        let path =
+            resolve_on_path(argv0, &self.runner.path_env).ok_or(SkipReason::CoverageDegraded)?;
         let meta = std::fs::metadata(&path).map_err(|_| SkipReason::CoverageDegraded)?;
         if !meta.is_file() {
             return Err(SkipReason::CoverageDegraded);
@@ -906,7 +887,10 @@ impl ToolPruneHooks {
         let hit = files.iter().any(|r| {
             r.relation == ProcRelation::Cwd
                 && (r.path.starts_with(dir)
-                    || r.canonical.as_ref().map(|c| c.starts_with(dir)).unwrap_or(false))
+                    || r.canonical
+                        .as_ref()
+                        .map(|c| c.starts_with(dir))
+                        .unwrap_or(false))
         });
         if hit {
             Err(SkipReason::ToolProcessActive)
@@ -1005,7 +989,9 @@ impl L4Hooks for ToolPruneHooks {
 
         // statfs probe on the cwd volume (or "/" when cwd is None) —
         // brackets the subprocess for the per-invocation measured delta.
-        let probe_path = cwd.map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/"));
+        let probe_path = cwd
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("/"));
         let fs = self.fs.clone();
         let probe = move || fs.statfs(&probe_path).ok().map(|s| s.avail_bytes());
         let rec = self
@@ -1068,7 +1054,8 @@ impl L4Hooks for ToolPruneHooks {
         repo: &Path,
         dry_run_validated: &[PathBuf],
     ) -> Result<Vec<String>, HmcmError> {
-        self.inner.git_worktree_prune_report(repo, dry_run_validated)
+        self.inner
+            .git_worktree_prune_report(repo, dry_run_validated)
     }
 }
 
@@ -1147,12 +1134,18 @@ never = ["npm cache rm -rf /"]
         );
         // completely foreign argv
         assert_eq!(
-            r.resolve(ToolKind::DockerBuilder, &argv(&["docker", "system", "prune"])),
+            r.resolve(
+                ToolKind::DockerBuilder,
+                &argv(&["docker", "system", "prune"])
+            ),
             Err(PruneReject::ArgvNotInFixedTable)
         );
         // npm tool with docker kind → kind mismatch
         assert_eq!(
-            r.resolve(ToolKind::DockerBuilder, &argv(&["npm", "cache", "clean", "--force"])),
+            r.resolve(
+                ToolKind::DockerBuilder,
+                &argv(&["npm", "cache", "clean", "--force"])
+            ),
             Err(PruneReject::ToolKindMismatch)
         );
         // unknown (non-NEVER) tool entirely → no table
@@ -1167,10 +1160,22 @@ never = ["npm cache rm -rf /"]
         let r = registry();
         // every spec NEVER name normalized must be caught by is_never_tool_name
         for name in [
-            "M2Repo(full)", "Rustup", "CargoBin", "DockerVolumes", "XcodeArchives",
-            "SimDevices", "Avd", "SystemImages", "YarnBerryProjectCache",
-            "OllamaBlobsRaw", "HfBlobsRaw", "BrewAutoremove", "GemCleanup",
-            "BundleCleanForce", "GradleProps", "PlaywrightHermetic",
+            "M2Repo(full)",
+            "Rustup",
+            "CargoBin",
+            "DockerVolumes",
+            "XcodeArchives",
+            "SimDevices",
+            "Avd",
+            "SystemImages",
+            "YarnBerryProjectCache",
+            "OllamaBlobsRaw",
+            "HfBlobsRaw",
+            "BrewAutoremove",
+            "GemCleanup",
+            "BundleCleanForce",
+            "GradleProps",
+            "PlaywrightHermetic",
         ] {
             assert!(is_never_tool_name(name), "{name} must be NEVER-listed");
         }
@@ -1210,7 +1215,10 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             }],
         });
         assert_eq!(
-            reg.resolve(ToolKind::CargoProject, &argv(&["rustup", "self", "uninstall"])),
+            reg.resolve(
+                ToolKind::CargoProject,
+                &argv(&["rustup", "self", "uninstall"])
+            ),
             Err(PruneReject::NeverTool("rustup".into()))
         );
     }
@@ -1264,9 +1272,18 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
     #[test]
     fn version_gate_matrix() {
         // happy path
-        assert_eq!(version_gate("24.0.7", Some("23.0"), None), VersionGate::Execute);
-        assert_eq!(version_gate("23.0", Some("23.0"), None), VersionGate::Execute);
-        assert_eq!(version_gate("24.0", Some("23.0.1"), None), VersionGate::Execute);
+        assert_eq!(
+            version_gate("24.0.7", Some("23.0"), None),
+            VersionGate::Execute
+        );
+        assert_eq!(
+            version_gate("23.0", Some("23.0"), None),
+            VersionGate::Execute
+        );
+        assert_eq!(
+            version_gate("24.0", Some("23.0.1"), None),
+            VersionGate::Execute
+        );
         // below min → REPORT_ONLY
         assert_eq!(
             version_gate("22.9.9", Some("23.0"), None),
@@ -1293,8 +1310,14 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
         // no min_version + parseable → execute
         assert_eq!(version_gate("1.2.3", None, None), VersionGate::Execute);
         // real-world version strings
-        assert_eq!(parse_tool_version("go version go1.21.0 darwin/arm64"), Some((1, 21, 0)));
-        assert_eq!(parse_tool_version("Docker version 24.0.7, build afdd53b"), Some((24, 0, 7)));
+        assert_eq!(
+            parse_tool_version("go version go1.21.0 darwin/arm64"),
+            Some((1, 21, 0))
+        );
+        assert_eq!(
+            parse_tool_version("Docker version 24.0.7, build afdd53b"),
+            Some((24, 0, 7))
+        );
         assert_eq!(parse_tool_version("v10.2.3"), Some((10, 2, 3)));
         assert_eq!(parse_tool_version("npm"), None);
     }
@@ -1406,12 +1429,14 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
         let reg = ToolPruneRegistry::builtin();
         assert!(!reg.entries().is_empty());
         // docker table from the real catalog
-        let res = reg
-            .resolve(
-                ToolKind::DockerBuilder,
-                &argv(&["docker", "builder", "prune", "-f"]),
-            );
-        assert!(res.is_ok(), "builtin docker builder prune must resolve: {res:?}");
+        let res = reg.resolve(
+            ToolKind::DockerBuilder,
+            &argv(&["docker", "builder", "prune", "-f"]),
+        );
+        assert!(
+            res.is_ok(),
+            "builtin docker builder prune must resolve: {res:?}"
+        );
         // --volumes can never be a declared row
         let bad = reg.resolve(
             ToolKind::DockerImages,
@@ -1513,7 +1538,11 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             } else {
                 ToolKind::DockerImages
             };
-            assert_eq!(builtin_cls(kind, parts).0, PruneClass::PolicyScoped, "{parts:?}");
+            assert_eq!(
+                builtin_cls(kind, parts).0,
+                PruneClass::PolicyScoped,
+                "{parts:?}"
+            );
         }
         // docker --volumes / volume prune: NEVER — no declared row may
         // carry them and never-fragments block them at resolve.
@@ -1607,7 +1636,10 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
     #[test]
     fn s11_version_gate_max_bound() {
         // min inclusive, max EXCLUSIVE.
-        assert_eq!(version_gate("1.22.22", None, Some("2.0")), VersionGate::Execute);
+        assert_eq!(
+            version_gate("1.22.22", None, Some("2.0")),
+            VersionGate::Execute
+        );
         assert_eq!(
             version_gate("2.0.0", None, Some("2.0")),
             VersionGate::ReportOnly("tool_version_above_max")
@@ -1616,7 +1648,10 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             version_gate("4.5.1", None, Some("2.0")),
             VersionGate::ReportOnly("tool_version_above_max")
         );
-        assert_eq!(version_gate("2.0.0", Some("2.0"), None), VersionGate::Execute);
+        assert_eq!(
+            version_gate("2.0.0", Some("2.0"), None),
+            VersionGate::Execute
+        );
         assert_eq!(
             version_gate("1.9.9", Some("2.0"), Some("3.0")),
             VersionGate::ReportOnly("tool_version_below_min")

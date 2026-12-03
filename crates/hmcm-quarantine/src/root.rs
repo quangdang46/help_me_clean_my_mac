@@ -30,9 +30,9 @@ use std::sync::{Arc, Mutex};
 
 use hmcm_core::clock::Clock;
 use hmcm_core::error::HmcmError;
+use hmcm_core::quarantine::QuarantineRoot;
 use hmcm_core::traits::{FsOps, OpenFlags, RenameFlags, SharedFd, UnlinkFlags, VolumeOps};
 use hmcm_core::volume::VolumeKey;
-use hmcm_core::quarantine::QuarantineRoot;
 
 use crate::QError;
 
@@ -91,7 +91,11 @@ pub fn order_candidates(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
             .any(|c| matches!(c, std::path::Component::Normal(s) if s == "Shared"))
             && p.ends_with("hmcm-quarantine")
     };
-    let mut primary: Vec<PathBuf> = candidates.iter().filter(|p| !is_shared(p)).cloned().collect();
+    let mut primary: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|p| !is_shared(p))
+        .cloned()
+        .collect();
     let mut shared: Vec<PathBuf> = candidates.into_iter().filter(|p| is_shared(p)).collect();
     primary.sort();
     shared.sort();
@@ -110,11 +114,7 @@ pub struct QuarantineRootResolver {
 }
 
 impl QuarantineRootResolver {
-    pub fn new(
-        fs: Arc<dyn FsOps>,
-        vol: Arc<dyn VolumeOps>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
+    pub fn new(fs: Arc<dyn FsOps>, vol: Arc<dyn VolumeOps>, clock: Arc<dyn Clock>) -> Self {
         QuarantineRootResolver {
             fs,
             vol,
@@ -184,11 +184,7 @@ impl QuarantineRootResolver {
 
     /// Find the mount point for `volume`: explicit hint → mounts() match
     /// by volume_attrs uuid → mount_point_display fallback.
-    fn mount_for(
-        &self,
-        volume: &VolumeKey,
-        mount_hint: Option<&Path>,
-    ) -> Result<PathBuf, QError> {
+    fn mount_for(&self, volume: &VolumeKey, mount_hint: Option<&Path>) -> Result<PathBuf, QError> {
         if let Some(h) = mount_hint {
             return Ok(h.to_path_buf());
         }
@@ -236,7 +232,10 @@ impl QuarantineRootResolver {
             let p = e.path();
             // skip symlinked user dirs — never follow (parent checks
             // would be meaningless through a link)
-            if p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+            if p.symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
                 continue;
             }
             if name == "Shared" {
@@ -494,8 +493,14 @@ mod tests {
             PathBuf::from("/v/Users/alice/Library/Application Support/hmcm/quarantine"),
         ];
         let ordered = order_candidates(cands);
-        assert_eq!(ordered[0], PathBuf::from("/v/Users/alice/Library/Application Support/hmcm/quarantine"));
-        assert_eq!(ordered[1], PathBuf::from("/v/Users/bob/Library/Application Support/hmcm/quarantine"));
+        assert_eq!(
+            ordered[0],
+            PathBuf::from("/v/Users/alice/Library/Application Support/hmcm/quarantine")
+        );
+        assert_eq!(
+            ordered[1],
+            PathBuf::from("/v/Users/bob/Library/Application Support/hmcm/quarantine")
+        );
         assert_eq!(ordered[2], PathBuf::from("/v/Users/Shared/hmcm-quarantine"));
     }
 }

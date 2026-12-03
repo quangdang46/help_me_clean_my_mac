@@ -70,7 +70,11 @@ impl VolumeOps for MockVolumeOps {
             }))
     }
     fn purgeable_estimate(&self, mount: &Path) -> Result<Option<u64>, HmcmError> {
-        Ok(self.purgeable.get(&mount.to_string_lossy().to_string()).copied().flatten())
+        Ok(self
+            .purgeable
+            .get(&mount.to_string_lossy().to_string())
+            .copied()
+            .flatten())
     }
 }
 
@@ -82,7 +86,9 @@ pub struct SampleScript {
 
 impl SampleScript {
     pub fn new(samples: Vec<hmcm_core::volume::VolumeSample>) -> Self {
-        SampleScript { samples: samples.into() }
+        SampleScript {
+            samples: samples.into(),
+        }
     }
     pub fn next(&mut self) -> Option<hmcm_core::volume::VolumeSample> {
         self.samples.pop_front()
@@ -145,7 +151,14 @@ impl ProcOps for MockProcOps {
         if self.denied_pids.contains(&pid) {
             return Err(HmcmError::PermissionDenied(format!("pid {pid} denied")));
         }
-        Ok(self.region_refs.get(&pid).cloned().unwrap_or_default().into_iter().take(budget).collect())
+        Ok(self
+            .region_refs
+            .get(&pid)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(budget)
+            .collect())
     }
     fn lsof_paths(&self, _pid: u32) -> Result<Vec<ProcPathRef>, HmcmError> {
         Ok(vec![])
@@ -192,7 +205,13 @@ impl MockFsEventOps {
         self.pending_events.lock().unwrap().push_back((
             root.to_path_buf(),
             0,
-            FsEvent { root: root.to_path_buf(), paths, flags, event_id: 0, latency_secs: 0.0 },
+            FsEvent {
+                root: root.to_path_buf(),
+                paths,
+                flags,
+                event_id: 0,
+                latency_secs: 0.0,
+            },
         ));
     }
 }
@@ -232,9 +251,15 @@ impl FsEventOps for MockFsEventOps {
 
 struct ArcEventStream(Arc<MockEventStream>);
 impl FsEventStream for ArcEventStream {
-    fn last_event_id(&self) -> u64 { self.0.last_id.load(Ordering::SeqCst) }
-    fn dropped(&self) -> bool { self.0.dropped_flag.load(Ordering::SeqCst) }
-    fn stop(&self) { self.0.stop() }
+    fn last_event_id(&self) -> u64 {
+        self.0.last_id.load(Ordering::SeqCst)
+    }
+    fn dropped(&self) -> bool {
+        self.0.dropped_flag.load(Ordering::SeqCst)
+    }
+    fn stop(&self) {
+        self.0.stop()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -263,7 +288,10 @@ impl NotifyOps for MockNotifyOps {
         ));
     }
     fn notify(&self, title: &str, body: &str) -> Result<DeliveryStatus, HmcmError> {
-        self.notify_calls.lock().unwrap().push((title.to_string(), body.to_string()));
+        self.notify_calls
+            .lock()
+            .unwrap()
+            .push((title.to_string(), body.to_string()));
         Ok(self.next_status)
     }
 }
@@ -294,11 +322,17 @@ impl Default for MockLaunchdOps {
 
 impl LaunchdOps for MockLaunchdOps {
     fn install_plist(&self, plist_path: &Path, program_args: &[String]) -> Result<(), HmcmError> {
-        self.installed.lock().unwrap().push((plist_path.to_path_buf(), program_args.to_vec()));
+        self.installed
+            .lock()
+            .unwrap()
+            .push((plist_path.to_path_buf(), program_args.to_vec()));
         Ok(())
     }
     fn bootstrap(&self, plist_path: &Path) -> Result<(), HmcmError> {
-        self.bootstraps.lock().unwrap().push(plist_path.to_path_buf());
+        self.bootstraps
+            .lock()
+            .unwrap()
+            .push(plist_path.to_path_buf());
         Ok(())
     }
     fn bootout(&self, label: &str) -> Result<(), HmcmError> {

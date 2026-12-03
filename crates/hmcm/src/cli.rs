@@ -273,9 +273,14 @@ pub enum PolicyCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum LedgerCmd {
-    Tail { n: Option<u64> },
+    Tail {
+        n: Option<u64>,
+    },
     Stats,
-    Replay { from: Option<String>, to: Option<String> },
+    Replay {
+        from: Option<String>,
+        to: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -319,9 +324,15 @@ async fn ipc_call(cli: &Cli, cmd: &str, args: Value) -> Result<Value, IpcError> 
 
 fn print_value(cli: &Cli, v: &Value) {
     if cli.json || cli.quiet {
-        println!("{}", serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+        println!(
+            "{}",
+            serde_json::to_string(v).unwrap_or_else(|_| "null".into())
+        );
     } else {
-        println!("{}", serde_json::to_string_pretty(v).unwrap_or_else(|_| "null".into()));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(v).unwrap_or_else(|_| "null".into())
+        );
     }
 }
 
@@ -453,30 +464,45 @@ pub async fn run(cli: &Cli) -> i32 {
             Some(c) => run_daemon_cmd(cli, c).await,
         },
         Commands::Service { cmd } => run_service_cmd(cli, cmd).await,
-        Commands::Scan { full, roots, no_daemon } => {
-            run_scan(cli, *full, roots, *no_daemon).await
-        }
+        Commands::Scan {
+            full,
+            roots,
+            no_daemon,
+        } => run_scan(cli, *full, roots, *no_daemon).await,
         Commands::Status { watch } => run_status(cli, *watch).await,
         Commands::Plan { approve_safe } => {
             match ipc_call(cli, "plan", json!({"approve_safe": approve_safe})).await {
-                Ok(v) => { print_value(cli, &v); EXIT_OK }
+                Ok(v) => {
+                    print_value(cli, &v);
+                    EXIT_OK
+                }
                 Err(e) => err_exit(cli, &e),
             }
         }
-        Commands::Approve { plan_id, only, dry_run } => {
+        Commands::Approve {
+            plan_id,
+            only,
+            dry_run,
+        } => {
             let args = json!({
                 "plan_id": plan_id,
                 "only": only,
                 "dry_run": dry_run,
             });
             match ipc_call(cli, "approve", args).await {
-                Ok(v) => { print_value(cli, &v); EXIT_OK }
+                Ok(v) => {
+                    print_value(cli, &v);
+                    EXIT_OK
+                }
                 Err(e) => err_exit(cli, &e),
             }
         }
         Commands::Reject { plan_id } => {
             match ipc_call(cli, "reject", json!({"plan_id": plan_id})).await {
-                Ok(v) => { print_value(cli, &v); EXIT_OK }
+                Ok(v) => {
+                    print_value(cli, &v);
+                    EXIT_OK
+                }
                 Err(e) => err_exit(cli, &e),
             }
         }
@@ -486,7 +512,10 @@ pub async fn run(cli: &Cli) -> i32 {
                 .map(|o| json!({"op_id": o}))
                 .unwrap_or(json!({}));
             match ipc_call(cli, "verify", args).await {
-                Ok(v) => { print_value(cli, &v); EXIT_OK }
+                Ok(v) => {
+                    print_value(cli, &v);
+                    EXIT_OK
+                }
                 Err(e) => err_exit(cli, &e),
             }
         }
@@ -499,18 +528,32 @@ pub async fn run(cli: &Cli) -> i32 {
                     .map(|a| json!({"agent": a}))
                     .unwrap_or(json!({}));
                 match ipc_call(cli, "agent_sessions", args).await {
-                    Ok(v) => { print_value(cli, &v); EXIT_OK }
+                    Ok(v) => {
+                        print_value(cli, &v);
+                        EXIT_OK
+                    }
                     Err(e) => err_exit(cli, &e),
                 }
             }
-            AgentCmd::InstallHooks { agent, dry_run, doctor } => {
-                run_install_hooks(cli, agent.as_deref(), *dry_run, *doctor)
-            }
+            AgentCmd::InstallHooks {
+                agent,
+                dry_run,
+                doctor,
+            } => run_install_hooks(cli, agent.as_deref(), *dry_run, *doctor),
         },
         Commands::Review { cmd } => match cmd {
             ReviewCmd::Request { candidate_ids } => {
-                match ipc_call(cli, "review_request", json!({"candidate_ids": candidate_ids})).await {
-                    Ok(v) => { print_value(cli, &v); EXIT_OK }
+                match ipc_call(
+                    cli,
+                    "review_request",
+                    json!({"candidate_ids": candidate_ids}),
+                )
+                .await
+                {
+                    Ok(v) => {
+                        print_value(cli, &v);
+                        EXIT_OK
+                    }
                     Err(e) => err_exit(cli, &e),
                 }
             }
@@ -520,7 +563,10 @@ pub async fn run(cli: &Cli) -> i32 {
                     .map(|r| json!({"request_id": r}))
                     .unwrap_or(json!({}));
                 match ipc_call(cli, "review_status", args).await {
-                    Ok(v) => { print_value(cli, &v); EXIT_OK }
+                    Ok(v) => {
+                        print_value(cli, &v);
+                        EXIT_OK
+                    }
                     Err(e) => err_exit(cli, &e),
                 }
             }
@@ -546,8 +592,12 @@ pub async fn run(cli: &Cli) -> i32 {
         Commands::Policy { cmd } => run_policy(cli, cmd).await,
         Commands::Ledger { cmd } => run_ledger(cli, cmd).await,
         Commands::Hook { agent, event } => {
-            crate::hook_shim::run(Some(agent), event.as_deref(), &socket_for(cli.data_root.as_ref()))
-                .await
+            crate::hook_shim::run(
+                Some(agent),
+                event.as_deref(),
+                &socket_for(cli.data_root.as_ref()),
+            )
+            .await
         }
         Commands::Completion { shell } => {
             print!("{}", completion_script(shell));
@@ -586,7 +636,10 @@ fn run_install_hooks(cli: &Cli, agent: Option<&str>, dry_run: bool, doctor: bool
         print_value(cli, &Value::Array(reports));
         return if all_ok { EXIT_OK } else { EXIT_GENERIC };
     }
-    let opts = InstallOptions { dry_run, home: None };
+    let opts = InstallOptions {
+        dry_run,
+        home: None,
+    };
     let res = match agent {
         Some(a) => installer::install(a, &opts).map(|r| vec![r]),
         None => installer::install_all(&opts),
@@ -642,7 +695,10 @@ async fn service_install(cli: &Cli) -> i32 {
     match crate::launchd_svc::install(&ctx) {
         Ok(out) => {
             if !cli.quiet {
-                println!("installed {} (launchctl bootstrap ok)", crate::launchd_svc::LABEL);
+                println!(
+                    "installed {} (launchctl bootstrap ok)",
+                    crate::launchd_svc::LABEL
+                );
                 let _ = out;
             }
             EXIT_OK
@@ -673,11 +729,7 @@ async fn service_status(cli: &Cli) -> i32 {
     let data_root = cli.data_root.clone();
     let v = crate::launchd_svc::status(move || {
         let dr = data_root.clone();
-        async move {
-            IpcClient::new(socket_for(dr.as_ref()))
-                .status()
-                .await
-        }
+        async move { IpcClient::new(socket_for(dr.as_ref())).status().await }
     })
     .await;
     print_value(cli, &v);
@@ -693,9 +745,7 @@ async fn run_scan(cli: &Cli, full: bool, roots: &[PathBuf], no_daemon: bool) -> 
         // OBSERVE-ONLY path — the only thing this branch can produce is
         // an ObserveOnlyReport (read-only enumeration, no plan/exec).
         let roots = if roots.is_empty() {
-            vec![crate::paths::home_dir()
-                .join("Library")
-                .join("Caches")]
+            vec![crate::paths::home_dir().join("Library").join("Caches")]
         } else {
             roots.to_vec()
         };
@@ -711,7 +761,10 @@ async fn run_scan(cli: &Cli, full: bool, roots: &[PathBuf], no_daemon: bool) -> 
         "full": full,
     });
     match ipc_call(cli, "scan_now", args).await {
-        Ok(v) => { print_value(cli, &v); EXIT_OK }
+        Ok(v) => {
+            print_value(cli, &v);
+            EXIT_OK
+        }
         Err(e) => err_exit(cli, &e),
     }
 }
@@ -719,7 +772,10 @@ async fn run_scan(cli: &Cli, full: bool, roots: &[PathBuf], no_daemon: bool) -> 
 async fn run_status(cli: &Cli, watch: bool) -> i32 {
     if !watch {
         return match ipc_call(cli, "status", json!({})).await {
-            Ok(v) => { print_value(cli, &v); EXIT_OK }
+            Ok(v) => {
+                print_value(cli, &v);
+                EXIT_OK
+            }
             Err(e) => err_exit(cli, &e),
         };
     }
@@ -742,12 +798,8 @@ async fn run_status(cli: &Cli, watch: bool) -> i32 {
 async fn run_quarantine(cli: &Cli, cmd: &QuarantineCmd) -> i32 {
     let (ipc_cmd, args) = match cmd {
         QuarantineCmd::List => ("quarantine_list", json!({})),
-        QuarantineCmd::Restore { id } => {
-            ("quarantine_restore", json!({"entry_id": id}))
-        }
-        QuarantineCmd::Purge { id } => {
-            ("quarantine_purge_now", json!({"entry_id": id}))
-        }
+        QuarantineCmd::Restore { id } => ("quarantine_restore", json!({"entry_id": id})),
+        QuarantineCmd::Purge { id } => ("quarantine_purge_now", json!({"entry_id": id})),
         QuarantineCmd::Stats => {
             // GAP(ngc/e4h): no dedicated quarantine_stats cmd in S25.2 —
             // approximate via quarantine_list filtered client-side.
@@ -755,7 +807,10 @@ async fn run_quarantine(cli: &Cli, cmd: &QuarantineCmd) -> i32 {
         }
     };
     match ipc_call(cli, ipc_cmd, args).await {
-        Ok(v) => { print_value(cli, &v); EXIT_OK }
+        Ok(v) => {
+            print_value(cli, &v);
+            EXIT_OK
+        }
         Err(e) => err_exit(cli, &e),
     }
 }
@@ -763,7 +818,12 @@ async fn run_quarantine(cli: &Cli, cmd: &QuarantineCmd) -> i32 {
 async fn run_lease(cli: &Cli, cmd: &LeaseCmd) -> i32 {
     let cwd = std::env::current_dir().ok();
     let (ipc_cmd, args) = match cmd {
-        LeaseCmd::Acquire { path, owner, session_id, ttl_secs } => (
+        LeaseCmd::Acquire {
+            path,
+            owner,
+            session_id,
+            ttl_secs,
+        } => (
             "lease_acquire",
             json!({
                 "path": path.clone().or(cwd.clone()).unwrap_or_default(),
@@ -789,7 +849,10 @@ async fn run_lease(cli: &Cli, cmd: &LeaseCmd) -> i32 {
         LeaseCmd::List => ("lease_list", json!({})),
     };
     match ipc_call(cli, ipc_cmd, args).await {
-        Ok(v) => { print_value(cli, &v); EXIT_OK }
+        Ok(v) => {
+            print_value(cli, &v);
+            EXIT_OK
+        }
         Err(e) => err_exit(cli, &e),
     }
 }
@@ -827,10 +890,7 @@ async fn run_advise(cli: &Cli, category: Option<&str>) -> i32 {
 }
 
 fn run_config(cli: &Cli, cmd: &ConfigCmd) -> i32 {
-    let path = cli
-        .config
-        .clone()
-        .unwrap_or_else(crate::paths::config_path);
+    let path = cli.config.clone().unwrap_or_else(crate::paths::config_path);
     match cmd {
         ConfigCmd::Path => {
             println!("{}", path.display());
@@ -880,7 +940,10 @@ fn run_config(cli: &Cli, cmd: &ConfigCmd) -> i32 {
 async fn run_policy(cli: &Cli, cmd: &PolicyCmd) -> i32 {
     match cmd {
         PolicyCmd::Get => match ipc_call(cli, "policy_get", json!({})).await {
-            Ok(v) => { print_value(cli, &v); EXIT_OK }
+            Ok(v) => {
+                print_value(cli, &v);
+                EXIT_OK
+            }
             Err(e) => err_exit(cli, &e),
         },
         PolicyCmd::Mode { mode } => {
@@ -894,7 +957,10 @@ async fn run_policy(cli: &Cli, cmd: &PolicyCmd) -> i32 {
                 return EXIT_USAGE;
             }
             match ipc_call(cli, "policy_set_mode", json!({"mode": mode})).await {
-                Ok(v) => { print_value(cli, &v); EXIT_OK }
+                Ok(v) => {
+                    print_value(cli, &v);
+                    EXIT_OK
+                }
                 Err(e) => {
                     // policy-invalid from daemon → exit 4
                     if e.code() == Some("HMCMM-4003") {
@@ -913,13 +979,13 @@ async fn run_ledger(cli: &Cli, cmd: &LedgerCmd) -> i32 {
     let (ipc_cmd, args) = match cmd {
         LedgerCmd::Tail { n } => ("ledger_tail", json!({"n": n})),
         LedgerCmd::Stats => ("ledger_stats", json!({})),
-        LedgerCmd::Replay { from, to } => (
-            "replay",
-            json!({"from": from, "to": to}),
-        ),
+        LedgerCmd::Replay { from, to } => ("replay", json!({"from": from, "to": to})),
     };
     match ipc_call(cli, ipc_cmd, args).await {
-        Ok(v) => { print_value(cli, &v); EXIT_OK }
+        Ok(v) => {
+            print_value(cli, &v);
+            EXIT_OK
+        }
         Err(e) => err_exit(cli, &e),
     }
 }
@@ -940,7 +1006,9 @@ fn completion_script(shell: &str) -> String {
         "fish" => {
             let mut s = String::new();
             for c in cmds.split_whitespace() {
-                s.push_str(&format!("complete -c hmcm -f -n '__fish_use_subcommand' -a {c}\n"));
+                s.push_str(&format!(
+                    "complete -c hmcm -f -n '__fish_use_subcommand' -a {c}\n"
+                ));
             }
             s
         }

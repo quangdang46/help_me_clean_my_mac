@@ -23,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use hmcm_core::clock::Timestamp;
-use hmcm_core::forecast::{median, mad, trigger_for};
+use hmcm_core::forecast::{mad, median, trigger_for};
 use hmcm_core::volume::{PressureLevel, Trigger};
 use serde::{Deserialize, Serialize};
 
@@ -64,10 +64,7 @@ impl HeadroomSample {
         if self.container_total_bytes == 0 {
             None
         } else {
-            Some(
-                (self.effective_headroom_bytes as f64 / self.container_total_bytes as f64)
-                    * 100.0,
-            )
+            Some((self.effective_headroom_bytes as f64 / self.container_total_bytes as f64) * 100.0)
         }
     }
 }
@@ -226,11 +223,8 @@ impl SimpleForecaster {
                     headroom: sample.effective_headroom_bytes,
                 });
                 self.trim(sample.mono_ms);
-                candidate = pressure_candidate(
-                    pct,
-                    sample.effective_headroom_bytes,
-                    &self.config.pressure,
-                );
+                candidate =
+                    pressure_candidate(pct, sample.effective_headroom_bytes, &self.config.pressure);
             }
         }
         let level = self.tracker.observe(candidate);
@@ -328,7 +322,11 @@ impl SimpleForecaster {
         }
         let med_bytes = median(&pos_bytes).unwrap_or(0.0);
         let med_dt = median(&pos_dt_secs).unwrap_or(0.0);
-        let rate = if med_dt > 0.0 { med_bytes / med_dt } else { 0.0 };
+        let rate = if med_dt > 0.0 {
+            med_bytes / med_dt
+        } else {
+            0.0
+        };
         // spread over per-second positive rates (for confidence only)
         let pos_rates: Vec<f64> = pos_bytes
             .iter()
@@ -420,7 +418,9 @@ impl ForecasterPool {
 
     /// Last forecast for a pool, if observed.
     pub fn get(&self, pool_key: &str) -> Option<&ScanForecast> {
-        self.forecasters.get(pool_key).and_then(|f| f.last_forecast())
+        self.forecasters
+            .get(pool_key)
+            .and_then(|f| f.last_forecast())
     }
 
     pub fn len(&self) -> usize {
@@ -477,12 +477,24 @@ mod tests {
         assert_eq!(f.last_forecast().unwrap().level, Green);
         // drop to Yellow (12%) — needs up_ticks=4 consecutive
         mono = feed_pct(&mut f, mono, 12.0, 3);
-        assert_eq!(f.last_forecast().unwrap().level, Green, "3 ticks < up_ticks");
+        assert_eq!(
+            f.last_forecast().unwrap().level,
+            Green,
+            "3 ticks < up_ticks"
+        );
         mono = feed_pct(&mut f, mono, 12.0, 1);
-        assert_eq!(f.last_forecast().unwrap().level, Yellow, "4th tick promotes");
+        assert_eq!(
+            f.last_forecast().unwrap().level,
+            Yellow,
+            "4th tick promotes"
+        );
         // recover to Green — needs down_ticks=8
         mono = feed_pct(&mut f, mono, 30.0, 7);
-        assert_eq!(f.last_forecast().unwrap().level, Yellow, "7 ticks < down_ticks");
+        assert_eq!(
+            f.last_forecast().unwrap().level,
+            Yellow,
+            "7 ticks < down_ticks"
+        );
         mono = feed_pct(&mut f, mono, 30.0, 1);
         assert_eq!(f.last_forecast().unwrap().level, Green, "8th tick demotes");
     }
@@ -520,7 +532,12 @@ mod tests {
         // 1 GiB / 15s ≈ 71.6 MB/s
         let expected = (1u64 << 30) as f64 / 15.0;
         assert!(fc.rate_confident);
-        assert!((fc.rate_bps - expected).abs() / expected < 0.01, "rate {} vs {}", fc.rate_bps, expected);
+        assert!(
+            (fc.rate_bps - expected).abs() / expected < 0.01,
+            "rate {} vs {}",
+            fc.rate_bps,
+            expected
+        );
         assert_eq!(fc.trend, HeadroomTrend::Declining);
         // one GIANT spike (headroom jumps +500 GiB — e.g. big cleanup)
         mono += 15_000;
@@ -529,11 +546,17 @@ mod tests {
         // median of positive deltas still ≈ steady rate — spike is a
         // NEGATIVE delta, excluded from positive_deltas entirely.
         assert!(fc2.rate_bps > 0.0);
-        assert!((fc2.rate_bps - expected).abs() / expected < 0.5,
-            "spike whipsawed rate: {}", fc2.rate_bps);
+        assert!(
+            (fc2.rate_bps - expected).abs() / expected < 0.5,
+            "spike whipsawed rate: {}",
+            fc2.rate_bps
+        );
         // trend flips to Growing? median of signed deltas: 11 negative vs
         // 1 positive → still Declining within window... assert it's sane.
-        assert!(matches!(fc2.trend, HeadroomTrend::Declining | HeadroomTrend::Flat | HeadroomTrend::Growing));
+        assert!(matches!(
+            fc2.trend,
+            HeadroomTrend::Declining | HeadroomTrend::Flat | HeadroomTrend::Growing
+        ));
     }
 
     #[test]
@@ -560,7 +583,11 @@ mod tests {
         assert!(fc.rate_confident);
         let tte = fc.time_to_floor_estimate.expect("confident rate ⇒ TTE");
         // headroom/rate sanity: ~ (0.3TiB - 6GiB) / 71.6MBps ≈ 4300s
-        assert!(tte.as_secs() > 3000 && tte.as_secs() < 6000, "tte {:?}", tte);
+        assert!(
+            tte.as_secs() > 3000 && tte.as_secs() < 6000,
+            "tte {:?}",
+            tte
+        );
     }
 
     #[test]
@@ -579,7 +606,10 @@ mod tests {
         let mut pool = ForecasterPool::new(ForecastConfig::default());
         // two DIFFERENT pool keys → two independent forecasters
         pool.observe(POOL, &sample(15_000, headroom_for_pct(30.0), TOTAL, true));
-        pool.observe("hfs|other", &sample(15_000, headroom_for_pct(0.1), TOTAL, true));
+        pool.observe(
+            "hfs|other",
+            &sample(15_000, headroom_for_pct(0.1), TOTAL, true),
+        );
         assert_eq!(pool.len(), 2);
         assert_eq!(pool.get(POOL).unwrap().level, Green);
         assert_eq!(pool.get("hfs|other").unwrap().level, Critical);

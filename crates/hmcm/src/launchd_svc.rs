@@ -54,8 +54,8 @@ impl PlistContext {
     /// current exe as program, spec log paths. `$HOME` is already
     /// absolute in `paths::*` — nothing here may contain `~`.
     pub fn from_env() -> Self {
-        let program = std::env::current_exe()
-            .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/hmcm"));
+        let program =
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/hmcm"));
         PlistContext {
             program,
             data_root: crate::paths::data_root(),
@@ -241,8 +241,8 @@ pub fn uninstall() -> Result<(), String> {
 /// Verify the job is loaded: `launchctl print` must succeed and mention
 /// the label. Returns parsed essentials for `status`.
 pub fn verify_installed() -> Result<LaunchctlOutput, String> {
-    let out = launchd::print(&launchd::daemon_target())
-        .map_err(|e| format!("launchctl print: {e}"))?;
+    let out =
+        launchd::print(&launchd::daemon_target()).map_err(|e| format!("launchctl print: {e}"))?;
     if !out.success() {
         return Err(format!(
             "launchctl print failed (rc={:?}): {}",
@@ -322,8 +322,14 @@ where
         Err(e) => json!({"reachable": false, "error": e.message()}),
     };
 
-    let loaded = launchd_state.get("loaded").and_then(Value::as_bool).unwrap_or(false);
-    let reachable = ipc.get("reachable").and_then(Value::as_bool).unwrap_or(false);
+    let loaded = launchd_state
+        .get("loaded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reachable = ipc
+        .get("reachable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     json!({
         "service": launchd_state,
         "ipc": ipc,
@@ -354,7 +360,11 @@ mod tests {
     #[test]
     fn plist_contains_all_s40_keys_with_absolute_paths() {
         let xml = plist_xml(&ctx());
-        assert!(plist_has_required_keys(&xml).is_empty(), "missing: {:?}", plist_has_required_keys(&xml));
+        assert!(
+            plist_has_required_keys(&xml).is_empty(),
+            "missing: {:?}",
+            plist_has_required_keys(&xml)
+        );
         assert!(xml.contains("<string>ai.hmcm.daemon</string>"));
         assert!(xml.contains("<string>/Users/test/.local/bin/hmcm</string>"));
         assert!(xml.contains("<string>daemon</string>"));

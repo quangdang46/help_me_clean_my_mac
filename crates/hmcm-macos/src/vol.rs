@@ -181,24 +181,23 @@ pub fn list_mounts() -> Result<Vec<MountEntry>> {
 // ---------------------------------------------------------------------------
 
 /// The ATTR_VOL_* set requested by [`volume_attrs`].
-pub const VOLUME_ATTR_SPEC: AttrSpec = AttrSpec::new()
-    .vol(
-        attrs::vol::FSTYPENAME
-            | attrs::vol::UUID
-            | attrs::vol::CAPABILITIES
-            | attrs::vol::MOUNTFLAGS
-            | attrs::vol::MOUNTEXTFLAGS
-            | attrs::vol::SPACEUSED
-            | attrs::vol::QUOTA_SIZE
-            | attrs::vol::RESERVED_SIZE
-            | attrs::vol::SIZE
-            | attrs::vol::SPACEFREE
-            | attrs::vol::SPACEAVAIL
-            | attrs::vol::NAME
-            | attrs::vol::MOUNTPOINT
-            | attrs::vol::MOUNTEDDEVICE
-            | attrs::vol::ATTRIBUTES,
-    );
+pub const VOLUME_ATTR_SPEC: AttrSpec = AttrSpec::new().vol(
+    attrs::vol::FSTYPENAME
+        | attrs::vol::UUID
+        | attrs::vol::CAPABILITIES
+        | attrs::vol::MOUNTFLAGS
+        | attrs::vol::MOUNTEXTFLAGS
+        | attrs::vol::SPACEUSED
+        | attrs::vol::QUOTA_SIZE
+        | attrs::vol::RESERVED_SIZE
+        | attrs::vol::SIZE
+        | attrs::vol::SPACEFREE
+        | attrs::vol::SPACEAVAIL
+        | attrs::vol::NAME
+        | attrs::vol::MOUNTPOINT
+        | attrs::vol::MOUNTEDDEVICE
+        | attrs::vol::ATTRIBUTES,
+);
 
 /// `getattrlist(path, ATTR_VOL_*)` — volume attributes for the filesystem
 /// containing `path`. Follows symlinks (mount points are not symlinks in
@@ -294,9 +293,9 @@ impl VolumeInfo {
     pub fn volume_key(&self) -> (String, String) {
         (
             self.fstypename.clone(),
-            self.mount_uuid.clone().unwrap_or_else(|| {
-                self.mount_point.to_string_lossy().into_owned()
-            }),
+            self.mount_uuid
+                .clone()
+                .unwrap_or_else(|| self.mount_point.to_string_lossy().into_owned()),
         )
     }
 }
@@ -376,7 +375,9 @@ pub fn sample_volumes_with(est: &dyn PurgeableEstimator) -> Result<Vec<VolumeInf
 
         let key = (
             fstypename.clone(),
-            mount_uuid.clone().unwrap_or_else(|| m.mount_point.to_string_lossy().into_owned()),
+            mount_uuid
+                .clone()
+                .unwrap_or_else(|| m.mount_point.to_string_lossy().into_owned()),
         );
 
         if let Some(&idx) = by_key.get(&key) {
@@ -432,4 +433,3 @@ pub fn container_pools(volumes: &[VolumeInfo]) -> HashMap<String, Vec<usize>> {
     }
     pools
 }
-

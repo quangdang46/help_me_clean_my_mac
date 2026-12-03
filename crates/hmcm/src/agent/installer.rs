@@ -158,7 +158,10 @@ fn targets_from_doc(doc: &AdapterFile, home: Option<&str>) -> Result<Vec<HookTar
         });
     }
     if out.is_empty() {
-        return Err(invalid(format!("agent '{}' has no [[hooks]] block", doc.id)));
+        return Err(invalid(format!(
+            "agent '{}' has no [[hooks]] block",
+            doc.id
+        )));
     }
     Ok(out)
 }
@@ -425,12 +428,8 @@ fn install_targets(targets: &[HookTarget], opts: &InstallOptions) -> Result<Inst
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
             let obj = merge.doc.as_object().cloned().unwrap_or_default();
-            hmcm_store::fsync::atomic_write_json(
-                &dir,
-                name,
-                &Value::Object(Map::from_iter(obj)),
-            )
-            .map_err(|e| match e {
+            hmcm_store::fsync::atomic_write_json(&dir, name, &Value::Object(Map::from_iter(obj)))
+                .map_err(|e| match e {
                 hmcm_store::fsync::FsError::Io(io) => HmcmError::Io(io),
                 hmcm_store::fsync::FsError::Unsupported(m) => HmcmError::Unsupported(m),
             })?;
@@ -592,8 +591,9 @@ mod tests {
 
     /// Build an AdapterFile fixture (events declared via [[hooks]] TOML).
     fn doc_with_hooks(toml_hooks: &str) -> AdapterFile {
-        let text =
-            format!("id = \"testagent\"\nkind = \"agent\"\nplatforms = [\"macos\"]\n\n{toml_hooks}\n");
+        let text = format!(
+            "id = \"testagent\"\nkind = \"agent\"\nplatforms = [\"macos\"]\n\n{toml_hooks}\n"
+        );
         adapter_toml::parse_strict(&text, "test:fixture").unwrap()
     }
 
@@ -630,7 +630,9 @@ mod tests {
         let arr = m.doc["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert!(arr[0].to_string().contains("other-tool"));
-        assert!(arr[1].to_string().contains("hmcm hook testagent SessionStart"));
+        assert!(arr[1]
+            .to_string()
+            .contains("hmcm hook testagent SessionStart"));
         assert_eq!(m.doc["theme"], json!("dark"));
     }
 
@@ -638,7 +640,11 @@ mod tests {
     fn non_array_event_slot_is_error_not_clobber() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        std::fs::write(&path, json!({"hooks": {"Stop": {"oops": true}}}).to_string()).unwrap();
+        std::fs::write(
+            &path,
+            json!({"hooks": {"Stop": {"oops": true}}}).to_string(),
+        )
+        .unwrap();
         let t = target_for(dir.path(), &["Stop"]);
         assert!(plan_file_merge(&t).is_err());
         assert!(std::fs::read_to_string(&path).unwrap().contains("oops"));
@@ -691,8 +697,7 @@ mod tests {
         install_targets(&[t], &InstallOptions::default()).unwrap();
         let bak = backup_path(&path);
         assert!(bak.exists());
-        let bak_doc: Value =
-            serde_json::from_str(&std::fs::read_to_string(&bak).unwrap()).unwrap();
+        let bak_doc: Value = serde_json::from_str(&std::fs::read_to_string(&bak).unwrap()).unwrap();
         assert_eq!(bak_doc["existing"], json!(true));
         assert!(bak_doc.get("hooks").is_none());
     }
@@ -714,8 +719,7 @@ mod tests {
         let t = target_for(dir.path(), &["SessionStart"]);
         let r = install_targets(&[t], &InstallOptions::default()).unwrap();
         assert!(!r.changed_any());
-        let doc: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(doc["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
     }
 
@@ -728,7 +732,10 @@ mod tests {
         let t = target_for(dir.path(), &["Stop"]);
         let r = install_targets(
             &[t],
-            &InstallOptions { dry_run: true, ..Default::default() },
+            &InstallOptions {
+                dry_run: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(r.changed_any()); // reports the WOULD-BE change

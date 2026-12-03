@@ -274,23 +274,14 @@ pub trait FsOps: Send + Sync {
 
     /// lstat-equivalent for dirfd+name (no follow). `None` dir ⇒ absolute path
     /// (still no-follow on final component).
-    fn stat_at(
-        &self,
-        dir: Option<&dyn Fd>,
-        name: &OsStr,
-    ) -> Result<Option<FsMeta>, HmcmError>;
+    fn stat_at(&self, dir: Option<&dyn Fd>, name: &OsStr) -> Result<Option<FsMeta>, HmcmError>;
 
     /// stat for an absolute path (scan-side convenience; NOT a mutation path).
     fn stat_path(&self, path: &Path) -> Result<Option<FsMeta>, HmcmError>;
 
     /// unlinkat — removes the LINK itself for symlinks, never the target.
     /// `removedir` requires empty dir (ENOTEMPTY = safe abort signal).
-    fn unlink_at(
-        &self,
-        dir: &dyn Fd,
-        name: &OsStr,
-        flags: UnlinkFlags,
-    ) -> Result<(), HmcmError>;
+    fn unlink_at(&self, dir: &dyn Fd, name: &OsStr, flags: UnlinkFlags) -> Result<(), HmcmError>;
 
     /// renameatx_np with caller-supplied flags. Quarantine path MUST pass
     /// `RenameFlags::NO_REPLACE_ANY` (or stricter); implementations must NOT
@@ -500,6 +491,13 @@ impl Pal {
         notify: Arc<dyn NotifyOps>,
         launchd: Arc<dyn LaunchdOps>,
     ) -> Self {
-        Pal { fs, vol, proc, events, notify, launchd }
+        Pal {
+            fs,
+            vol,
+            proc,
+            events,
+            notify,
+            launchd,
+        }
     }
 }

@@ -88,8 +88,14 @@ mod tests {
 
     #[test]
     fn accepts_concrete() {
-        assert!(basis_ok("adapter rust.toml: target/ + Cargo.toml marker, 1.2GB allocated, CACHEDIR.TAG present"));
-        assert!(basis_ok("veto FLOOR_MATCH on /Users/x/.ssh/id_rsa — floor glob **/*.pem"));
-        assert!(basis_ok("DeterministicDeleteTree: 3 entries, mtime_ns=1720000000000000000"));
+        assert!(basis_ok(
+            "adapter rust.toml: target/ + Cargo.toml marker, 1.2GB allocated, CACHEDIR.TAG present"
+        ));
+        assert!(basis_ok(
+            "veto FLOOR_MATCH on /Users/x/.ssh/id_rsa — floor glob **/*.pem"
+        ));
+        assert!(basis_ok(
+            "DeterministicDeleteTree: 3 entries, mtime_ns=1720000000000000000"
+        ));
     }
 }

@@ -95,12 +95,7 @@ impl RevalidationTracker {
 
     /// Returns true when an attempt is permitted now (and records it).
     /// `now`/`min_interval` are caller-supplied for determinism.
-    pub fn allow_attempt(
-        &self,
-        entry_id: &str,
-        now: Timestamp,
-        min_interval: Duration,
-    ) -> bool {
+    pub fn allow_attempt(&self, entry_id: &str, now: Timestamp, min_interval: Duration) -> bool {
         let mut g = self.last_attempt.lock().unwrap();
         if let Some(prev) = g.get(entry_id) {
             let elapsed_ms = now.as_millis() - prev.as_millis();
@@ -189,10 +184,7 @@ pub fn check_in_quarantine(
             let relevant: Vec<&journal::JournalRecord> = records
                 .iter()
                 .filter(|r| {
-                    r.payload
-                        .get("entry_id")
-                        .and_then(|v| v.as_str())
-                        == Some(entry.id.as_str())
+                    r.payload.get("entry_id").and_then(|v| v.as_str()) == Some(entry.id.as_str())
                         && matches!(r.kind.as_str(), "qintent" | "qcommit" | "qabort")
                 })
                 .collect();
@@ -213,9 +205,7 @@ pub fn check_in_quarantine(
     // ---------- point 5: state == Quarantined ----------
     match index::get_state(ctx.db, &entry.id) {
         Ok(Some(s)) if s == QState::Quarantined.as_str() => {}
-        Ok(Some(s)) => failures.push(CheckFailure::BadState(format!(
-            "index state={s}"
-        ))),
+        Ok(Some(s)) => failures.push(CheckFailure::BadState(format!("index state={s}"))),
         Ok(None) => failures.push(CheckFailure::BadState("no index row".into())),
         Err(e) => failures.push(CheckFailure::BadState(format!("db: {e}"))),
     }
@@ -337,7 +327,12 @@ mod tests {
         }
     }
 
-    fn entry_with_manifest(file_count: u64, alloc: u64, oldest: i64, newest: i64) -> QuarantineEntry {
+    fn entry_with_manifest(
+        file_count: u64,
+        alloc: u64,
+        oldest: i64,
+        newest: i64,
+    ) -> QuarantineEntry {
         QuarantineEntry {
             id: "q-test".into(),
             plan_id: "20261203-a1b2c3".into(),
@@ -422,7 +417,11 @@ mod tests {
         // 1s later → denied
         assert!(!t.allow_attempt("e1", now.add(Duration::from_secs(1)), DEFAULT_MIN_INTERVAL));
         // 601s later → allowed
-        assert!(t.allow_attempt("e1", now.add(Duration::from_secs(601)), DEFAULT_MIN_INTERVAL));
+        assert!(t.allow_attempt(
+            "e1",
+            now.add(Duration::from_secs(601)),
+            DEFAULT_MIN_INTERVAL
+        ));
         // different entry unaffected
         assert!(t.allow_attempt("e2", now, DEFAULT_MIN_INTERVAL));
     }
@@ -430,6 +429,8 @@ mod tests {
     #[test]
     fn failure_display() {
         assert!(CheckFailure::OutsideQroot.to_string().contains("qroot"));
-        assert!(CheckFailure::ProtectMarker("x".into()).to_string().contains("x"));
+        assert!(CheckFailure::ProtectMarker("x".into())
+            .to_string()
+            .contains("x"));
     }
 }

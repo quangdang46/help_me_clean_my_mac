@@ -103,12 +103,10 @@ pub fn validate_plist_path(path: &Path) -> Result<()> {
             }
         }
     }
-    let md = std::fs::metadata(path).map_err(|e| {
-        MacOsError::Syscall {
-            context: "stat plist",
-            errno: e.raw_os_error().unwrap_or(0),
-            msg: e.to_string(),
-        }
+    let md = std::fs::metadata(path).map_err(|e| MacOsError::Syscall {
+        context: "stat plist",
+        errno: e.raw_os_error().unwrap_or(0),
+        msg: e.to_string(),
     })?;
     if !md.is_file() {
         return Err(invalid("path is not a regular file"));

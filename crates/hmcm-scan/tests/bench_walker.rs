@@ -41,8 +41,8 @@ use hmcm_core::traits::{
 };
 use hmcm_core::types::FsMeta;
 use hmcm_macos::pal::MacOsPal;
-use hmcm_scan::walkfd::WalkConfig;
 use hmcm_scan::walker::scan_root;
+use hmcm_scan::walkfd::WalkConfig;
 use hmcm_testkit::benchutil::{
     bench_enabled, build_synthetic_tree, env_u64, persistent_tree_path, sample_rss_bytes,
     BenchReport, BenchTimer, TreeStats,
@@ -88,26 +88,18 @@ impl FsOps for CountingFs {
     fn bulk_entries(&self, dir: &dyn Fd, max: usize) -> Result<Vec<BulkEntry>, HmcmError> {
         self.bulk_calls.fetch_add(1, Ordering::Relaxed);
         let v = self.inner.bulk_entries(dir, max)?;
-        self.bulk_entries.fetch_add(v.len() as u64, Ordering::Relaxed);
+        self.bulk_entries
+            .fetch_add(v.len() as u64, Ordering::Relaxed);
         Ok(v)
     }
-    fn stat_at(
-        &self,
-        dir: Option<&dyn Fd>,
-        name: &OsStr,
-    ) -> Result<Option<FsMeta>, HmcmError> {
+    fn stat_at(&self, dir: Option<&dyn Fd>, name: &OsStr) -> Result<Option<FsMeta>, HmcmError> {
         self.stat_at_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.stat_at(dir, name)
     }
     fn stat_path(&self, path: &Path) -> Result<Option<FsMeta>, HmcmError> {
         self.inner.stat_path(path)
     }
-    fn unlink_at(
-        &self,
-        dir: &dyn Fd,
-        name: &OsStr,
-        flags: UnlinkFlags,
-    ) -> Result<(), HmcmError> {
+    fn unlink_at(&self, dir: &dyn Fd, name: &OsStr, flags: UnlinkFlags) -> Result<(), HmcmError> {
         self.inner.unlink_at(dir, name, flags)
     }
     fn rename_atx(
@@ -118,7 +110,8 @@ impl FsOps for CountingFs {
         dst_name: &OsStr,
         flags: RenameFlags,
     ) -> Result<(), HmcmError> {
-        self.inner.rename_atx(src_dir, src_name, dst_dir, dst_name, flags)
+        self.inner
+            .rename_atx(src_dir, src_name, dst_dir, dst_name, flags)
     }
     fn fullfsync_file(&self, file: &dyn Fd) -> Result<(), HmcmError> {
         self.inner.fullfsync_file(file)
@@ -190,8 +183,8 @@ fn walker_throughput_1m_files() {
 
     // ---- fixture (synthetic only — target/bench-trees) -------------------
     let gen = BenchTimer::start();
-    let tree = build_synthetic_tree(&tree_root, target_entries, fanout)
-        .expect("synthetic tree build");
+    let tree =
+        build_synthetic_tree(&tree_root, target_entries, fanout).expect("synthetic tree build");
     emit_tree_stats(&mut report, &tree);
     report.metric("tree_gen_elapsed_s", gen.elapsed().as_secs_f64(), "s");
     if tree.reused {
@@ -260,7 +253,11 @@ fn walker_throughput_1m_files() {
     report.metric("fd_budget", cfg.fd_budget as f64, "fds");
     report.metric("scan_errors", res.stats.scan_errors as f64, "count");
     report.metric("fd_escapes", res.stats.fd_escapes as f64, "count");
-    report.metric("budget_skipped_dirs", res.stats.budget_skipped_dirs as f64, "dirs");
+    report.metric(
+        "budget_skipped_dirs",
+        res.stats.budget_skipped_dirs as f64,
+        "dirs",
+    );
     report.metric("events", res.events.len() as f64, "count");
     report.metric("candidates", res.candidates.len() as f64, "count");
     report.metric("bulk_entries_calls", bulk_calls, "calls");
@@ -272,13 +269,17 @@ fn walker_throughput_1m_files() {
          syscall-level batch efficiency is roughly 2x this number of \
          entries per real batch on small dirs",
     );
-    report.metric("open_dir_at_calls", fs.open_dir_at_calls.load(Ordering::Relaxed) as f64, "calls");
-    report.metric("stat_at_calls", fs.stat_at_calls.load(Ordering::Relaxed) as f64, "calls");
     report.metric(
-        "walk_elapsed_ms",
-        elapsed.as_millis() as f64,
-        "ms",
+        "open_dir_at_calls",
+        fs.open_dir_at_calls.load(Ordering::Relaxed) as f64,
+        "calls",
     );
+    report.metric(
+        "stat_at_calls",
+        fs.stat_at_calls.load(Ordering::Relaxed) as f64,
+        "calls",
+    );
+    report.metric("walk_elapsed_ms", elapsed.as_millis() as f64, "ms");
     if let Some(r) = rss_before {
         report.metric("rss_before_bytes", r as f64, "bytes");
     }
@@ -296,7 +297,12 @@ fn walker_throughput_1m_files() {
     // Walk should complete the whole synthetic tree (no budget stop).
     let completed = res.stats.stop.is_none()
         && res.stats.entries_seen >= entries_actual.saturating_sub(entries_actual / 100);
-    report.bound("walk_completed_tree", if completed { 1.0 } else { 0.0 }, Some(1.0), Some(1.0));
+    report.bound(
+        "walk_completed_tree",
+        if completed { 1.0 } else { 0.0 },
+        Some(1.0),
+        Some(1.0),
+    );
     // fd discipline: peak within budget, escapes/errors ~zero.
     report.bound(
         "fd_peak_within_budget",
@@ -326,8 +332,15 @@ fn walker_throughput_1m_files() {
         entries_per_bulk,
     );
 
-    assert!(eps >= min_eps as f64, "walker throughput {eps:.0} eps below floor {min_eps}");
-    assert!(completed, "walk did not complete the synthetic tree: stop={:?}", res.stats.stop);
+    assert!(
+        eps >= min_eps as f64,
+        "walker throughput {eps:.0} eps below floor {min_eps}"
+    );
+    assert!(
+        completed,
+        "walk did not complete the synthetic tree: stop={:?}",
+        res.stats.stop
+    );
     assert!(res.stats.fd_peak as usize <= cfg.fd_budget);
     assert!(report.bounds_pass(), "bound check failed — see report");
 }

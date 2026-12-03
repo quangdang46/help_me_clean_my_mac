@@ -181,7 +181,11 @@ fn verify_fd_path(fd: RawFd, expected_canon: &Path) -> Result<PathBuf, MacOsErro
 /// openat flag composition for file/dir opens. `resolve_beneath` is
 /// only meaningful for dirfd-relative opens — callers pass
 /// `dirfd_relative = false` for absolute paths.
-fn open_flags(flags: &OpenFlags, caps: &crate::caps::Caps, dirfd_relative: bool) -> Result<libc::c_int, HmcmError> {
+fn open_flags(
+    flags: &OpenFlags,
+    caps: &crate::caps::Caps,
+    dirfd_relative: bool,
+) -> Result<libc::c_int, HmcmError> {
     let mut f = 0 as libc::c_int;
     // Access mode: write-ish flags require a writable fd.
     let wants_write = flags.write || flags.create || flags.truncate || flags.append;
@@ -333,10 +337,7 @@ fn bulk_entry_to_core(set: &AttrSet) -> Option<CoreBulkEntry> {
         kind_hint: kind,
         is_symlink: kind == EntryKind::Symlink,
         is_dir: kind == EntryKind::Dir,
-        logical_data_bytes: set
-            .file_datalength
-            .or(set.dir_datalength)
-            .unwrap_or(0),
+        logical_data_bytes: set.file_datalength.or(set.dir_datalength).unwrap_or(0),
         // ATTR_FILE_ALLOCSIZE is the spec'd upper bound; DATAALLOCSIZE
         // is the data-fork-only fallback for filesystems that vend it
         // instead.
@@ -347,10 +348,7 @@ fn bulk_entry_to_core(set: &AttrSet) -> Option<CoreBulkEntry> {
         ctime_ns: ts_to_ns(set.chgtime),
         ino,
         dev: set.devid.map(u64::from).unwrap_or(0),
-        nlink: set
-            .file_linkcount
-            .or(set.dir_linkcount)
-            .unwrap_or(0) as u32,
+        nlink: set.file_linkcount.or(set.dir_linkcount).unwrap_or(0) as u32,
         file_id: set.linkid.or(set.fileid).unwrap_or(ino),
     })
 }
@@ -358,16 +356,12 @@ fn bulk_entry_to_core(set: &AttrSet) -> Option<CoreBulkEntry> {
 /// AttrSet -> FsMeta. `name_fallback`/`path_hint` cover entries whose
 /// NAME attr was not vended; `volume_id` is resolved by the caller
 /// (mount-table lookup — kept out of this pure function for tests).
-fn meta_from_attrs(
-    set: &AttrSet,
-    name_fallback: &OsStr,
-    volume_id: VolumeId,
-) -> FsMeta {
+fn meta_from_attrs(set: &AttrSet, name_fallback: &OsStr, volume_id: VolumeId) -> FsMeta {
     let kind = entry_kind(set.objtype);
     let flags = FsFlags::from_bits_truncate(set.flags.unwrap_or(0));
     let ino = set.objid.or(set.fileid).unwrap_or(0);
-    let name = osstr_from_bytes(set.name.as_deref())
-        .unwrap_or_else(|| name_fallback.to_os_string());
+    let name =
+        osstr_from_bytes(set.name.as_deref()).unwrap_or_else(|| name_fallback.to_os_string());
     FsMeta {
         name,
         kind,
@@ -384,10 +378,7 @@ fn meta_from_attrs(
         ctime_ns: ts_to_ns(set.chgtime),
         ino,
         dev: set.devid.map(u64::from).unwrap_or(0),
-        nlink: set
-            .file_linkcount
-            .or(set.dir_linkcount)
-            .unwrap_or(0) as u32,
+        nlink: set.file_linkcount.or(set.dir_linkcount).unwrap_or(0) as u32,
         volume_id,
         file_id: set.linkid.or(set.fileid).unwrap_or(ino),
     }
@@ -493,7 +484,10 @@ fn unlink_flag_bits(flags: &UnlinkFlags, caps: &crate::caps::Caps) -> libc::c_in
 /// verified against the runtime probe — an unprobed bit is a hard
 /// `Unsupported` error (kernel would silently ignore it otherwise).
 /// `seclude` has no probed constant in this SDK -> always Unsupported.
-fn rename_flag_bits(flags: &RenameFlags, caps: &crate::caps::Caps) -> Result<libc::c_uint, HmcmError> {
+fn rename_flag_bits(
+    flags: &RenameFlags,
+    caps: &crate::caps::Caps,
+) -> Result<libc::c_uint, HmcmError> {
     let mut f = 0 as libc::c_uint;
     if flags.swap {
         if !caps.rename_swap {
@@ -560,7 +554,10 @@ fn build_launchd_plist(label: &str, program_args: &[String]) -> String {
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
     xml.push_str("<plist version=\"1.0\"><dict>\n");
-    xml.push_str(&format!("  <key>Label</key><string>{}</string>\n", xml_escape(label)));
+    xml.push_str(&format!(
+        "  <key>Label</key><string>{}</string>\n",
+        xml_escape(label)
+    ));
     xml.push_str("  <key>ProgramArguments</key>\n  <array>\n");
     for a in program_args {
         xml.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
@@ -895,7 +892,8 @@ impl FsOps for MacOsPal {
             }
             // 2. One getattrlistbulk batch. Buffer sized to roughly hold
             //    `max` average entries, clamped to [64KiB, 256KiB].
-            let buf_size = (max.saturating_mul(2048)).clamp(64 * 1024, crate::bulk::DEFAULT_BULK_BUF_SIZE);
+            let buf_size =
+                (max.saturating_mul(2048)).clamp(64 * 1024, crate::bulk::DEFAULT_BULK_BUF_SIZE);
             let mut buf = vec![0u8; buf_size];
             let count = attrs::getattrlistbulk(key, &spec, &mut buf, 0).map_err(to_hmcm)?;
             if count == 0 {
@@ -915,24 +913,22 @@ impl FsOps for MacOsPal {
                 }
             }
             if !fresh.is_empty() {
-                self.bulk_pending
-                    .lock()
-                    .unwrap()
-                    .insert(key, fresh);
+                self.bulk_pending.lock().unwrap().insert(key, fresh);
             }
             // count>0 guarantees forward progress on the dir offset.
         }
         Ok(out)
     }
 
-    fn stat_at(
-        &self,
-        dir: Option<&dyn Fd>,
-        name: &OsStr,
-    ) -> Result<Option<FsMeta>, HmcmError> {
+    fn stat_at(&self, dir: Option<&dyn Fd>, name: &OsStr) -> Result<Option<FsMeta>, HmcmError> {
         let spec = stat_attr_spec();
         let dirfd = dir.map(|d| d.raw()).unwrap_or(libc::AT_FDCWD);
-        let res = attrs::getattrlistat(dirfd, name, &spec, attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED);
+        let res = attrs::getattrlistat(
+            dirfd,
+            name,
+            &spec,
+            attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED,
+        );
         match res {
             Ok(set) => {
                 let hint = match dir {
@@ -948,19 +944,22 @@ impl FsOps for MacOsPal {
 
     fn stat_path(&self, path: &Path) -> Result<Option<FsMeta>, HmcmError> {
         let spec = stat_attr_spec();
-        match attrs::getattrlist(path, &spec, attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED) {
-            Ok(set) => Ok(Some(self.stat_attrset_to_meta(&set, path.as_os_str(), path))),
+        match attrs::getattrlist(
+            path,
+            &spec,
+            attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED,
+        ) {
+            Ok(set) => Ok(Some(self.stat_attrset_to_meta(
+                &set,
+                path.as_os_str(),
+                path,
+            ))),
             Err(e) if errno_is(&e, &[libc::ENOENT, libc::ENOTDIR]) => Ok(None),
             Err(e) => Err(to_hmcm(e)),
         }
     }
 
-    fn unlink_at(
-        &self,
-        dir: &dyn Fd,
-        name: &OsStr,
-        flags: UnlinkFlags,
-    ) -> Result<(), HmcmError> {
+    fn unlink_at(&self, dir: &dyn Fd, name: &OsStr, flags: UnlinkFlags) -> Result<(), HmcmError> {
         let caps = crate::caps::caps();
         let c = cstr_name(name).map_err(to_hmcm)?;
         let bits = unlink_flag_bits(&flags, caps);
@@ -1027,7 +1026,11 @@ impl FsOps for MacOsPal {
         while off < buf.len() {
             // SAFETY: buf[off..] is valid writable memory for the call.
             let n = unsafe {
-                libc::read(fd, buf[off..].as_mut_ptr() as *mut libc::c_void, buf.len() - off)
+                libc::read(
+                    fd,
+                    buf[off..].as_mut_ptr() as *mut libc::c_void,
+                    buf.len() - off,
+                )
             };
             if n < 0 {
                 let e = std::io::Error::last_os_error();
@@ -1073,7 +1076,11 @@ impl FsOps for MacOsPal {
 
     fn exists_lstat(&self, path: &Path) -> Result<bool, HmcmError> {
         let spec = AttrSpec::new().common(attrs::cmn::OBJTYPE);
-        match attrs::getattrlist(path, &spec, attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED) {
+        match attrs::getattrlist(
+            path,
+            &spec,
+            attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED,
+        ) {
             Ok(_) => Ok(true),
             Err(e) if errno_is(&e, &[libc::ENOENT, libc::ENOTDIR]) => Ok(false),
             Err(e) => Err(to_hmcm(e)),
@@ -1250,10 +1257,7 @@ impl ProcOps for MacOsPal {
         for _ in 0..budget.max(1) {
             match crate::proc::pidinfo_regionpathinfo2(pid as i32, addr) {
                 Ok(Some(r)) => {
-                    let end = r
-                        .addr
-                        .saturating_add(r.size)
-                        .max(addr.saturating_add(1));
+                    let end = r.addr.saturating_add(r.size).max(addr.saturating_add(1));
                     if seen.insert(r.path.clone()) {
                         out.push(ProcPathRef {
                             pid,
@@ -1390,7 +1394,9 @@ impl NotifyOps for MacOsPal {
     fn notify(&self, title: &str, body: &str) -> Result<CoreDelivery, HmcmError> {
         // osascript_notify never fails the caller — delivery outcome is
         // data for the ledger, mapped 1:1 onto core's DeliveryStatus.
-        Ok(notify_delivery(crate::notify::osascript_notify(title, body)))
+        Ok(notify_delivery(crate::notify::osascript_notify(
+            title, body,
+        )))
     }
 }
 
@@ -1503,14 +1509,20 @@ mod tests {
             ..Default::default()
         };
         let f = unlink_flag_bits(
-            &UnlinkFlags { removedir: true, nofollow_any: true },
+            &UnlinkFlags {
+                removedir: true,
+                nofollow_any: true,
+            },
             &caps,
         );
         assert_eq!(f, consts::AT_REMOVEDIR | consts::AT_SYMLINK_NOFOLLOW_ANY);
         // Unprobed AT_SYMLINK_NOFOLLOW_ANY degrades to final-component only.
         let caps2 = crate::caps::Caps::default();
         let f2 = unlink_flag_bits(
-            &UnlinkFlags { removedir: false, nofollow_any: true },
+            &UnlinkFlags {
+                removedir: false,
+                nofollow_any: true,
+            },
             &caps2,
         );
         assert_eq!(f2, consts::AT_SYMLINK_NOFOLLOW);
@@ -1562,8 +1574,14 @@ mod tests {
         set.devid = Some(7);
         set.linkid = Some(99);
         set.ext_flags = Some(0x4);
-        set.modtime = Some(Timespec { sec: 1_700_000_000, nsec: 500_000_000 });
-        set.chgtime = Some(Timespec { sec: 1_700_000_100, nsec: 0 });
+        set.modtime = Some(Timespec {
+            sec: 1_700_000_000,
+            nsec: 500_000_000,
+        });
+        set.chgtime = Some(Timespec {
+            sec: 1_700_000_100,
+            nsec: 0,
+        });
         let e = bulk_entry_to_core(&set).expect("name present");
         assert_eq!(e.name, OsString::from("foo.txt"));
         assert_eq!(e.kind_hint, EntryKind::File);
@@ -1576,7 +1594,7 @@ mod tests {
         assert_eq!(e.dev, 7);
         assert_eq!(e.nlink, 2);
         assert_eq!(e.file_id, 99); // linkid preferred
-        // Missing name => skipped (NAME is BULK_REQUIRED).
+                                   // Missing name => skipped (NAME is BULK_REQUIRED).
         assert!(bulk_entry_to_core(&AttrSet::default()).is_none());
     }
 
@@ -1617,7 +1635,8 @@ mod tests {
 
     #[test]
     fn launchctl_print_parse() {
-        let out = "gui/501/ai.hmcm.daemon = {\n\tstate = running\n\tpid = 4242\n\tlast exit code = 0\n}";
+        let out =
+            "gui/501/ai.hmcm.daemon = {\n\tstate = running\n\tpid = 4242\n\tlast exit code = 0\n}";
         let st = parse_launchctl_print(out);
         assert!(st.loaded);
         assert_eq!(st.state, "running");

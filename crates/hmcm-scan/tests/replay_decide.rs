@@ -13,12 +13,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hmcm_core::{
-    AdapterClass, ArtifactCategory, Certainty, Coverage, EvidenceBundle, FsFlags, FsIdentity,
-    Mode, PathFingerprint, RootWindow, TccCoverage, Timestamp,
+    AdapterClass, ArtifactCategory, Certainty, Coverage, EvidenceBundle, FsFlags, FsIdentity, Mode,
+    PathFingerprint, RootWindow, TccCoverage, Timestamp,
 };
 use hmcm_scan::decide::decide;
 use hmcm_scan::replayctx::DecisionCtxSnapshot;
-use hmcm_scan::veto::{ClassAssessment, DecisionCtx, PathProbe, PolicyView, StowawayScan, StaticPolicy};
+use hmcm_scan::veto::{
+    ClassAssessment, DecisionCtx, PathProbe, PolicyView, StaticPolicy, StowawayScan,
+};
 use hmcm_testkit::replay::{
     load_fixture, replay, FixtureMeta, Recorder, ReplayCase, ReplayOptions, TierMove,
 };

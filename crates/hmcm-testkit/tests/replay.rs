@@ -93,11 +93,23 @@ struct CycleCandidate {
 }
 
 /// "Scan" the fake tree: stat each candidate path for size evidence.
-fn record_synthetic_cycle(fs: &FakeFs, clock: &hmcm_testkit::fakeclock::SharedManualClock) -> Recorder {
+fn record_synthetic_cycle(
+    fs: &FakeFs,
+    clock: &hmcm_testkit::fakeclock::SharedManualClock,
+) -> Recorder {
     let cands = [
-        CycleCandidate { path: "/Users/x/Library/Caches/proj/target", regenerable: true },
-        CycleCandidate { path: "/Users/x/.ssh", regenerable: false },
-        CycleCandidate { path: "/Users/x/Downloads/misc", regenerable: false },
+        CycleCandidate {
+            path: "/Users/x/Library/Caches/proj/target",
+            regenerable: true,
+        },
+        CycleCandidate {
+            path: "/Users/x/.ssh",
+            regenerable: false,
+        },
+        CycleCandidate {
+            path: "/Users/x/Downloads/misc",
+            regenerable: false,
+        },
     ];
     let mut rec = Recorder::new(FixtureMeta {
         code_version: "git:recorded".into(),
@@ -161,7 +173,9 @@ fn record_replay_identical_verdicts() {
     let fixture_path = dir.path().join("cycle1.jsonl");
     let fs = fake_tree();
     let clock = manual_clock();
-    record_synthetic_cycle(&fs, &clock).finish(&fixture_path).unwrap();
+    record_synthetic_cycle(&fs, &clock)
+        .finish(&fixture_path)
+        .unwrap();
 
     let fixture = load_fixture(&fixture_path).unwrap();
     assert_eq!(fixture.meta.code_version, "git:recorded");
@@ -332,13 +346,20 @@ fn ledger_records_become_fixture() {
         .unwrap();
 
     let records = ledger
-        .read_range(0, i64::MAX, &[kinds::SCAN_CYCLE, kinds::CANDIDATE, kinds::DECISION])
+        .read_range(
+            0,
+            i64::MAX,
+            &[kinds::SCAN_CYCLE, kinds::CANDIDATE, kinds::DECISION],
+        )
         .unwrap();
     assert_eq!(records.len(), 3);
 
     let fixture = fixture_from_ledger_records(
         &records,
-        FixtureMeta { code_version: "git:rec".into(), ..Default::default() },
+        FixtureMeta {
+            code_version: "git:rec".into(),
+            ..Default::default()
+        },
     );
     assert_eq!(fixture.cases.len(), 1);
     assert_eq!(fixture.meta.policy_version, "sha256:pol7");
@@ -360,7 +381,11 @@ fn ledger_records_become_fixture() {
 fn load_fixture_rejects_missing_header() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("bad.jsonl");
-    std::fs::write(&p, "{\"kind\":\"replay_case\",\"seq\":1,\"case_id\":\"x\"}\n").unwrap();
+    std::fs::write(
+        &p,
+        "{\"kind\":\"replay_case\",\"seq\":1,\"case_id\":\"x\"}\n",
+    )
+    .unwrap();
     let err = load_fixture(&p).unwrap_err();
     assert!(err.to_string().contains("header"));
 }

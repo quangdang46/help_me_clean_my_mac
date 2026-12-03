@@ -28,7 +28,7 @@ use std::sync::Arc;
 use hmcm_core::{Mode, ReviewLevel};
 use hmcm_scan::veto::PolicyView;
 
-pub use loader::{load_default, load_file, load_from_str, LoadedConfig, LoadError, ResolvedPaths};
+pub use loader::{load_default, load_file, load_from_str, LoadError, LoadedConfig, ResolvedPaths};
 pub use mode::{
     FallbackTrigger, ModeMachine, ModeTransition, PromotionEvidence, Reject, TransitionCause,
     TransitionRequest,
@@ -37,7 +37,7 @@ pub use regret::{
     betainc, CellKey, NoSuspend, PosteriorParams, RegretTracker, Suspension, WatchOutcome,
 };
 pub use schema::{
-    parse_byte_size, AgentConfig, ClassifyConfig, ClassesConfig, ExecConfig, ForecastConfig,
+    parse_byte_size, AgentConfig, ClassesConfig, ClassifyConfig, ExecConfig, ForecastConfig,
     GuardianConfig, HysteresisConfig, LeaseConfig, ModeConfig, NotifyConfig, PolicyMetaConfig,
     PressureConfig, PressureLevels, QuarantineConfig, RegretConfig, ReviewConfig, ScanConfig,
     SelfMonitorConfig, WorktreeConfig,
@@ -148,7 +148,8 @@ impl Policy {
 
     /// Take an immutable snapshot for `Arc<dyn PolicyView>`.
     pub fn snapshot(&self) -> PolicySnapshot {
-        let mut disabled_ops: HashSet<String> = self.config.exec.disabled_ops.iter().cloned().collect();
+        let mut disabled_ops: HashSet<String> =
+            self.config.exec.disabled_ops.iter().cloned().collect();
         disabled_ops.extend(self.classes.disabled_ops.iter().cloned());
         PolicySnapshot {
             mode: self.mode(),
@@ -311,9 +312,9 @@ impl PolicyView for Policy {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::mode::{FallbackTrigger, ModeMachine, PromotionEvidence, TransitionRequest};
     use super::schema::ModeConfig;
+    use super::*;
     use hmcm_core::Timestamp;
 
     fn ts(secs: i64) -> Timestamp {
@@ -350,12 +351,23 @@ mod tests {
         let mut bad = ev();
         bad.shadow_days_met = false;
         assert!(m
-            .try_transition(&c, TransitionRequest { to: Mode::Canary, manual: true, evidence: bad }, ts(1))
+            .try_transition(
+                &c,
+                TransitionRequest {
+                    to: Mode::Canary,
+                    manual: true,
+                    evidence: bad
+                },
+                ts(1)
+            )
             .is_err());
         // Auto (manual=false) with criteria but auto_promote=false → reject.
-        assert!(m.try_transition(&c, req(Mode::Canary, false), ts(1)).is_err());
+        assert!(m
+            .try_transition(&c, req(Mode::Canary, false), ts(1))
+            .is_err());
         // Manual + criteria → ok.
-        m.try_transition(&c, req(Mode::Canary, true), ts(1)).unwrap();
+        m.try_transition(&c, req(Mode::Canary, true), ts(1))
+            .unwrap();
         assert_eq!(m.mode(), Mode::Canary);
     }
 
@@ -364,10 +376,12 @@ mod tests {
         let mut c = cfg_modes();
         c.auto_promote = true;
         let mut m = ModeMachine::new(Mode::Observe);
-        m.try_transition(&c, req(Mode::Canary, false), ts(1)).unwrap();
+        m.try_transition(&c, req(Mode::Canary, false), ts(1))
+            .unwrap();
         assert_eq!(m.mode(), Mode::Canary);
         // canary→enforce auto also needs all criteria (evidence all true).
-        m.try_transition(&c, req(Mode::Enforce, false), ts(2)).unwrap();
+        m.try_transition(&c, req(Mode::Enforce, false), ts(2))
+            .unwrap();
         assert_eq!(m.mode(), Mode::Enforce);
     }
 
@@ -387,12 +401,20 @@ mod tests {
                 "regret_rate_ok" => e.regret_rate_ok = false,
                 _ => e.zero_safety_incidents = false,
             }
-            let r = TransitionRequest { to: Mode::Enforce, manual: true, evidence: e };
-            assert!(m.try_transition(&c, r, ts(1)).is_err(), "{name} missing must block");
+            let r = TransitionRequest {
+                to: Mode::Enforce,
+                manual: true,
+                evidence: e,
+            };
+            assert!(
+                m.try_transition(&c, r, ts(1)).is_err(),
+                "{name} missing must block"
+            );
             assert_eq!(m.mode(), Mode::Canary);
         }
         // All criteria + manual → enforce.
-        m.try_transition(&c, req(Mode::Enforce, true), ts(2)).unwrap();
+        m.try_transition(&c, req(Mode::Enforce, true), ts(2))
+            .unwrap();
         assert_eq!(m.mode(), Mode::Enforce);
     }
 
@@ -400,27 +422,44 @@ mod tests {
     fn observe_cannot_skip_to_enforce() {
         let c = cfg_modes();
         let mut m = ModeMachine::new(Mode::Observe);
-        assert!(m.try_transition(&c, req(Mode::Enforce, true), ts(1)).is_err());
-        assert!(m.try_transition(&c, req(Mode::Enforce, false), ts(1)).is_err());
+        assert!(m
+            .try_transition(&c, req(Mode::Enforce, true), ts(1))
+            .is_err());
+        assert!(m
+            .try_transition(&c, req(Mode::Enforce, false), ts(1))
+            .is_err());
         assert_eq!(m.mode(), Mode::Observe);
     }
 
     #[test]
     fn fallback_safe_from_any_state_automatic() {
-        for start in [Mode::Observe, Mode::Canary, Mode::Enforce, Mode::FallbackSafe] {
+        for start in [
+            Mode::Observe,
+            Mode::Canary,
+            Mode::Enforce,
+            Mode::FallbackSafe,
+        ] {
             let mut m = ModeMachine::new(start);
             if start == Mode::FallbackSafe {
                 continue; // already there
             }
-            let t = m.enter_fallback_safe(FallbackTrigger::ExecFailures, ts(1), "3 consecutive failures");
+            let t = m.enter_fallback_safe(
+                FallbackTrigger::ExecFailures,
+                ts(1),
+                "3 consecutive failures",
+            );
             assert_eq!(t.from, start);
             assert_eq!(m.mode(), Mode::FallbackSafe);
-            assert_eq!(t.cause, TransitionCause::Fallback(FallbackTrigger::ExecFailures));
+            assert_eq!(
+                t.cause,
+                TransitionCause::Fallback(FallbackTrigger::ExecFailures)
+            );
         }
         // Even manual try_transition to fallback_safe is permitted.
         let c = cfg_modes();
         let mut m = ModeMachine::new(Mode::Enforce);
-        m.try_transition(&c, req(Mode::FallbackSafe, true), ts(1)).unwrap();
+        m.try_transition(&c, req(Mode::FallbackSafe, true), ts(1))
+            .unwrap();
         assert_eq!(m.mode(), Mode::FallbackSafe);
     }
 
@@ -430,15 +469,22 @@ mod tests {
         let mut m = ModeMachine::new(Mode::Enforce);
         m.enter_fallback_safe(FallbackTrigger::LedgerUnhealthy, ts(1), "journal fault");
         // Auto request to enforce → reject.
-        assert!(m.try_transition(&c, req(Mode::Enforce, false), ts(2)).is_err());
+        assert!(m
+            .try_transition(&c, req(Mode::Enforce, false), ts(2))
+            .is_err());
         // Manual request to enforce → reject (HARD RULE).
-        assert!(m.try_transition(&c, req(Mode::Enforce, true), ts(2)).is_err());
+        assert!(m
+            .try_transition(&c, req(Mode::Enforce, true), ts(2))
+            .is_err());
         assert_eq!(m.mode(), Mode::FallbackSafe);
         // Auto recover to observe (auto_recover_to=observe + clean windows).
-        m.try_transition(&c, req(Mode::Observe, false), ts(3)).unwrap();
+        m.try_transition(&c, req(Mode::Observe, false), ts(3))
+            .unwrap();
         assert_eq!(m.mode(), Mode::Observe);
         // From observe must re-earn canary→enforce — no shortcut.
-        assert!(m.try_transition(&c, req(Mode::Enforce, false), ts(4)).is_err());
+        assert!(m
+            .try_transition(&c, req(Mode::Enforce, false), ts(4))
+            .is_err());
     }
 
     #[test]
@@ -449,7 +495,15 @@ mod tests {
         let mut e = ev();
         e.clean_windows_met = false;
         assert!(m
-            .try_transition(&c, TransitionRequest { to: Mode::Observe, manual: true, evidence: e }, ts(2))
+            .try_transition(
+                &c,
+                TransitionRequest {
+                    to: Mode::Observe,
+                    manual: true,
+                    evidence: e
+                },
+                ts(2)
+            )
             .is_err());
         assert_eq!(m.mode(), Mode::FallbackSafe);
     }
@@ -459,10 +513,15 @@ mod tests {
         let c = cfg_modes();
         let mut m = ModeMachine::new(Mode::Enforce);
         // Auto downgrade → reject.
-        assert!(m.try_transition(&c, req(Mode::Observe, false), ts(1)).is_err());
-        assert!(m.try_transition(&c, req(Mode::Canary, false), ts(1)).is_err());
+        assert!(m
+            .try_transition(&c, req(Mode::Observe, false), ts(1))
+            .is_err());
+        assert!(m
+            .try_transition(&c, req(Mode::Canary, false), ts(1))
+            .is_err());
         // Manual downgrade → ok.
-        m.try_transition(&c, req(Mode::Canary, true), ts(2)).unwrap();
+        m.try_transition(&c, req(Mode::Canary, true), ts(2))
+            .unwrap();
         assert_eq!(m.mode(), Mode::Canary);
     }
 
@@ -473,15 +532,32 @@ mod tests {
         // canary→enforce evidence gate to reach Enforce, and can never
         // reach Enforce from FallbackSafe directly.
         let c = cfg_modes();
-        let modes = [Mode::Observe, Mode::Canary, Mode::Enforce, Mode::FallbackSafe];
+        let modes = [
+            Mode::Observe,
+            Mode::Canary,
+            Mode::Enforce,
+            Mode::FallbackSafe,
+        ];
         // BFS: state = mode; edges = all (to, manual, evidence-variant)
         // combos we consider "available triggers".
         let evidence_variants = [
-            PromotionEvidence::default(),       // nothing met
-            PromotionEvidence { shadow_days_met: true, shadow_clean: true, ..Default::default() },
-            PromotionEvidence { canary_cycles_met: true, regret_rate_ok: true, zero_safety_incidents: true, ..Default::default() },
-            PromotionEvidence { clean_windows_met: true, ..Default::default() },
-            ev(),                               // everything met
+            PromotionEvidence::default(), // nothing met
+            PromotionEvidence {
+                shadow_days_met: true,
+                shadow_clean: true,
+                ..Default::default()
+            },
+            PromotionEvidence {
+                canary_cycles_met: true,
+                regret_rate_ok: true,
+                zero_safety_incidents: true,
+                ..Default::default()
+            },
+            PromotionEvidence {
+                clean_windows_met: true,
+                ..Default::default()
+            },
+            ev(), // everything met
         ];
         let mut visited: HashSet<Mode> = HashSet::new();
         let mut stack = vec![Mode::Observe];
@@ -495,7 +571,15 @@ mod tests {
                 for manual in [true, false] {
                     for e in evidence_variants {
                         let mut m = ModeMachine::new(cur);
-                        let r = m.try_transition(&c, TransitionRequest { to, manual, evidence: e }, ts(1));
+                        let r = m.try_transition(
+                            &c,
+                            TransitionRequest {
+                                to,
+                                manual,
+                                evidence: e,
+                            },
+                            ts(1),
+                        );
                         match r {
                             Ok(_) => {
                                 if to == Mode::Enforce {
@@ -531,13 +615,29 @@ mod tests {
                 }
             }
         }
-        assert!(reached_enforce_legal, "canary→enforce manual path must exist");
-        assert_eq!(illegal_enforce_edges, 0, "no illegal edge may reach enforce");
+        assert!(
+            reached_enforce_legal,
+            "canary→enforce manual path must exist"
+        );
+        assert_eq!(
+            illegal_enforce_edges, 0,
+            "no illegal edge may reach enforce"
+        );
         // And explicitly: FallbackSafe→Enforce rejected for ALL evidence.
         for e in evidence_variants {
             for manual in [true, false] {
                 let mut m = ModeMachine::new(Mode::FallbackSafe);
-                assert!(m.try_transition(&c, TransitionRequest { to: Mode::Enforce, manual, evidence: e }, ts(1)).is_err());
+                assert!(m
+                    .try_transition(
+                        &c,
+                        TransitionRequest {
+                            to: Mode::Enforce,
+                            manual,
+                            evidence: e
+                        },
+                        ts(1)
+                    )
+                    .is_err());
             }
         }
     }
@@ -546,9 +646,11 @@ mod tests {
     fn transitions_journaled_with_mode_stamp() {
         let c = cfg_modes();
         let mut m = ModeMachine::new(Mode::Observe);
-        m.try_transition(&c, req(Mode::Canary, true), ts(10)).unwrap();
+        m.try_transition(&c, req(Mode::Canary, true), ts(10))
+            .unwrap();
         m.enter_fallback_safe(FallbackTrigger::PolicyInvalidNoGood, ts(20), "bad config");
-        m.try_transition(&c, req(Mode::Observe, true), ts(30)).unwrap();
+        m.try_transition(&c, req(Mode::Observe, true), ts(30))
+            .unwrap();
         let h = m.history();
         assert_eq!(h.len(), 3);
         assert_eq!(h[0].from, Mode::Observe);
@@ -596,8 +698,16 @@ mod tests {
     fn unknown_key_warns_not_rejects() {
         let yaml = "version: 2\nbogus_key: 1\npressure:\n  frobnicate: true\n";
         let l = load_from_str(yaml, std::path::Path::new("test")).unwrap();
-        assert!(l.warnings.iter().any(|w| w.contains("bogus_key")), "{:?}", l.warnings);
-        assert!(l.warnings.iter().any(|w| w.contains("frobnicate")), "{:?}", l.warnings);
+        assert!(
+            l.warnings.iter().any(|w| w.contains("bogus_key")),
+            "{:?}",
+            l.warnings
+        );
+        assert!(
+            l.warnings.iter().any(|w| w.contains("frobnicate")),
+            "{:?}",
+            l.warnings
+        );
     }
 
     #[test]
@@ -705,18 +815,27 @@ mod tests {
         assert_eq!(parse_byte_size("1tb"), Some(1_000_000_000_000));
         assert_eq!(parse_byte_size("bogus"), None);
         // Config path: volume_reserve_bytes as string.
-        let l = load_from_str("exec:\n  volume_reserve_bytes: 10GB\n", std::path::Path::new("t")).unwrap();
+        let l = load_from_str(
+            "exec:\n  volume_reserve_bytes: 10GB\n",
+            std::path::Path::new("t"),
+        )
+        .unwrap();
         assert_eq!(l.config.exec.volume_reserve_bytes, 10_000_000_000);
     }
 
     #[test]
     fn template_expansion() {
-        let yaml = "roots:\n  - \"{tmpdir}\"\nexclude_roots:\n  - \"{env:HMCM_TEST_QROOT|/tmp/qroot}\"\n";
+        let yaml =
+            "roots:\n  - \"{tmpdir}\"\nexclude_roots:\n  - \"{env:HMCM_TEST_QROOT|/tmp/qroot}\"\n";
         let l = load_from_str(yaml, std::path::Path::new("t")).unwrap();
         assert_eq!(l.paths.roots.len(), 1);
         assert!(l.paths.roots[0].is_absolute());
         // env fallback used (var unset in test env almost surely).
-        assert!(l.paths.exclude_roots.iter().any(|p| p.starts_with("/tmp/qroot")));
+        assert!(l
+            .paths
+            .exclude_roots
+            .iter()
+            .any(|p| p.starts_with("/tmp/qroot")));
     }
 
     #[test]
@@ -764,14 +883,18 @@ exec:
         let mut pol2 = Policy::observe_only();
         assert!(!pol2.op_allowed("delete_tree"));
         assert!(pol2.class_enabled("anything"));
-        pol2.mode_machine.enter_fallback_safe(FallbackTrigger::SelfMonitor, ts(1), "rss");
+        pol2.mode_machine
+            .enter_fallback_safe(FallbackTrigger::SelfMonitor, ts(1), "rss");
         assert!(!pol2.op_allowed("delete_tree"));
     }
 
     #[test]
     fn fallback_ladder_observe_only_on_invalid() {
         // Invalid YAML + no last-good → observe-only.
-        let boot = Policy::load_or_fallback(Some(std::path::Path::new("/nonexistent/hmcm-test.yaml")), None);
+        let boot = Policy::load_or_fallback(
+            Some(std::path::Path::new("/nonexistent/hmcm-test.yaml")),
+            None,
+        );
         assert_eq!(boot.source, PolicySource::ObserveOnly);
         assert_eq!(boot.policy.mode(), Mode::Observe);
         assert!(boot.policy.policy_view().op_allowed("delete_tree") == false);

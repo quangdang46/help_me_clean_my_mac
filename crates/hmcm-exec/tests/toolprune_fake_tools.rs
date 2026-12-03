@@ -21,8 +21,7 @@ use hmcm_core::traits::{FsOps, ProcPathRef, ProcRelation};
 use hmcm_core::{is_never_tool_name, SkipReason, ToolKind, NEVER_TOOL_KEYS};
 use hmcm_exec::revalidate::L4Hooks;
 use hmcm_exec::toolprune::{
-    default_path_env, version_gate, ToolPruneHooks, ToolPruneRegistry, ToolPruneRunner,
-    VersionGate,
+    default_path_env, version_gate, ToolPruneHooks, ToolPruneRegistry, ToolPruneRunner, VersionGate,
 };
 use hmcm_exec::{ToolRunOutput, PRUNE_TIMEOUT};
 use hmcm_scan::adapter_toml::PruneClass;
@@ -244,11 +243,7 @@ fn plant_secret_env() {
 
 /// Assert one invocation ran with EXACTLY `expected_argv` (argv[0] as a
 /// basename — $0 records the resolved path) and a scrubbed env.
-fn assert_invocation(
-    inv: &Invocation,
-    runner: &ToolPruneRunner,
-    expected_argv: &[String],
-) {
+fn assert_invocation(inv: &Invocation, runner: &ToolPruneRunner, expected_argv: &[String]) {
     assert_eq!(
         Path::new(&inv.argv0).file_name().and_then(|s| s.to_str()),
         Some(expected_argv[0].as_str()),
@@ -278,9 +273,8 @@ fn assert_invocation(
     );
     // NOTHING outside PATH + allowlist + shell bookkeeping
     for k in inv.env.keys() {
-        let ok = k == "PATH"
-            || PASSTHROUGH.contains(&k.as_str())
-            || SHELL_NOISE.contains(&k.as_str());
+        let ok =
+            k == "PATH" || PASSTHROUGH.contains(&k.as_str()) || SHELL_NOISE.contains(&k.as_str());
         assert!(ok, "env var leaked into tool subprocess {}: {k}", inv.argv0);
     }
     assert!(
@@ -304,8 +298,24 @@ fn every_s11_executable_row_runs_with_exact_argv_and_scrubbed_env() {
     // install a fake for EVERY tool name this test may dispatch — a
     // wrongful spawn is recorded, never a real tool.
     for t in [
-        "npm", "pnpm", "yarn", "bun", "brew", "go", "cargo-cache", "uv", "pip", "gem",
-        "composer", "gradle", "docker", "xcrun", "hf", "ollama", "playwright", "rustup",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "brew",
+        "go",
+        "cargo-cache",
+        "uv",
+        "pip",
+        "gem",
+        "composer",
+        "gradle",
+        "docker",
+        "xcrun",
+        "hf",
+        "ollama",
+        "playwright",
+        "rustup",
     ] {
         fake.install(t);
     }
@@ -314,28 +324,68 @@ fn every_s11_executable_row_runs_with_exact_argv_and_scrubbed_env() {
 
     // (kind, argv, version-that-passes-gate)
     let cases: &[(ToolKind, &[&str], &str)] = &[
-        (ToolKind::Npm, &["npm", "cache", "clean", "--force"], "10.9.2"),
+        (
+            ToolKind::Npm,
+            &["npm", "cache", "clean", "--force"],
+            "10.9.2",
+        ),
         (ToolKind::Pnpm, &["pnpm", "store", "prune"], "9.15.0"),
         // yarn version split — v1 auto_safe row and berry policy_scoped row
         (ToolKind::YarnV1, &["yarn", "cache", "clean"], "1.22.22"),
         (ToolKind::YarnV1, &["yarn", "cache", "clean"], "4.5.1"),
         (ToolKind::Bun, &["bun", "pm", "cache", "prune"], "1.1.29"),
         (ToolKind::Brew, &["brew", "cleanup", "--prune=all"], "4.4.0"),
-        (ToolKind::Go, &["go", "clean", "-cache", "-testcache"], "1.22.5"),
-        (ToolKind::CargoProject, &["cargo-cache", "--autoclean", "once"], "0.3.7"),
+        (
+            ToolKind::Go,
+            &["go", "clean", "-cache", "-testcache"],
+            "1.22.5",
+        ),
+        (
+            ToolKind::CargoProject,
+            &["cargo-cache", "--autoclean", "once"],
+            "0.3.7",
+        ),
         (ToolKind::Uv, &["uv", "cache", "prune"], "0.5.11"),
         (ToolKind::Uv, &["uv", "cache", "clean"], "0.5.11"),
         (ToolKind::Pip, &["pip", "cache", "purge"], "24.3.1"),
-        (ToolKind::Composer, &["composer", "clear-cache", "--gc"], "2.7.9"),
+        (
+            ToolKind::Composer,
+            &["composer", "clear-cache", "--gc"],
+            "2.7.9",
+        ),
         (ToolKind::Composer, &["composer", "clear-cache"], "2.7.9"),
         (ToolKind::GradleCache, &["gradle", "--stop"], "8.9"),
-        (ToolKind::DockerBuilder, &["docker", "builder", "prune", "-f"], "24.0.7"),
-        (ToolKind::DockerImages, &["docker", "image", "prune", "-f"], "24.0.7"),
-        (ToolKind::DockerImages, &["docker", "image", "prune", "-a", "-f"], "24.0.7"),
-        (ToolKind::DockerImages, &["docker", "system", "prune", "-f"], "24.0.7"),
-        (ToolKind::XcodeSimCache, &["xcrun", "simctl", "delete", "unavailable"], "15.4"),
+        (
+            ToolKind::DockerBuilder,
+            &["docker", "builder", "prune", "-f"],
+            "24.0.7",
+        ),
+        (
+            ToolKind::DockerImages,
+            &["docker", "image", "prune", "-f"],
+            "24.0.7",
+        ),
+        (
+            ToolKind::DockerImages,
+            &["docker", "image", "prune", "-a", "-f"],
+            "24.0.7",
+        ),
+        (
+            ToolKind::DockerImages,
+            &["docker", "system", "prune", "-f"],
+            "24.0.7",
+        ),
+        (
+            ToolKind::XcodeSimCache,
+            &["xcrun", "simctl", "delete", "unavailable"],
+            "15.4",
+        ),
         (ToolKind::HfCache, &["hf", "cache", "prune"], "0.34.4"),
-        (ToolKind::HfCache, &["hf", "cache", "rm", "{repo}"], "0.34.4"),
+        (
+            ToolKind::HfCache,
+            &["hf", "cache", "rm", "{repo}"],
+            "0.34.4",
+        ),
         (ToolKind::Ollama, &["ollama", "rm", "{model}"], "0.5.4"),
         (ToolKind::Playwright, &["playwright", "uninstall"], "1.48.2"),
     ];
@@ -367,8 +417,19 @@ fn every_s11_report_only_row_never_spawns() {
     plant_secret_env();
     let fake = FakeToolDir::new();
     for t in [
-        "npm", "brew", "go", "uv", "pip", "gem", "composer", "gradle", "docker", "xcrun",
-        "hf", "ollama", "playwright",
+        "npm",
+        "brew",
+        "go",
+        "uv",
+        "pip",
+        "gem",
+        "composer",
+        "gradle",
+        "docker",
+        "xcrun",
+        "hf",
+        "ollama",
+        "playwright",
     ] {
         fake.install(t);
     }
@@ -376,17 +437,33 @@ fn every_s11_report_only_row_never_spawns() {
 
     let cases: &[(ToolKind, &[&str], &str)] = &[
         (ToolKind::Npm, &["npm", "cache", "verify"], "10.9.2"),
-        (ToolKind::Brew, &["brew", "cleanup", "--dry-run", "--prune=all"], "4.4.0"),
+        (
+            ToolKind::Brew,
+            &["brew", "cleanup", "--dry-run", "--prune=all"],
+            "4.4.0",
+        ),
         (ToolKind::Go, &["go", "clean", "-modcache"], "1.22.5"),
         (ToolKind::Uv, &["uv", "cache", "dir"], "0.5.11"),
         (ToolKind::Pip, &["pip", "cache", "info"], "24.3.1"),
         (ToolKind::GemCache, &["gem", "list"], "3.5.0"),
-        (ToolKind::Composer, &["composer", "config", "--list"], "2.7.9"),
+        (
+            ToolKind::Composer,
+            &["composer", "config", "--list"],
+            "2.7.9",
+        ),
         (ToolKind::GradleCache, &["gradle", "--version"], "8.9"),
-        (ToolKind::XcodeSimCache, &["xcrun", "simctl", "list", "devices"], "15.4"),
+        (
+            ToolKind::XcodeSimCache,
+            &["xcrun", "simctl", "list", "devices"],
+            "15.4",
+        ),
         (ToolKind::HfCache, &["hf", "cache", "list"], "0.34.4"),
         (ToolKind::Ollama, &["ollama", "list"], "0.5.4"),
-        (ToolKind::Playwright, &["playwright", "install", "--dry-run"], "1.48.2"),
+        (
+            ToolKind::Playwright,
+            &["playwright", "install", "--dry-run"],
+            "1.48.2",
+        ),
     ];
 
     for (kind, argv, version) in cases {
@@ -422,7 +499,12 @@ fn version_gate_matrix_at_dispatch_never_best_effort() {
     let h = builtin_hooks(&fake);
 
     // docker min_version = "23.0" (inclusive)
-    for v in ["24.0.7", "23.0", "v25.1.0", "Docker version 24.0.7, build afdd53b"] {
+    for v in [
+        "24.0.7",
+        "23.0",
+        "v25.1.0",
+        "Docker version 24.0.7, build afdd53b",
+    ] {
         let before = fake.invocations().len();
         let out = h
             .run_tool_prune(
@@ -446,12 +528,22 @@ fn version_gate_matrix_at_dispatch_never_best_effort() {
             "22.9.9",
         )
         .unwrap();
-    assert_eq!(out.report_only_reason.as_deref(), Some("tool_version_below_min"));
+    assert_eq!(
+        out.report_only_reason.as_deref(),
+        Some("tool_version_below_min")
+    );
     assert_eq!(fake.invocations().len(), before, "below-min must not spawn");
 
     // unknown/unparseable/garbage → hard refusal (SkipReason::ToolVersionUnknown
     // upstream), NEVER "try anyway"
-    for v in ["", "garbage", "unknown", "latest", "not-a-version", "Docker"] {
+    for v in [
+        "",
+        "garbage",
+        "unknown",
+        "latest",
+        "not-a-version",
+        "Docker",
+    ] {
         let before = fake.invocations().len();
         let r = h.run_tool_prune(
             ToolKind::DockerBuilder,
@@ -470,15 +562,15 @@ fn version_gate_matrix_at_dispatch_never_best_effort() {
     let cands = reg
         .resolve_candidates(ToolKind::YarnV1, &s(&["yarn", "cache", "clean"]))
         .unwrap();
-    for (v, want_cls) in [("1.22.22", PruneClass::AutoSafe), ("4.5.1", PruneClass::PolicyScoped)] {
+    for (v, want_cls) in [
+        ("1.22.22", PruneClass::AutoSafe),
+        ("4.5.1", PruneClass::PolicyScoped),
+    ] {
         let picked = cands
             .iter()
             .find(|c| {
-                version_gate(
-                    v,
-                    c.min_version.as_deref(),
-                    c.max_version.as_deref(),
-                ) == VersionGate::Execute
+                version_gate(v, c.min_version.as_deref(), c.max_version.as_deref())
+                    == VersionGate::Execute
             })
             .unwrap_or_else(|| panic!("no yarn row gates Execute for {v}"));
         assert_eq!(picked.cls, want_cls, "yarn {v}");
@@ -491,7 +583,12 @@ fn version_gate_matrix_at_dispatch_never_best_effort() {
     // yarn garbage version → refused, no spawn
     let before = fake.invocations().len();
     assert!(h
-        .run_tool_prune(ToolKind::YarnV1, &s(&["yarn", "cache", "clean"]), None, "garbage")
+        .run_tool_prune(
+            ToolKind::YarnV1,
+            &s(&["yarn", "cache", "clean"]),
+            None,
+            "garbage"
+        )
         .is_err());
     assert_eq!(fake.invocations().len(), before);
 }
@@ -528,7 +625,11 @@ commands = [ { args = ["npm","cache","clean","--force"], cls = "auto_safe" } ]
         out.report_only_reason.as_deref(),
         Some("adapter_min_version_unparseable")
     );
-    assert_eq!(fake.invocations().len(), before, "broken adapter must not spawn");
+    assert_eq!(
+        fake.invocations().len(),
+        before,
+        "broken adapter must not spawn"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -558,14 +659,34 @@ fn never_list_rejected_at_every_layer_no_spawn() {
     // (kind, argv) pairs that MUST be refused — NEVER tool names as argv0
     // and NEVER argv fragments / undeclared dangerous argv.
     let refused: &[(ToolKind, &[&str], &str)] = &[
-        (ToolKind::CargoProject, &["rustup", "self", "uninstall"], "1.0.0"),
+        (
+            ToolKind::CargoProject,
+            &["rustup", "self", "uninstall"],
+            "1.0.0",
+        ),
         (ToolKind::Brew, &["brew", "autoremove"], "4.4.0"),
-        (ToolKind::DockerImages, &["docker", "volume", "prune"], "24.0.7"),
-        (ToolKind::DockerImages, &["docker", "system", "prune", "--volumes"], "24.0.7"),
-        (ToolKind::DockerImages, &["docker", "system", "prune", "-f", "--volumes"], "24.0.7"),
+        (
+            ToolKind::DockerImages,
+            &["docker", "volume", "prune"],
+            "24.0.7",
+        ),
+        (
+            ToolKind::DockerImages,
+            &["docker", "system", "prune", "--volumes"],
+            "24.0.7",
+        ),
+        (
+            ToolKind::DockerImages,
+            &["docker", "system", "prune", "-f", "--volumes"],
+            "24.0.7",
+        ),
         (ToolKind::Bun, &["bun", "pm", "cache", "rm"], "1.1.29"),
         (ToolKind::GemCache, &["gem", "cleanup"], "3.5.0"),
-        (ToolKind::Npm, &["npm", "cache", "clean", "--force", "--evil"], "10.9.2"),
+        (
+            ToolKind::Npm,
+            &["npm", "cache", "clean", "--force", "--evil"],
+            "10.9.2",
+        ),
     ];
 
     for (kind, argv, version) in refused {
@@ -743,24 +864,32 @@ fn s11_requires_gates_carried_per_tool() {
         "explicit_policy_opt_in;no_running_procs:brew"
     );
     assert_eq!(
-        req_of(ToolKind::DockerBuilder, &["docker", "builder", "prune", "-f"]),
+        req_of(
+            ToolKind::DockerBuilder,
+            &["docker", "builder", "prune", "-f"]
+        ),
         "no_active_containers_for_scoped"
     );
-    assert!(req_of(ToolKind::Go, &["go", "clean", "-cache", "-testcache"])
-        .contains("no_active_go_build_or_test"));
+    assert!(
+        req_of(ToolKind::Go, &["go", "clean", "-cache", "-testcache"])
+            .contains("no_active_go_build_or_test")
+    );
     assert!(req_of(ToolKind::Uv, &["uv", "cache", "prune"]).contains("no_running_procs:uv"));
     assert_eq!(
         req_of(ToolKind::Pip, &["pip", "cache", "purge"]),
         "no_running_procs:pip"
     );
-    assert!(req_of(ToolKind::GradleCache, &["gradle", "--stop"])
-        .contains("no_running_procs:gradle"));
-    assert!(req_of(ToolKind::XcodeSimCache, &["xcrun", "simctl", "delete", "unavailable"])
-        .contains("no_running_procs:xcodebuild"));
+    assert!(
+        req_of(ToolKind::GradleCache, &["gradle", "--stop"]).contains("no_running_procs:gradle")
+    );
+    assert!(req_of(
+        ToolKind::XcodeSimCache,
+        &["xcrun", "simctl", "delete", "unavailable"]
+    )
+    .contains("no_running_procs:xcodebuild"));
     assert!(req_of(ToolKind::Playwright, &["playwright", "uninstall"])
         .contains("no_hermetic_project_installs"));
-    assert!(req_of(ToolKind::Ollama, &["ollama", "rm", "{model}"])
-        .contains("explicit_model_list"));
+    assert!(req_of(ToolKind::Ollama, &["ollama", "rm", "{model}"]).contains("explicit_model_list"));
     // yarn rows carry distinct scoped-path gates
     let y1 = req_of(ToolKind::YarnV1, &["yarn", "cache", "clean"]);
     assert!(y1.contains("global_cache_path_only") || y1.contains("global_mirror_cache_only"));
@@ -780,7 +909,9 @@ fn preflight_binary_safety_and_cwd_process_gate() {
 
     // happy path: fake binary + no cwd → preflight Ok
     let h = hooks(&fake, reg.clone(), Vec::new());
-    assert!(h.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0").is_ok());
+    assert!(h
+        .tool_preflight(ToolKind::Npm, &argv, None, "10.0.0")
+        .is_ok());
 
     // binary MISSING → CoverageDegraded (fail closed). Isolated PATH so a
     // real npm on the host can't satisfy the lookup.
@@ -801,8 +932,11 @@ fn preflight_binary_safety_and_cwd_process_gate() {
     ww.install("npm");
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(ww.bindir.join("npm"), std::fs::Permissions::from_mode(0o777))
-            .unwrap();
+        std::fs::set_permissions(
+            ww.bindir.join("npm"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
     }
     let h_ww = hooks(&ww, reg.clone(), Vec::new());
     assert_eq!(
@@ -820,7 +954,9 @@ fn preflight_binary_safety_and_cwd_process_gate() {
         Err(SkipReason::ToolProcessActive)
     );
     // same index, cwd=None → no cwd-scoped check applies
-    assert!(h_busy.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0").is_ok());
+    assert!(h_busy
+        .tool_preflight(ToolKind::Npm, &argv, None, "10.0.0")
+        .is_ok());
     // a NON-Cwd relation under the root does not trip the gate
     let h_fd = hooks(
         &fake,
@@ -834,7 +970,12 @@ fn preflight_binary_safety_and_cwd_process_gate() {
     // report_only cls PASSES preflight (dispatch produces the record).
     let h2 = hooks(&fake, reg.clone(), Vec::new());
     assert!(h2
-        .tool_preflight(ToolKind::Npm, &s(&["npm", "cache", "verify"]), None, "10.0.0")
+        .tool_preflight(
+            ToolKind::Npm,
+            &s(&["npm", "cache", "verify"]),
+            None,
+            "10.0.0"
+        )
         .is_ok());
     // version-gate failures at preflight → ToolVersionUnknown (below-min,
     // above-max, unparseable detected, broken adapter bound — all
@@ -879,7 +1020,12 @@ fn fake_tool_failure_and_timeout_surface_honestly() {
     let reg = ToolPruneRegistry::builtin();
     let h = hooks(&fake, reg, Vec::new());
     let out = h
-        .run_tool_prune(ToolKind::Npm, &s(&["npm", "cache", "clean", "--force"]), None, "10.0.0")
+        .run_tool_prune(
+            ToolKind::Npm,
+            &s(&["npm", "cache", "clean", "--force"]),
+            None,
+            "10.0.0",
+        )
         .unwrap();
     assert_eq!(out.exit_code, Some(3));
     assert!(out.stderr_tail.contains("fake-boom"));

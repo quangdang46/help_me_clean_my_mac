@@ -71,5 +71,7 @@ pub fn never_cancel() -> SharedCancel {
 
 /// Deadline = now + `d` on the given clock.
 pub fn deadline_in(clock: &dyn Clock, d: Duration) -> SharedCancel {
-    Arc::new(CancelToken::with_deadline(clock.mono_ms() + d.as_millis() as u64))
+    Arc::new(CancelToken::with_deadline(
+        clock.mono_ms() + d.as_millis() as u64,
+    ))
 }

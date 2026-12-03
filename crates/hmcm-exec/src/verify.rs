@@ -154,8 +154,8 @@ pub fn classify_delta(delta: i64, expected_reclaim: u64) -> VerifyVerdict {
         return VerifyVerdict::ConfirmedNoReclaim;
     }
     // positive delta: compare against expected range
-    let threshold = (expected_reclaim as u128 * CONFIRM_RATIO_NUM as u128
-        / CONFIRM_RATIO_DEN as u128) as u64;
+    let threshold =
+        (expected_reclaim as u128 * CONFIRM_RATIO_NUM as u128 / CONFIRM_RATIO_DEN as u128) as u64;
     // expected==0 (unknown estimate): any positive delta is "confirmed"
     // in the weak sense — we can't predict, we can only measure.
     if expected_reclaim == 0 || delta as u64 >= threshold {
@@ -171,10 +171,7 @@ pub fn classify_delta(delta: i64, expected_reclaim: u64) -> VerifyVerdict {
 ///   is NOT forced — pending stays pending (honest: APFS may still be
 ///   freeing; regret sweeper treats pending as weak-no-reclaim signal).
 pub fn rollup_verdict(points: &[VerifyPoint]) -> Option<VerifyVerdict> {
-    let resolved: Vec<VerifyVerdict> = points
-        .iter()
-        .filter_map(|p| p.verdict)
-        .collect();
+    let resolved: Vec<VerifyVerdict> = points.iter().filter_map(|p| p.verdict).collect();
     if resolved.is_empty() {
         return None;
     }

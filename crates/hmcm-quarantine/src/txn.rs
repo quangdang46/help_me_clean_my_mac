@@ -140,9 +140,9 @@ pub fn quarantine_move(
 ) -> Result<QuarantineOutcome, QError> {
     // ---- preconditions: root resolve + reverify + same-volume ----
     let root = resolver.resolve(&req.volume, req.mount_hint.as_deref())?;
-    let root = resolver.reverify(&root).map_err(|r| {
-        QError::RootUnavailable(req.volume.clone(), format!("reverify: {r}"))
-    })?;
+    let root = resolver
+        .reverify(&root)
+        .map_err(|r| QError::RootUnavailable(req.volume.clone(), format!("reverify: {r}")))?;
 
     // canonicalize src; parent must exist and be a real dir
     let src_canon = fs.canonicalize(&req.src_path)?;
@@ -165,10 +165,7 @@ pub fn quarantine_move(
     let basename = entry::entry_basename(&src_name_str);
     let qpath = entry::quarantine_abs_path(&root.path, &req.plan_id, req.seq, &basename)?;
     let plan_dir = qpath.parent().unwrap().to_path_buf();
-    let dst_name_os = qpath
-        .file_name()
-        .unwrap()
-        .to_os_string();
+    let dst_name_os = qpath.file_name().unwrap().to_os_string();
 
     // ensure plan dir exists (created 0700 inside the verified qroot —
     // dirfd-created subdirs per §52.2 P0.6 note; GAP: FsOps has no mkdirat,
@@ -297,16 +294,37 @@ fn intent_payload(e: &QuarantineEntry) -> Map<String, Value> {
     m.insert("entry_id".into(), Value::String(e.id.clone()));
     m.insert("plan_id".into(), Value::String(e.plan_id.clone()));
     m.insert("seq".into(), Value::from(e.seq));
-    m.insert("original".into(), Value::String(e.original_path.to_string_lossy().into_owned()));
-    m.insert("quarantine_path".into(), Value::String(e.quarantine_path.to_string_lossy().into_owned()));
+    m.insert(
+        "original".into(),
+        Value::String(e.original_path.to_string_lossy().into_owned()),
+    );
+    m.insert(
+        "quarantine_path".into(),
+        Value::String(e.quarantine_path.to_string_lossy().into_owned()),
+    );
     m.insert("bytes".into(), Value::from(e.bytes));
     m.insert("reason".into(), Value::String(e.reason.clone()));
-    m.insert("tier_at_scan".into(), Value::String(e.tier_at_scan.as_str().to_string()));
-    m.insert("evidence_hash".into(), Value::String(e.evidence_hash.clone()));
-    m.insert("manifest".into(), serde_json::to_value(&e.manifest).unwrap_or(Value::Null));
+    m.insert(
+        "tier_at_scan".into(),
+        Value::String(e.tier_at_scan.as_str().to_string()),
+    );
+    m.insert(
+        "evidence_hash".into(),
+        Value::String(e.evidence_hash.clone()),
+    );
+    m.insert(
+        "manifest".into(),
+        serde_json::to_value(&e.manifest).unwrap_or(Value::Null),
+    );
     m.insert("expires_at".into(), Value::from(e.expires_at.as_millis()));
-    m.insert("quarantined_at".into(), Value::from(e.quarantined_at.as_millis()));
-    m.insert("volume".into(), serde_json::to_value(&e.volume).unwrap_or(Value::Null));
+    m.insert(
+        "quarantined_at".into(),
+        Value::from(e.quarantined_at.as_millis()),
+    );
+    m.insert(
+        "volume".into(),
+        serde_json::to_value(&e.volume).unwrap_or(Value::Null),
+    );
     m.insert("fs_fsid".into(), Value::from(e.fs_fsid));
     m.insert("src_parent_dev".into(), Value::from(e.src_parent_dev));
     m.insert("src_parent_ino".into(), Value::from(e.src_parent_ino));
@@ -357,13 +375,15 @@ mod tests {
     #[test]
     fn rename_abort_classification() {
         assert!(is_rename_abort(&HmcmError::NotFound("x".into())));
-        assert!(is_rename_abort(&HmcmError::InvalidInput("EEXIST: dst".into())));
-        assert!(is_rename_abort(&HmcmError::Io(std::io::Error::from_raw_os_error(
-            libc::EEXIST
-        ))));
-        assert!(is_rename_abort(&HmcmError::Io(std::io::Error::from_raw_os_error(
-            libc::ENOENT
-        ))));
+        assert!(is_rename_abort(&HmcmError::InvalidInput(
+            "EEXIST: dst".into()
+        )));
+        assert!(is_rename_abort(&HmcmError::Io(
+            std::io::Error::from_raw_os_error(libc::EEXIST)
+        )));
+        assert!(is_rename_abort(&HmcmError::Io(
+            std::io::Error::from_raw_os_error(libc::ENOENT)
+        )));
         assert!(!is_rename_abort(&HmcmError::InvalidInput("other".into())));
         assert!(!is_rename_abort(&HmcmError::PermissionDenied("x".into())));
     }

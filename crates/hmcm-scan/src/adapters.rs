@@ -80,24 +80,78 @@ impl AdapterSet {
 
 /// (source label, TOML text) pairs embedded at compile time.
 const BUILTIN_TOMLS: &[(&str, &str)] = &[
-    ("builtin:agents/claude.toml", include_str!("../../../adapters/agents/claude.toml")),
-    ("builtin:agents/codex.toml", include_str!("../../../adapters/agents/codex.toml")),
-    ("builtin:agents/devin.toml", include_str!("../../../adapters/agents/devin.toml")),
-    ("builtin:ecosystems/agent-clis.toml", include_str!("../../../adapters/ecosystems/agent-clis.toml")),
-    ("builtin:ecosystems/android.toml", include_str!("../../../adapters/ecosystems/android.toml")),
-    ("builtin:ecosystems/brew.toml", include_str!("../../../adapters/ecosystems/brew.toml")),
-    ("builtin:ecosystems/docker.toml", include_str!("../../../adapters/ecosystems/docker.toml")),
-    ("builtin:ecosystems/go.toml", include_str!("../../../adapters/ecosystems/go.toml")),
-    ("builtin:ecosystems/hf.toml", include_str!("../../../adapters/ecosystems/hf.toml")),
-    ("builtin:ecosystems/jvm.toml", include_str!("../../../adapters/ecosystems/jvm.toml")),
-    ("builtin:ecosystems/node.toml", include_str!("../../../adapters/ecosystems/node.toml")),
-    ("builtin:ecosystems/ollama.toml", include_str!("../../../adapters/ecosystems/ollama.toml")),
-    ("builtin:ecosystems/php.toml", include_str!("../../../adapters/ecosystems/php.toml")),
-    ("builtin:ecosystems/playwright.toml", include_str!("../../../adapters/ecosystems/playwright.toml")),
-    ("builtin:ecosystems/python.toml", include_str!("../../../adapters/ecosystems/python.toml")),
-    ("builtin:ecosystems/ruby.toml", include_str!("../../../adapters/ecosystems/ruby.toml")),
-    ("builtin:ecosystems/rust.toml", include_str!("../../../adapters/ecosystems/rust.toml")),
-    ("builtin:ecosystems/xcode.toml", include_str!("../../../adapters/ecosystems/xcode.toml")),
+    (
+        "builtin:agents/claude.toml",
+        include_str!("../../../adapters/agents/claude.toml"),
+    ),
+    (
+        "builtin:agents/codex.toml",
+        include_str!("../../../adapters/agents/codex.toml"),
+    ),
+    (
+        "builtin:agents/devin.toml",
+        include_str!("../../../adapters/agents/devin.toml"),
+    ),
+    (
+        "builtin:ecosystems/agent-clis.toml",
+        include_str!("../../../adapters/ecosystems/agent-clis.toml"),
+    ),
+    (
+        "builtin:ecosystems/android.toml",
+        include_str!("../../../adapters/ecosystems/android.toml"),
+    ),
+    (
+        "builtin:ecosystems/brew.toml",
+        include_str!("../../../adapters/ecosystems/brew.toml"),
+    ),
+    (
+        "builtin:ecosystems/docker.toml",
+        include_str!("../../../adapters/ecosystems/docker.toml"),
+    ),
+    (
+        "builtin:ecosystems/go.toml",
+        include_str!("../../../adapters/ecosystems/go.toml"),
+    ),
+    (
+        "builtin:ecosystems/hf.toml",
+        include_str!("../../../adapters/ecosystems/hf.toml"),
+    ),
+    (
+        "builtin:ecosystems/jvm.toml",
+        include_str!("../../../adapters/ecosystems/jvm.toml"),
+    ),
+    (
+        "builtin:ecosystems/node.toml",
+        include_str!("../../../adapters/ecosystems/node.toml"),
+    ),
+    (
+        "builtin:ecosystems/ollama.toml",
+        include_str!("../../../adapters/ecosystems/ollama.toml"),
+    ),
+    (
+        "builtin:ecosystems/php.toml",
+        include_str!("../../../adapters/ecosystems/php.toml"),
+    ),
+    (
+        "builtin:ecosystems/playwright.toml",
+        include_str!("../../../adapters/ecosystems/playwright.toml"),
+    ),
+    (
+        "builtin:ecosystems/python.toml",
+        include_str!("../../../adapters/ecosystems/python.toml"),
+    ),
+    (
+        "builtin:ecosystems/ruby.toml",
+        include_str!("../../../adapters/ecosystems/ruby.toml"),
+    ),
+    (
+        "builtin:ecosystems/rust.toml",
+        include_str!("../../../adapters/ecosystems/rust.toml"),
+    ),
+    (
+        "builtin:ecosystems/xcode.toml",
+        include_str!("../../../adapters/ecosystems/xcode.toml"),
+    ),
 ];
 
 /// The built-in Part III catalog as an [`AdapterSet`]. Panics are
@@ -154,9 +208,8 @@ pub fn load_adapters<P: AsRef<Path>>(paths: &[P]) -> Result<AdapterSet> {
     user_files.dedup();
 
     for file in &user_files {
-        let text = std::fs::read_to_string(file).map_err(|e| {
-            invalid(format!("cannot read '{}': {e}", file.display()))
-        })?;
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| invalid(format!("cannot read '{}': {e}", file.display())))?;
         let label = format!("file:{}", file.display());
         let doc = adapter_toml::parse_strict(&text, &label)?;
         sources.push((label, text));
@@ -174,13 +227,11 @@ fn collect_toml_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         return Ok(());
     }
     if path.is_dir() {
-        let rd = std::fs::read_dir(path).map_err(|e| {
-            invalid(format!("cannot read dir '{}': {e}", path.display()))
-        })?;
+        let rd = std::fs::read_dir(path)
+            .map_err(|e| invalid(format!("cannot read dir '{}': {e}", path.display())))?;
         for entry in rd {
-            let entry = entry.map_err(|e| {
-                invalid(format!("cannot read dir '{}': {e}", path.display()))
-            })?;
+            let entry =
+                entry.map_err(|e| invalid(format!("cannot read dir '{}': {e}", path.display())))?;
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("toml") && p.is_file() {
                 out.push(p);
@@ -188,7 +239,10 @@ fn collect_toml_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
         return Ok(());
     }
-    Err(invalid(format!("adapter path does not exist: {}", path.display())))
+    Err(invalid(format!(
+        "adapter path does not exist: {}",
+        path.display()
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -228,9 +282,8 @@ fn build_set(docs: Vec<AdapterFile>, sources: Vec<(String, String)>) -> Result<A
     }
     // Deterministic order: rules by (adapter_id, name, under) — the
     // Classifier re-sorts by specificity anyway (stable).
-    b.rules.sort_by(|x, y| {
-        (&x.adapter_id, &x.name).cmp(&(&y.adapter_id, &y.name))
-    });
+    b.rules
+        .sort_by(|x, y| (&x.adapter_id, &x.name).cmp(&(&y.adapter_id, &y.name)));
     b.agents.sort_by(|x, y| x.id.cmp(&y.id));
 
     let adapter_set_version = content_hash(&sources)?;
@@ -284,7 +337,10 @@ fn rules_from_doc(doc: &AdapterFile, warnings: &mut Vec<String>) -> Result<Vec<A
             };
             let certainty_hint = match &art.certainty {
                 Some(c) => adapter_toml::parse_certainty_hint(c).ok_or_else(|| {
-                    invalid(format!("{}: artifact '{}': bad certainty", doc.id, art.name))
+                    invalid(format!(
+                        "{}: artifact '{}': bad certainty",
+                        doc.id, art.name
+                    ))
                 })?,
                 None => CertaintyHint::Likely,
             };
@@ -386,12 +442,7 @@ fn expand_name_alternations(pattern: &str) -> Result<Vec<String>> {
                     if alt.is_empty() {
                         return Err(invalid(format!("empty alternative in '{pattern}'")));
                     }
-                    let substituted = format!(
-                        "{}{}{}",
-                        &pattern[..i],
-                        alt,
-                        &pattern[end + 1..]
-                    );
+                    let substituted = format!("{}{}{}", &pattern[..i], alt, &pattern[end + 1..]);
                     for v in expand_name_alternations(&substituted)? {
                         if !variants.contains(&v) {
                             variants.push(v);
@@ -475,9 +526,8 @@ fn agent_from_doc(doc: &AdapterFile, warnings: &mut Vec<String>) -> Result<Agent
                 doc.id
             )));
         }
-        let class = AdapterClass::parse(&p.class).ok_or_else(|| {
-            invalid(format!("agent '{}': path '{}': bad class", doc.id, p.path))
-        })?;
+        let class = AdapterClass::parse(&p.class)
+            .ok_or_else(|| invalid(format!("agent '{}': path '{}': bad class", doc.id, p.path)))?;
         let note = p.note.clone().or_else(|| p.notes.clone());
         if p.action.is_some() || p.min_idle_days.is_some() {
             warnings.push(format!(
@@ -663,9 +713,15 @@ note = "prune note"
         assert!(r.v1_uncertain_only);
         // {home} expanded in `under`
         let home = std::env::var("HOME").unwrap();
-        assert!(r.under.iter().any(|u| u == &PathBuf::from(format!("{home}/src"))));
+        assert!(r
+            .under
+            .iter()
+            .any(|u| u == &PathBuf::from(format!("{home}/src"))));
         // second rule: notes→note fallback, default action explicit, certainty default Likely
-        let r2 = rules.iter().find(|r| r.name == ".cache/{blobs,tmp}").unwrap();
+        let r2 = rules
+            .iter()
+            .find(|r| r.name == ".cache/{blobs,tmp}")
+            .unwrap();
         assert_eq!(r2.note.as_deref(), Some("plural notes variant"));
         assert_eq!(r2.certainty_hint, CertaintyHint::Likely);
         assert_eq!(r2.v1_uncertain_only, false); // action=report_only
@@ -771,11 +827,15 @@ class = "mixed"
         let mut warnings = vec![];
         let agent = agent_from_doc(&doc, &mut warnings).expect("convert");
         let home = std::env::var("HOME").unwrap();
-        assert!(agent.roots.contains(&PathBuf::from(format!("{home}/.config/devin"))));
-        assert!(agent.roots.contains(&PathBuf::from(format!("{home}/.devin"))));
         assert!(agent
             .roots
-            .contains(&PathBuf::from(format!("{home}/Library/Application Support/devin"))));
+            .contains(&PathBuf::from(format!("{home}/.config/devin"))));
+        assert!(agent
+            .roots
+            .contains(&PathBuf::from(format!("{home}/.devin"))));
+        assert!(agent.roots.contains(&PathBuf::from(format!(
+            "{home}/Library/Application Support/devin"
+        ))));
         // codex default resolves CODEX_HOME → ~/.codex
         let toml2 = r#"
 id = "codex"
@@ -786,8 +846,8 @@ class = "protected"
 "#;
         let doc2 = adapter_toml::parse_strict(toml2, "test").expect("parse");
         let agent2 = agent_from_doc(&doc2, &mut warnings).expect("convert");
-        let expected = std::env::var("CODEX_HOME")
-            .unwrap_or_else(|_| format!("{home}/.codex", home = home));
+        let expected =
+            std::env::var("CODEX_HOME").unwrap_or_else(|_| format!("{home}/.codex", home = home));
         assert!(agent2.roots.contains(&PathBuf::from(expected)));
         assert!(agent2.path_rules[0].glob.contains("/sessions/**"));
     }
@@ -891,7 +951,15 @@ certainty="definitely"
 
     #[test]
     fn rejects_unbalanced_braces_and_bad_names() {
-        for name in ["target{", "a{,b}", "a{}", "a{b{c}", "/abs/path", "a/../b", "a//b"] {
+        for name in [
+            "target{",
+            "a{,b}",
+            "a{}",
+            "a{b{c}",
+            "/abs/path",
+            "a/../b",
+            "a//b",
+        ] {
             let toml = format!(
                 r#"id="b" kind="ecosystem"
 [[artifact]]
@@ -964,14 +1032,22 @@ required_markers = 2
         // every rule's adapter_id corresponds to a document
         for r in &set.rules {
             assert!(
-                set.documents.iter().any(|d| d.id == r.adapter_id && !d.is_agent()),
+                set.documents
+                    .iter()
+                    .any(|d| d.id == r.adapter_id && !d.is_agent()),
                 "rule {} has no source doc",
                 r.adapter_id
             );
         }
         // spot-check known catalog entries survived conversion
-        assert!(set.rules.iter().any(|r| r.adapter_id == "rust" && r.name == "target"));
-        assert!(set.rules.iter().any(|r| r.adapter_id == "node" && r.name == "node_modules"));
+        assert!(set
+            .rules
+            .iter()
+            .any(|r| r.adapter_id == "rust" && r.name == "target"));
+        assert!(set
+            .rules
+            .iter()
+            .any(|r| r.adapter_id == "node" && r.name == "node_modules"));
         assert!(set.agents.iter().any(|a| a.id == "claude"));
         assert!(set.agents.iter().any(|a| a.id == "codex"));
         assert!(set.agents.iter().any(|a| a.id == "devin"));
@@ -1078,11 +1154,20 @@ action = "report_only"
         assert_eq!(rust_target[0].class, AdapterClass::Protected);
         assert_eq!(rust_target[0].note.as_deref(), Some("user override"));
         // other rust rules from builtin gone (whole-adapter replace)
-        assert!(!set.rules.iter().any(|r| r.adapter_id == "rust" && r.name == ".cargo/bin"));
+        assert!(!set
+            .rules
+            .iter()
+            .any(|r| r.adapter_id == "rust" && r.name == ".cargo/bin"));
         // new adapter appended
-        assert!(set.rules.iter().any(|r| r.adapter_id == "neweco" && r.name == "newcache"));
+        assert!(set
+            .rules
+            .iter()
+            .any(|r| r.adapter_id == "neweco" && r.name == "newcache"));
         // hash differs from builtin
-        assert_ne!(set.adapter_set_version, builtin_adapters().adapter_set_version);
+        assert_ne!(
+            set.adapter_set_version,
+            builtin_adapters().adapter_set_version
+        );
         // agents still present
         assert!(set.agents.iter().any(|a| a.id == "claude"));
     }
@@ -1099,11 +1184,20 @@ action = "report_only"
             Some(CertaintyHint::DefiniteIf)
         );
         assert_eq!(adapter_toml::parse_certainty_hint("bogus"), None);
-        assert_eq!(AdapterAction::parse("delete_tree"), Some(AdapterAction::DeleteTree));
+        assert_eq!(
+            AdapterAction::parse("delete_tree"),
+            Some(AdapterAction::DeleteTree)
+        );
         assert_eq!(AdapterAction::parse("bogus"), None);
-        assert_eq!(AdapterClass::parse("regenerable"), Some(AdapterClass::Regenerable));
+        assert_eq!(
+            AdapterClass::parse("regenerable"),
+            Some(AdapterClass::Regenerable)
+        );
         assert_eq!(AdapterClass::parse("bogus"), None);
-        assert_eq!(adapter_toml::parse_prune_class("auto_safe"), Some(PruneClass::AutoSafe));
+        assert_eq!(
+            adapter_toml::parse_prune_class("auto_safe"),
+            Some(PruneClass::AutoSafe)
+        );
         assert_eq!(adapter_toml::parse_prune_class("bogus"), None);
     }
 
@@ -1115,16 +1209,24 @@ action = "report_only"
     // expands {home}/{env:CODEX_HOME} at load); classify() is pure — no fs
     // access, so no fake home dirs are needed.
 
-    use crate::classify::{ClassifyInput, ClassOutcome, ClassifyStep, Classification};
+    use crate::classify::{ClassOutcome, Classification, ClassifyInput, ClassifyStep};
     use hmcm_core::types::EntryKind;
 
     fn s265_classifier() -> crate::classify::Classifier {
         builtin_adapters().into_classifier_input()
     }
 
-    fn s265_classify(clf: &crate::classify::Classifier, canon: &str, is_dir: bool) -> Classification {
+    fn s265_classify(
+        clf: &crate::classify::Classifier,
+        canon: &str,
+        is_dir: bool,
+    ) -> Classification {
         let home = std::env::var("HOME").expect("HOME set for adapter expansion");
-        let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
+        let kind = if is_dir {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
         let input = ClassifyInput {
             path: PathBuf::from(canon),
             canonical: PathBuf::from(canon),
@@ -1141,12 +1243,7 @@ action = "report_only"
         std::env::var("CODEX_HOME")
             .ok()
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "{}/.codex",
-                    std::env::var("HOME").expect("HOME set")
-                )
-            })
+            .unwrap_or_else(|| format!("{}/.codex", std::env::var("HOME").expect("HOME set")))
     }
 
     #[test]
@@ -1231,7 +1328,11 @@ action = "report_only"
         assert_eq!(r.outcome, ClassOutcome::Protected);
         assert_eq!(r.step, ClassifyStep::AgentHarness);
         let r = s265_classify(&clf, &format!("{home}/.config/devin/config.json"), false);
-        assert_eq!(r.outcome, ClassOutcome::ReportOnly, "config.json under mixed root");
+        assert_eq!(
+            r.outcome,
+            ClassOutcome::ReportOnly,
+            "config.json under mixed root"
+        );
         assert_eq!(r.adapter_class, Some(AdapterClass::Mixed));
 
         // ~/Library/Application Support/devin: PROTECTED except the
@@ -1310,7 +1411,11 @@ action = "report_only"
         // A non-agent binary in the same dir is NOT claimed by agent-clis.
         let r = s265_classify(&clf, &format!("{home}/.local/bin/htop"), false);
         assert_ne!(r.adapter_class, Some(AdapterClass::Protected));
-        assert_eq!(r.outcome, ClassOutcome::Unknown, "htop must stay unclassified");
+        assert_eq!(
+            r.outcome,
+            ClassOutcome::Unknown,
+            "htop must stay unclassified"
+        );
         // A user file merely NAMED like an agent binary outside `under`
         // prefixes is unaffected.
         let r = s265_classify(&clf, &format!("{home}/projects/demo/claude"), true);
@@ -1326,11 +1431,11 @@ action = "report_only"
         // floor protects inside agent dirs stays PROTECTED via Floor — the
         // adapter data can never loosen it.
         for p in [
-            format!("{home}/.claude/projects/p/memory/blob"),       // **/memory/**
+            format!("{home}/.claude/projects/p/memory/blob"), // **/memory/**
             format!("{home}/.claude/projects/p/transcripts/t.jsonl"), // **/transcripts/**
             format!("{home}/Library/Application Support/devin/cli/sessions.db"), // **/*.db
-            format!("{home}/.local/share/devin/cli/state.sqlite"),  // **/*.sqlite
-            format!("{home}/.claude/projects/p/.env.local"),        // **/.env.*
+            format!("{home}/.local/share/devin/cli/state.sqlite"), // **/*.sqlite
+            format!("{home}/.claude/projects/p/.env.local"),  // **/.env.*
         ] {
             let r = s265_classify(&clf, &p, false);
             assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
@@ -1360,9 +1465,11 @@ action = "report_only"
                     // no floor-protected component names.
                     for bad in ["transcripts", "memory", ".git", ".env", ".ssh"] {
                         assert!(
-                            !rule.glob.contains(&format!("/{bad}")) && !rule.glob.contains(&format!("/{bad}/")),
+                            !rule.glob.contains(&format!("/{bad}"))
+                                && !rule.glob.contains(&format!("/{bad}/")),
                             "agent {} regenerable rule {} references floor-protected '{bad}'",
-                            agent.id, rule.glob
+                            agent.id,
+                            rule.glob
                         );
                     }
                 }
@@ -1383,8 +1490,14 @@ action = "report_only"
         assert_eq!(doc.artifact.len(), 1);
         assert_eq!(doc.artifact[0].class, "protected");
         assert_eq!(doc.artifact[0].action.as_deref(), Some("preserve"));
-        assert!(doc.artifact[0].under.iter().any(|u| u.contains(".local/bin")));
-        assert!(doc.artifact[0].under.iter().any(|u| u == "/opt/homebrew/bin"));
+        assert!(doc.artifact[0]
+            .under
+            .iter()
+            .any(|u| u.contains(".local/bin")));
+        assert!(doc.artifact[0]
+            .under
+            .iter()
+            .any(|u| u == "/opt/homebrew/bin"));
         let rule = set
             .rules
             .iter()
@@ -1400,8 +1513,14 @@ action = "report_only"
             .find(|d| d.id == "devin")
             .expect("devin doc");
         assert!(devin.roots.iter().any(|r| r.contains(".local/share/devin")));
-        assert!(devin.paths.iter().any(|p| p.path.contains("Application Support/devin/**")));
-        assert!(devin.paths.iter().any(|p| p.path.contains(".local/share/devin/**")));
+        assert!(devin
+            .paths
+            .iter()
+            .any(|p| p.path.contains("Application Support/devin/**")));
+        assert!(devin
+            .paths
+            .iter()
+            .any(|p| p.path.contains(".local/share/devin/**")));
         // claude/codex docs unchanged rows still present.
         let claude = set.documents.iter().find(|d| d.id == "claude").unwrap();
         assert!(claude.paths.iter().any(|p| p.path.contains("projects/**")));
@@ -1411,8 +1530,10 @@ action = "report_only"
             .any(|p| p.path.contains("file-history") && p.class == "protected"));
         let codex = set.documents.iter().find(|d| d.id == "codex").unwrap();
         assert!(codex.paths.iter().any(|p| p.path.contains("sessions/**")));
-        assert!(!codex.paths.iter().any(|p| p.path.contains("worktrees")),
-            "codex worktrees must stay out of generic [[paths]] (E7 protocol)");
+        assert!(
+            !codex.paths.iter().any(|p| p.path.contains("worktrees")),
+            "codex worktrees must stay out of generic [[paths]] (E7 protocol)"
+        );
     }
 
     // -- §11 tool-prune classification table (bead r8z) --------------------
@@ -1445,12 +1566,20 @@ action = "report_only"
     }
 
     /// cls of the (unique) row matching `argv` under `tool`.
-    fn s11_cls(rows: &[(String, String, PruneClass, Option<String>, Option<String>)], tool: &str, argv: &str) -> PruneClass {
+    fn s11_cls(
+        rows: &[(String, String, PruneClass, Option<String>, Option<String>)],
+        tool: &str,
+        argv: &str,
+    ) -> PruneClass {
         let hits: Vec<_> = rows
             .iter()
             .filter(|(t, a, _, _, _)| t == tool && a == argv)
             .collect();
-        assert_eq!(hits.len(), 1, "expected exactly one {tool} row for '{argv}', got {hits:?}");
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected exactly one {tool} row for '{argv}', got {hits:?}"
+        );
         hits[0].2
     }
 
@@ -1460,73 +1589,155 @@ action = "report_only"
         for (tool, argv) in [
             ("npm", "npm cache clean --force"),
             ("pnpm", "pnpm store prune"),
-            ("bun", "bun pm cache prune"),       // NOT `cache rm`
+            ("bun", "bun pm cache prune"), // NOT `cache rm`
             ("pip", "pip cache purge"),
             ("composer", "composer clear-cache --gc"),
             ("composer", "composer clear-cache"), // full clear acceptable
             ("xcrun", "xcrun simctl delete unavailable"),
         ] {
-            assert_eq!(s11_cls(&rows, tool, argv), PruneClass::AutoSafe, "{tool} {argv}");
+            assert_eq!(
+                s11_cls(&rows, tool, argv),
+                PruneClass::AutoSafe,
+                "{tool} {argv}"
+            );
         }
         // bun `cache rm` must NEVER appear as a command row.
-        assert!(!rows.iter().any(|(t, a, ..)| t == "bun" && a.contains("cache rm")),
-            "bun cache rm breaks globalStore symlinks — §11 NEVER");
+        assert!(
+            !rows
+                .iter()
+                .any(|(t, a, ..)| t == "bun" && a.contains("cache rm")),
+            "bun cache rm breaks globalStore symlinks — §11 NEVER"
+        );
         // npm `cache verify` is the preferred monthly check → report_only.
-        assert_eq!(s11_cls(&rows, "npm", "npm cache verify"), PruneClass::ReportOnly);
+        assert_eq!(
+            s11_cls(&rows, "npm", "npm cache verify"),
+            PruneClass::ReportOnly
+        );
         // yarn v1 row: auto_safe + exclusive max_version 2.0.
-        let yarn_v1: Vec<_> = rows.iter().filter(|(t, a, ..)| t == "yarn" && a == "yarn cache clean").collect();
+        let yarn_v1: Vec<_> = rows
+            .iter()
+            .filter(|(t, a, ..)| t == "yarn" && a == "yarn cache clean")
+            .collect();
         assert_eq!(yarn_v1.len(), 2, "yarn v1 + berry rows share argv");
-        assert!(yarn_v1.iter().any(|(_, _, c, _, max)| *c == PruneClass::AutoSafe && max.as_deref() == Some("2.0")));
-        assert!(yarn_v1.iter().any(|(_, _, c, min, _)| *c == PruneClass::PolicyScoped && min.as_deref() == Some("2.0")));
+        assert!(yarn_v1
+            .iter()
+            .any(|(_, _, c, _, max)| *c == PruneClass::AutoSafe && max.as_deref() == Some("2.0")));
+        assert!(yarn_v1.iter().any(
+            |(_, _, c, min, _)| *c == PruneClass::PolicyScoped && min.as_deref() == Some("2.0")
+        ));
         // gem: AUTO-SAFE is file deletion (artifact), no cleanup argv row.
-        assert!(!rows.iter().any(|(t, a, ..)| t == "gem" && (a.contains("cleanup") || a.contains("bundle"))),
-            "gem cleanup/bundle clean uninstall gems — §11 NEVER");
+        assert!(
+            !rows
+                .iter()
+                .any(|(t, a, ..)| t == "gem" && (a.contains("cleanup") || a.contains("bundle"))),
+            "gem cleanup/bundle clean uninstall gems — §11 NEVER"
+        );
         // composer report_only audit row present.
-        assert_eq!(s11_cls(&rows, "composer", "composer config --list"), PruneClass::ReportOnly);
+        assert_eq!(
+            s11_cls(&rows, "composer", "composer config --list"),
+            PruneClass::ReportOnly
+        );
     }
 
     #[test]
     fn s11_policy_scoped_and_v21_downgrades() {
         let rows = s11_prune_rows();
         // v2.1 DOWNGRADES — brew cleanup + docker prunes stay POLICY-SCOPED.
-        assert_eq!(s11_cls(&rows, "brew", "brew cleanup --prune=all"), PruneClass::PolicyScoped);
+        assert_eq!(
+            s11_cls(&rows, "brew", "brew cleanup --prune=all"),
+            PruneClass::PolicyScoped
+        );
         for argv in [
             "docker builder prune -f",
             "docker image prune -f",
             "docker image prune -a -f",
             "docker system prune -f",
         ] {
-            assert_eq!(s11_cls(&rows, "docker", argv), PruneClass::PolicyScoped, "{argv}");
+            assert_eq!(
+                s11_cls(&rows, "docker", argv),
+                PruneClass::PolicyScoped,
+                "{argv}"
+            );
         }
         // docker --volumes / volume prune: NEVER — no row may carry them.
-        assert!(!rows.iter().any(|(t, a, ..)| t == "docker" && (a.contains("--volumes") || a.contains("volume prune"))),
-            "docker volume ops are NEVER (§11)");
+        assert!(
+            !rows.iter().any(|(t, a, ..)| t == "docker"
+                && (a.contains("--volumes") || a.contains("volume prune"))),
+            "docker volume ops are NEVER (§11)"
+        );
         // brew autoremove NEVER — no row, never-fragment present.
-        assert!(!rows.iter().any(|(t, a, ..)| t == "brew" && a.contains("autoremove")));
+        assert!(!rows
+            .iter()
+            .any(|(t, a, ..)| t == "brew" && a.contains("autoremove")));
         let set = builtin_adapters();
         let brew = set.documents.iter().find(|d| d.id == "brew").unwrap();
         assert!(brew.tool_prune[0].never.iter().any(|n| n == "autoremove"));
         // go: -cache/-testcache POLICY-SCOPED; -modcache report_only (OFF).
-        assert_eq!(s11_cls(&rows, "go", "go clean -cache -testcache"), PruneClass::PolicyScoped);
-        assert_eq!(s11_cls(&rows, "go", "go clean -modcache"), PruneClass::ReportOnly);
+        assert_eq!(
+            s11_cls(&rows, "go", "go clean -cache -testcache"),
+            PruneClass::PolicyScoped
+        );
+        assert_eq!(
+            s11_cls(&rows, "go", "go clean -modcache"),
+            PruneClass::ReportOnly
+        );
         // uv: prune + clean POLICY-SCOPED (link-mode gate in requires).
-        assert_eq!(s11_cls(&rows, "uv", "uv cache prune"), PruneClass::PolicyScoped);
-        assert_eq!(s11_cls(&rows, "uv", "uv cache clean"), PruneClass::PolicyScoped);
-        let uv = set.documents.iter().find(|d| d.id == "python").unwrap()
-            .tool_prune.iter().find(|t| t.tool == "uv").unwrap();
-        assert!(uv.requires.as_deref().unwrap_or("").contains("link_mode_not_symlink"));
+        assert_eq!(
+            s11_cls(&rows, "uv", "uv cache prune"),
+            PruneClass::PolicyScoped
+        );
+        assert_eq!(
+            s11_cls(&rows, "uv", "uv cache clean"),
+            PruneClass::PolicyScoped
+        );
+        let uv = set
+            .documents
+            .iter()
+            .find(|d| d.id == "python")
+            .unwrap()
+            .tool_prune
+            .iter()
+            .find(|t| t.tool == "uv")
+            .unwrap();
+        assert!(uv
+            .requires
+            .as_deref()
+            .unwrap_or("")
+            .contains("link_mode_not_symlink"));
         // gradle daemon-stop row POLICY-SCOPED.
-        assert_eq!(s11_cls(&rows, "gradle", "gradle --stop"), PruneClass::PolicyScoped);
+        assert_eq!(
+            s11_cls(&rows, "gradle", "gradle --stop"),
+            PruneClass::PolicyScoped
+        );
         // HF CLI-only POLICY-SCOPED incl. explicit-repo rm.
-        assert_eq!(s11_cls(&rows, "hf", "hf cache prune"), PruneClass::PolicyScoped);
-        assert_eq!(s11_cls(&rows, "hf", "hf cache rm {repo}"), PruneClass::PolicyScoped);
+        assert_eq!(
+            s11_cls(&rows, "hf", "hf cache prune"),
+            PruneClass::PolicyScoped
+        );
+        assert_eq!(
+            s11_cls(&rows, "hf", "hf cache rm {repo}"),
+            PruneClass::PolicyScoped
+        );
         // ollama explicit-list only.
-        assert_eq!(s11_cls(&rows, "ollama", "ollama rm {model}"), PruneClass::PolicyScoped);
-        assert_eq!(s11_cls(&rows, "ollama", "ollama list"), PruneClass::ReportOnly);
+        assert_eq!(
+            s11_cls(&rows, "ollama", "ollama rm {model}"),
+            PruneClass::PolicyScoped
+        );
+        assert_eq!(
+            s11_cls(&rows, "ollama", "ollama list"),
+            PruneClass::ReportOnly
+        );
         // playwright POLICY-SCOPED; hermetic NEVER documented.
-        assert_eq!(s11_cls(&rows, "playwright", "playwright uninstall"), PruneClass::PolicyScoped);
+        assert_eq!(
+            s11_cls(&rows, "playwright", "playwright uninstall"),
+            PruneClass::PolicyScoped
+        );
         let pw = set.documents.iter().find(|d| d.id == "playwright").unwrap();
-        assert!(pw.tool_prune[0].requires.as_deref().unwrap_or("").contains("no_hermetic_project_installs"));
+        assert!(pw.tool_prune[0]
+            .requires
+            .as_deref()
+            .unwrap_or("")
+            .contains("no_hermetic_project_installs"));
         // process gates demanded by the table are declared in requires.
         for (tool, needle) in [
             ("npm", "no_running_procs:npm"),
@@ -1536,7 +1747,9 @@ action = "report_only"
             ("xcrun", "no_running_procs:xcodebuild"),
             ("gradle", "no_ide_sync"),
         ] {
-            let t = set.documents.iter()
+            let t = set
+                .documents
+                .iter()
                 .flat_map(|d| d.tool_prune.iter())
                 .find(|t| t.tool == tool)
                 .unwrap_or_else(|| panic!("no [[tool_prune]] for {tool}"));
@@ -1559,56 +1772,113 @@ action = "report_only"
             .flat_map(|d| d.tool_prune.iter().map(|t| t.tool.as_str()))
             .collect();
         for tool in [
-            "npm", "pnpm", "yarn", "bun", "brew", "go", "cargo-cache",
-            "uv", "pip", "gem", "composer", "gradle", "docker", "xcrun",
-            "hf", "ollama", "playwright",
+            "npm",
+            "pnpm",
+            "yarn",
+            "bun",
+            "brew",
+            "go",
+            "cargo-cache",
+            "uv",
+            "pip",
+            "gem",
+            "composer",
+            "gradle",
+            "docker",
+            "xcrun",
+            "hf",
+            "ollama",
+            "playwright",
         ] {
-            assert!(prune_tools.contains(tool), "§11 tool '{tool}' has no [[tool_prune]] entry");
+            assert!(
+                prune_tools.contains(tool),
+                "§11 tool '{tool}' has no [[tool_prune]] entry"
+            );
         }
         // maven: REPORT-ONLY leaning scoped — no tool argv exists; the
         // jvm artifact row IS the encoding (age-based subdir pruning only).
         let jvm = set.documents.iter().find(|d| d.id == "jvm").unwrap();
-        let m2 = jvm.artifact.iter().find(|a| a.name == "repository").expect("m2 repository artifact");
+        let m2 = jvm
+            .artifact
+            .iter()
+            .find(|a| a.name == "repository")
+            .expect("m2 repository artifact");
         assert_eq!(m2.action.as_deref(), Some("report_only"));
         assert!(m2.under.iter().any(|u| u.contains(".m2")));
         // android: IDE caches AUTO-SAFE artifact + AVD/system-images
         // REPORT-ONLY (avdmanager/sdkmanager are the sanctioned tools).
         let android = set.documents.iter().find(|d| d.id == "android").unwrap();
-        assert!(android.artifact.iter().any(|a| a.name == "avd" && a.action.as_deref() == Some("report_only")));
-        assert!(android.artifact.iter().any(|a| a.name == "system-images" && a.action.as_deref() == Some("report_only")));
-        assert!(android.artifact.iter().any(|a| a.action.as_deref() == Some("delete_tree")));
+        assert!(android
+            .artifact
+            .iter()
+            .any(|a| a.name == "avd" && a.action.as_deref() == Some("report_only")));
+        assert!(android
+            .artifact
+            .iter()
+            .any(|a| a.name == "system-images" && a.action.as_deref() == Some("report_only")));
+        assert!(android
+            .artifact
+            .iter()
+            .any(|a| a.action.as_deref() == Some("delete_tree")));
     }
 
     #[test]
     fn s11_version_bounds_and_never_load_rejection() {
         let set = builtin_adapters();
         // yarn split: v1 max_version=2.0 (exclusive), berry min_version=2.0.
-        let yarn_tables: Vec<_> = set.documents.iter()
-            .find(|d| d.id == "node").unwrap()
-            .tool_prune.iter().filter(|t| t.tool == "yarn").collect();
+        let yarn_tables: Vec<_> = set
+            .documents
+            .iter()
+            .find(|d| d.id == "node")
+            .unwrap()
+            .tool_prune
+            .iter()
+            .filter(|t| t.tool == "yarn")
+            .collect();
         assert_eq!(yarn_tables.len(), 2);
-        assert!(yarn_tables.iter().any(|t| t.max_version.as_deref() == Some("2.0") && t.min_version.is_none()));
-        assert!(yarn_tables.iter().any(|t| t.min_version.as_deref() == Some("2.0") && t.max_version.is_none()));
+        assert!(yarn_tables
+            .iter()
+            .any(|t| t.max_version.as_deref() == Some("2.0") && t.min_version.is_none()));
+        assert!(yarn_tables
+            .iter()
+            .any(|t| t.min_version.as_deref() == Some("2.0") && t.max_version.is_none()));
         // docker keeps its min_version gate.
         let docker = set.documents.iter().find(|d| d.id == "docker").unwrap();
         assert_eq!(docker.tool_prune[0].min_version.as_deref(), Some("23.0"));
         // NEVER-list tools are structurally impossible as [[tool_prune]]
         // or artifact `tool =` — load rejection (E1.6/E8.1 + r8z layer).
         for never_tool in [
-            "M2Repo(full)", "Rustup", "CargoBin", "DockerVolumes",
-            "XcodeArchives", "SimDevices", "Avd", "SystemImages",
-            "YarnBerryProjectCache", "OllamaBlobsRaw", "HfBlobsRaw",
-            "BrewAutoremove", "GemCleanup", "BundleCleanForce",
-            "GradleProps", "PlaywrightHermetic",
+            "M2Repo(full)",
+            "Rustup",
+            "CargoBin",
+            "DockerVolumes",
+            "XcodeArchives",
+            "SimDevices",
+            "Avd",
+            "SystemImages",
+            "YarnBerryProjectCache",
+            "OllamaBlobsRaw",
+            "HfBlobsRaw",
+            "BrewAutoremove",
+            "GemCleanup",
+            "BundleCleanForce",
+            "GradleProps",
+            "PlaywrightHermetic",
         ] {
             let toml = format!(
                 "id = \"bad\"\nkind = \"ecosystem\"\n[[tool_prune]]\ntool = \"{never_tool}\"\ncommands = [{{ args = [\"x\",\"y\"], cls = \"auto_safe\" }}]\n"
             );
-            assert!(adapter_toml::parse_strict(&toml, "t").is_err(), "{never_tool} must fail load");
+            assert!(
+                adapter_toml::parse_strict(&toml, "t").is_err(),
+                "{never_tool} must fail load"
+            );
             let toml2 = format!(
                 "id = \"bad\"\nkind = \"ecosystem\"\n[[artifact]]\nname = \"x\"\nclass = \"regenerable\"\naction = \"tool_prune\"\ntool = \"{never_tool}\"\n"
             );
-            assert!(adapter_toml::parse_strict(&toml2, "t").is_err(), "artifact tool={never_tool} must fail load");
+            assert!(
+                adapter_toml::parse_strict(&toml2, "t").is_err(),
+                "artifact tool={never_tool} must fail load"
+            );
         }
         // max_version is a recognized field; unknown fields still reject.
         let toml = "id = \"b\"\nkind = \"ecosystem\"\n[[tool_prune]]\ntool = \"yarn\"\nmax_version = \"2.0\"\ncommands = [{ args = [\"yarn\",\"cache\",\"clean\"], cls = \"auto_safe\" }]\n";

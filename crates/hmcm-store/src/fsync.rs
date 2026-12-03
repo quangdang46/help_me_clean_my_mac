@@ -57,9 +57,7 @@ pub fn fullfsync(fd: libc::c_int) -> Result<(), FsError> {
     let errno = unsafe { *libc::__error() };
     match errno {
         libc::ENOTSUP | libc::EINVAL | libc::ENOTTY => {
-            Err(FsError::Unsupported(format!(
-                "F_FULLFSYNC errno {errno}"
-            )))
+            Err(FsError::Unsupported(format!("F_FULLFSYNC errno {errno}")))
         }
         _ => Err(FsError::Io(io::Error::from_raw_os_error(errno))),
     }
@@ -92,11 +90,7 @@ pub fn plain_fsync_file(f: &File) -> Result<(), FsError> {
 /// - Authoritative → fullfsync_file REQUIRED (Err on Unsupported).
 /// - Telemetry → try fullfsync, on Unsupported degrade to sync_all and
 ///   report `degraded=true` in the return.
-pub fn durable_append(
-    f: &mut File,
-    bytes: &[u8],
-    kind: DurableKind,
-) -> Result<bool, FsError> {
+pub fn durable_append(f: &mut File, bytes: &[u8], kind: DurableKind) -> Result<bool, FsError> {
     use std::io::{Seek, SeekFrom, Write};
     f.seek(SeekFrom::End(0))?;
     f.write_all(bytes)?;

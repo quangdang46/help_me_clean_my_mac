@@ -235,7 +235,7 @@ mod tests {
         assert_eq!(t.observe(pct_candidate(&cfg(), 30.0)), Green);
         assert_eq!(t.observe(pct_candidate(&cfg(), 2.0)), Green); // Critical blip
         assert_eq!(t.observe(pct_candidate(&cfg(), 30.0)), Green); // back to Green resets
-        // still Green — the blip neither promoted nor left residue
+                                                                   // still Green — the blip neither promoted nor left residue
         for _ in 0..3 {
             assert_eq!(t.observe(pct_candidate(&cfg(), 12.0)), Green);
         }
@@ -273,7 +273,11 @@ mod tests {
     #[test]
     fn config_validation_requires_up_lt_down() {
         assert!(cfg().validated());
-        let bad = PressureConfig { up_ticks: 8, down_ticks: 4, ..cfg() };
+        let bad = PressureConfig {
+            up_ticks: 8,
+            down_ticks: 4,
+            ..cfg()
+        };
         assert!(!bad.validated());
     }
 }

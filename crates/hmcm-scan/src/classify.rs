@@ -737,7 +737,9 @@ impl Classifier {
         }
 
         let category = ArtifactCategory::new(
-            rule.category.clone().unwrap_or_else(|| rule.adapter_id.clone()),
+            rule.category
+                .clone()
+                .unwrap_or_else(|| rule.adapter_id.clone()),
         );
         let certainty = self.certainty_for_rule(input, rule, m);
         let deterministic = rule.deterministic;
@@ -748,7 +750,11 @@ impl Classifier {
             AdapterClass::Protected | AdapterClass::UserData => (
                 ClassOutcome::Protected,
                 vec![SkipReason::ProtectedClass],
-                format!("adapter {} declares class={}", rule.adapter_id, rule.class.as_str()),
+                format!(
+                    "adapter {} declares class={}",
+                    rule.adapter_id,
+                    rule.class.as_str()
+                ),
             ),
             AdapterClass::ReportOnly | AdapterClass::PolicyScoped => (
                 ClassOutcome::ReportOnly,
@@ -837,8 +843,7 @@ impl Classifier {
         }
         // markers_met requires the rule to actually demand markers —
         // required_markers == 0 means "no marker proof", not "vacuously met".
-        let markers_met =
-            m.markers_required > 0 && m.markers_satisfied >= m.markers_required;
+        let markers_met = m.markers_required > 0 && m.markers_satisfied >= m.markers_required;
         match rule.certainty_hint {
             CertaintyHint::PolicySufficient => {
                 if rule.deterministic && markers_met {
@@ -958,10 +963,9 @@ impl Classifier {
                         ),
                     });
                     let (outcome, vetoes) = match rule.class {
-                        AdapterClass::Protected | AdapterClass::UserData => (
-                            ClassOutcome::Protected,
-                            vec![SkipReason::ProtectedClass],
-                        ),
+                        AdapterClass::Protected | AdapterClass::UserData => {
+                            (ClassOutcome::Protected, vec![SkipReason::ProtectedClass])
+                        }
                         AdapterClass::ReportOnly
                         | AdapterClass::PolicyScoped
                         | AdapterClass::Model
@@ -983,8 +987,7 @@ impl Classifier {
                         factors,
                     );
                     // regenerable subpaths under agents still need audit if dirs
-                    c.tree_audit_required =
-                        outcome == ClassOutcome::Candidate && input.is_dir;
+                    c.tree_audit_required = outcome == ClassOutcome::Candidate && input.is_dir;
                     return Some(c);
                 }
             }
@@ -1214,12 +1217,7 @@ fn component_match(pat: &str, name: &str) -> bool {
             let end = start + end_rel;
             let inner = &pat[start + 1..end];
             for alt in inner.split(',') {
-                let candidate = format!(
-                    "{}{}{}",
-                    &pat[..start],
-                    alt.trim(),
-                    &pat[end + 1..]
-                );
+                let candidate = format!("{}{}{}", &pat[..start], alt.trim(), &pat[end + 1..]);
                 if component_match(&candidate, name) {
                     return true;
                 }
@@ -1451,41 +1449,175 @@ fn builtin_match(input: &ClassifyInput) -> Option<BuiltinHit> {
     }
 
     // (name, location seq, category, class, action, outcome)
-    const BUILTINS: &[(&str, &[&str], &str, AdapterClass, AdapterAction, ClassOutcome)] = &[
+    const BUILTINS: &[(
+        &str,
+        &[&str],
+        &str,
+        AdapterClass,
+        AdapterAction,
+        ClassOutcome,
+    )] = &[
         // node ecosystem fallbacks (adapters are authoritative when loaded)
-        ("node_modules", &[], "node.node_modules", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".next", &[], "node.next_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".nuxt", &[], "node.nuxt_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".turbo", &[], "node.turbo_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".parcel-cache", &[], "node.parcel_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".vite", &[], "node.vite_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
+        (
+            "node_modules",
+            &[],
+            "node.node_modules",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".next",
+            &[],
+            "node.next_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".nuxt",
+            &[],
+            "node.nuxt_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".turbo",
+            &[],
+            "node.turbo_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".parcel-cache",
+            &[],
+            "node.parcel_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".vite",
+            &[],
+            "node.vite_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
         // rust
-        ("target", &[], "rust.target", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
+        (
+            "target",
+            &[],
+            "rust.target",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
         // python
-        (".venv", &[], "python.venv", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        ("venv", &[], "python.venv", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        ("__pycache__", &[], "python.pycache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".pytest_cache", &[], "python.pytest_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".mypy_cache", &[], "python.mypy_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".ruff_cache", &[], "python.ruff_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
-        (".tox", &[], "python.tox", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
+        (
+            ".venv",
+            &[],
+            "python.venv",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            "venv",
+            &[],
+            "python.venv",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            "__pycache__",
+            &[],
+            "python.pycache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".pytest_cache",
+            &[],
+            "python.pytest_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".mypy_cache",
+            &[],
+            "python.mypy_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".ruff_cache",
+            &[],
+            "python.ruff_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
+        (
+            ".tox",
+            &[],
+            "python.tox",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
         // xcode — location-restricted
-        ("deriveddata", &[
-            "library", "developer", "xcode", "deriveddata",
-        ], "xcode.derived_data", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
+        (
+            "deriveddata",
+            &["library", "developer", "xcode", "deriveddata"],
+            "xcode.derived_data",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
         // swiftpm
-        (".build", &[], "swift.build", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
+        (
+            ".build",
+            &[],
+            "swift.build",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
         // go fallback — only under a go/pkg path
-        ("pkg", &[
-            "go", "pkg",
-        ], "go.pkg_cache", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
+        (
+            "pkg",
+            &["go", "pkg"],
+            "go.pkg_cache",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
         // pnpm store — tool-prune preferred (adapter node.toml); builtin
         // fallback keeps it a Candidate for UNCERTAIN review.
-        (".pnpm-store", &[], "pnpm.store", AdapterClass::Regenerable, AdapterAction::DeleteTree, ClassOutcome::Candidate),
+        (
+            ".pnpm-store",
+            &[],
+            "pnpm.store",
+            AdapterClass::Regenerable,
+            AdapterAction::DeleteTree,
+            ClassOutcome::Candidate,
+        ),
         // generic caches under ~/Library/Caches → report-only (app-managed)
-        ("caches", &[
-            "library", "caches",
-        ], "system.library_caches", AdapterClass::ReportOnly, AdapterAction::ReportOnly, ClassOutcome::ReportOnly),
+        (
+            "caches",
+            &["library", "caches"],
+            "system.library_caches",
+            AdapterClass::ReportOnly,
+            AdapterAction::ReportOnly,
+            ClassOutcome::ReportOnly,
+        ),
     ];
 
     for (pat, loc, cat, class, action, outcome) in BUILTINS {
@@ -2139,7 +2271,10 @@ mod tests {
         ];
         let r = audit_tree(entries, 100, |_| Provenance::ToolOutput);
         assert_eq!(r.status, AuditStatus::VetoFlagInside);
-        assert!(r.veto_paths.iter().any(|p| p == &PathBuf::from("locked.bin")));
+        assert!(r
+            .veto_paths
+            .iter()
+            .any(|p| p == &PathBuf::from("locked.bin")));
         assert!(r.veto_reasons.contains(&SkipReason::ImmutableFlag));
     }
 
@@ -2188,7 +2323,10 @@ mod tests {
             ".cargo/registry/{cache,src}",
             Path::new("/u/.cargo/registry/other")
         ));
-        assert!(path_pattern_matches("node_modules", Path::new("/p/node_modules")));
+        assert!(path_pattern_matches(
+            "node_modules",
+            Path::new("/p/node_modules")
+        ));
     }
 
     #[test]

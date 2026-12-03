@@ -88,9 +88,7 @@ impl CandidateWalk {
             dataless: meta.dataless,
             size_bytes: meta.logical_allfork_bytes.max(meta.logical_data_bytes),
             allocated_bytes: meta.allocated_bytes,
-            reclaimable_bytes_est: meta
-                .private_bytes_est
-                .unwrap_or(meta.allocated_bytes),
+            reclaimable_bytes_est: meta.private_bytes_est.unwrap_or(meta.allocated_bytes),
             newest_file_mtime: if meta.mtime_ns > 0 {
                 Some(Timestamp::from_millis(meta.mtime_ns / 1_000_000))
             } else {
@@ -163,7 +161,10 @@ pub fn assemble_evidence(inputs: EvidenceInputs) -> EvidenceBundle {
     // dataless: explicit flag OR SF_DATALESS bit (belt & suspenders —
     // the walker derives `dataless` from fs_flags but we never trust a
     // single source for a never-read guarantee).
-    let dataless = walk.dataless || walk.fs_flags.contains(hmcm_core::types::FsFlags::SF_DATALESS);
+    let dataless = walk.dataless
+        || walk
+            .fs_flags
+            .contains(hmcm_core::types::FsFlags::SF_DATALESS);
 
     EvidenceBundle {
         path: walk.path,
@@ -247,7 +248,10 @@ pub fn to_ledger_candidate(
         "certainty".into(),
         Value::String(verdict.certainty.as_str().to_string()),
     );
-    m.insert("tier".into(), Value::String(verdict.tier.as_str().to_string()));
+    m.insert(
+        "tier".into(),
+        Value::String(verdict.tier.as_str().to_string()),
+    );
     m.insert("confidence".into(), serde_json::json!(verdict.confidence));
     m.insert("basis".into(), Value::String(verdict.basis.clone()));
     m.insert(
@@ -302,7 +306,6 @@ pub fn audit_stamp(classification: &Classification) -> Option<Value> {
     })
 }
 
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -310,7 +313,7 @@ pub fn audit_stamp(classification: &Classification) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classify::{ClassOutcome, ClassifyStep, Classification};
+    use crate::classify::{ClassOutcome, Classification, ClassifyStep};
     use hmcm_core::clock::Timestamp;
     use hmcm_core::skipreason::SkipReason;
     use hmcm_core::verdict::{

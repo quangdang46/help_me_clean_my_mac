@@ -112,9 +112,7 @@ fn check_same_uid(pid: u32) -> Result<()> {
 /// partial coverage, never hang).
 fn run_lsof(args: &[String], timeout: Duration) -> Result<(bool, Output)> {
     let mut cmd = Command::new(LSOF);
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| MacOsError::Process {
         context: "lsof spawn",
         source: e,
@@ -234,9 +232,9 @@ fn parse_user_fields(stdout: &str) -> Vec<LsofUser> {
     let mut user = String::new();
     let mut command = String::new();
     let flush = |pid: &mut Option<u32>,
-                     user: &mut String,
-                     command: &mut String,
-                     users: &mut BTreeSet<LsofUser>| {
+                 user: &mut String,
+                 command: &mut String,
+                 users: &mut BTreeSet<LsofUser>| {
         if let Some(p) = pid.take() {
             users.insert(LsofUser {
                 pid: p,
@@ -299,11 +297,10 @@ pub fn lsof_pid_paths_timeout(pid: u32, timeout: Duration) -> Result<LsofReport>
             // Genuine error (bad args, missing binary handled at spawn).
             return Err(MacOsError::Process {
                 context: "lsof -p",
-                source: io::Error::new(io::ErrorKind::Other, format!(
-                    "exit {:?}: {}",
-                    out.status.code(),
-                    stderr.trim()
-                )),
+                source: io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("exit {:?}: {}", out.status.code(), stderr.trim()),
+                ),
             });
         }
     }
@@ -351,11 +348,10 @@ pub fn lsof_dir_users(dir: &Path, timeout: Duration) -> Result<LsofUsersReport> 
         }
         return Err(MacOsError::Process {
             context: "lsof +D",
-            source: io::Error::new(io::ErrorKind::Other, format!(
-                "exit {:?}: {}",
-                out.status.code(),
-                stderr.trim()
-            )),
+            source: io::Error::new(
+                io::ErrorKind::Other,
+                format!("exit {:?}: {}", out.status.code(), stderr.trim()),
+            ),
         });
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -401,8 +397,16 @@ mod tests {
         let out = "p100\nualice\ncvim\np100\nualice\ncvim\np200\nubob\nczsh\n";
         let users = parse_user_fields(out);
         assert_eq!(users.len(), 2, "same (pid,user,cmd) dedups");
-        assert!(users.contains(&LsofUser { pid: 100, user: "alice".into(), command: "vim".into() }));
-        assert!(users.contains(&LsofUser { pid: 200, user: "bob".into(), command: "zsh".into() }));
+        assert!(users.contains(&LsofUser {
+            pid: 100,
+            user: "alice".into(),
+            command: "vim".into()
+        }));
+        assert!(users.contains(&LsofUser {
+            pid: 200,
+            user: "bob".into(),
+            command: "zsh".into()
+        }));
     }
 
     #[test]

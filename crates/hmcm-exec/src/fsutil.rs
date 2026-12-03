@@ -96,15 +96,17 @@ pub fn verify_root_identity(
     if !fingerprint.still_matches(&meta) {
         // dev/ino drift is identity; size/mtime drift is fingerprint.
         return Err(match &fingerprint.identity {
-            Some(id) if id.dev != meta.dev || id.ino != meta.ino => {
-                SkipReason::IdentityMismatch
-            }
+            Some(id) if id.dev != meta.dev || id.ino != meta.ino => SkipReason::IdentityMismatch,
             _ => SkipReason::FingerprintChanged,
         });
     }
     // link_id cross-check (ATTR_CMNEXT_LINKID preferred over ino).
     if let Some(want) = fingerprint.link_id {
-        let got = if meta.file_id != 0 { Some(meta.file_id) } else { None };
+        let got = if meta.file_id != 0 {
+            Some(meta.file_id)
+        } else {
+            None
+        };
         if got != Some(want) {
             return Err(SkipReason::IdentityMismatch);
         }
@@ -168,11 +170,7 @@ pub fn unlink_in_parent(
 /// Used for root removal after a tree/empty-dirs walk and for TruncateLog's
 /// sibling tmp cleanup. Returns Ok(false) when the entry was non-empty or
 /// already gone.
-pub fn remove_via_parent(
-    fs: &dyn FsOps,
-    canon: &Path,
-    removedir: bool,
-) -> Result<bool, HmcmError> {
+pub fn remove_via_parent(fs: &dyn FsOps, canon: &Path, removedir: bool) -> Result<bool, HmcmError> {
     let name = canon
         .file_name()
         .ok_or_else(|| HmcmError::InvalidInput("path has no basename".into()))?;
@@ -195,7 +193,8 @@ pub fn open_parent_pinned(fs: &dyn FsOps, canon: &Path) -> Result<SharedFd, Hmcm
 
 /// Basename of a canonical path as OsString (for dirfd-relative ops).
 pub fn base_name(canon: &Path) -> Result<std::ffi::OsString, HmcmError> {
-    canon.file_name()
+    canon
+        .file_name()
         .map(|s| s.to_os_string())
         .ok_or_else(|| HmcmError::InvalidInput("path has no basename".into()))
 }
@@ -217,4 +216,3 @@ pub fn sanitize_component(s: &str) -> String {
 pub fn under_root(child: &Path, root: &Path) -> bool {
     child == root || child.starts_with(root)
 }
-

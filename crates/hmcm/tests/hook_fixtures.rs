@@ -31,9 +31,7 @@ use std::time::{Duration, Instant};
 
 use hmcm::agent::installer::{self, InstallOptions};
 use hmcm::agent::pollers::devin::{DevinPoller, FsLockSource, SqliteSessionsDb};
-use hmcm::agent::pollers::{
-    KillPidProbe, PidLiveness, PidProbe, ProcPidProbe, SessionPoller,
-};
+use hmcm::agent::pollers::{KillPidProbe, PidLiveness, PidProbe, ProcPidProbe, SessionPoller};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -98,13 +96,32 @@ fn hmcm_entry_count(doc: &Value, event: &str) -> usize {
 }
 
 const CLAUDE_EVENTS: &[&str] = &[
-    "SessionStart", "SessionEnd", "UserPromptSubmit", "PostToolUse", "Stop",
-    "PreCompact", "PostCompact", "WorktreeCreate", "WorktreeRemove",
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PostToolUse",
+    "Stop",
+    "PreCompact",
+    "PostCompact",
+    "WorktreeCreate",
+    "WorktreeRemove",
 ];
-const CODEX_EVENTS: &[&str] = &["SessionStart", "SessionEnd", "Stop", "PreToolUse", "PostToolUse"];
+const CODEX_EVENTS: &[&str] = &[
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "PreToolUse",
+    "PostToolUse",
+];
 const DEVIN_EVENTS: &[&str] = &[
-    "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-    "Stop", "PreCompact", "PostCompact",
+    "SessionStart",
+    "SessionEnd",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "PreCompact",
+    "PostCompact",
 ];
 
 // ---------------------------------------------------------------------------
@@ -141,10 +158,13 @@ fn claude_settings_preexisting_hooks_merge_preserves_foreign() {
     let before_text = std::fs::read_to_string(&settings).unwrap();
 
     // --- install #1 -------------------------------------------------------
-    let r1 = installer::install("claude", &InstallOptions {
-        dry_run: false,
-        home: Some(home.clone()),
-    })
+    let r1 = installer::install(
+        "claude",
+        &InstallOptions {
+            dry_run: false,
+            home: Some(home.clone()),
+        },
+    )
     .expect("claude install #1");
     assert!(r1.changed_any(), "first install must change the file");
     let f1 = &r1.files[0];
@@ -178,14 +198,21 @@ fn claude_settings_preexisting_hooks_merge_preserves_foreign() {
     assert_eq!(sa[0], before_v["hooks"]["SessionStart"][0]);
     assert!(sa[1].to_string().contains("hmcm hook claude SessionStart"));
     for ev in CLAUDE_EVENTS {
-        assert_eq!(hmcm_entry_count(&after1, ev), 1, "{ev}: exactly one hmcm entry");
+        assert_eq!(
+            hmcm_entry_count(&after1, ev),
+            1,
+            "{ev}: exactly one hmcm entry"
+        );
     }
 
     // --- install #2: no-op diff, never a duplicate ------------------------
-    let r2 = installer::install("claude", &InstallOptions {
-        dry_run: false,
-        home: Some(home.clone()),
-    })
+    let r2 = installer::install(
+        "claude",
+        &InstallOptions {
+            dry_run: false,
+            home: Some(home.clone()),
+        },
+    )
     .unwrap();
     assert!(!r2.changed_any(), "second install must be a no-op");
     for f in &r2.files {
@@ -194,7 +221,10 @@ fn claude_settings_preexisting_hooks_merge_preserves_foreign() {
     }
     let after2_text = std::fs::read_to_string(&settings).unwrap();
     log_merge_diff("claude#2(noop)", &settings, &after1_text, &after2_text);
-    assert_eq!(after1_text, after2_text, "second install: byte-identical file");
+    assert_eq!(
+        after1_text, after2_text,
+        "second install: byte-identical file"
+    );
     let after2: Value = serde_json::from_str(&after2_text).unwrap();
     for ev in CLAUDE_EVENTS {
         assert_eq!(hmcm_entry_count(&after2, ev), 1, "{ev}: still exactly one");
@@ -211,8 +241,14 @@ fn settings_merge_idempotent_all_agents() {
     {
         let (_t, home) = home_dir();
         let p = Path::new(&home).join(".claude/settings.json");
-        write_json(&p, &json!({"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "mine"}]}]}}));
-        let opts = InstallOptions { dry_run: false, home: Some(home) };
+        write_json(
+            &p,
+            &json!({"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "mine"}]}]}}),
+        );
+        let opts = InstallOptions {
+            dry_run: false,
+            home: Some(home),
+        };
         installer::install("claude", &opts).unwrap();
         let mid = std::fs::read_to_string(&p).unwrap();
         let r = installer::install("claude", &opts).unwrap();
@@ -226,8 +262,14 @@ fn settings_merge_idempotent_all_agents() {
         // this test reads CODEX_HOME within this test binary.
         std::env::set_var("CODEX_HOME", &codex_home);
         let hooks = Path::new(&codex_home).join("hooks.json");
-        write_json(&hooks, &json!({"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "mine"}]}]}}));
-        let opts = InstallOptions { dry_run: false, home: None };
+        write_json(
+            &hooks,
+            &json!({"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "mine"}]}]}}),
+        );
+        let opts = InstallOptions {
+            dry_run: false,
+            home: None,
+        };
         let r1 = installer::install("codex", &opts).unwrap();
         assert!(r1.changed_any());
         let mid = std::fs::read_to_string(&hooks).unwrap();
@@ -244,8 +286,14 @@ fn settings_merge_idempotent_all_agents() {
     {
         let (_t, home) = home_dir();
         let p = Path::new(&home).join(".config/devin/config.json");
-        write_json(&p, &json!({"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "mine"}]}]}}));
-        let opts = InstallOptions { dry_run: false, home: Some(home) };
+        write_json(
+            &p,
+            &json!({"hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "mine"}]}]}}),
+        );
+        let opts = InstallOptions {
+            dry_run: false,
+            home: Some(home),
+        };
         let r1 = installer::install("devin", &opts).unwrap();
         assert!(r1.changed_any());
         let mid = std::fs::read_to_string(&p).unwrap();
@@ -279,10 +327,13 @@ fn codex_hooks_trust_pending_surfaces_note_never_writes_toml() {
     .unwrap();
     let toml_before = std::fs::read_to_string(&toml_path).unwrap();
 
-    let r = installer::install("codex", &InstallOptions {
-        dry_run: false,
-        home: None,
-    })
+    let r = installer::install(
+        "codex",
+        &InstallOptions {
+            dry_run: false,
+            home: None,
+        },
+    )
     .unwrap();
 
     // The trust note MUST be surfaced — never a silent write.
@@ -400,7 +451,11 @@ fn dead_pid() -> u32 {
     let mut c = Command::new("true").spawn().unwrap();
     c.wait().unwrap();
     let pid = c.id();
-    assert_eq!(KillPidProbe.liveness(pid), PidLiveness::Dead, "reaped pid must be dead");
+    assert_eq!(
+        KillPidProbe.liveness(pid),
+        PidLiveness::Dead,
+        "reaped pid must be dead"
+    );
     pid
 }
 
@@ -446,7 +501,9 @@ fn devin_sessions_db_and_stale_lock_pid_reused() {
     for s in &report.sessions {
         eprintln!(
             "    session={} state={} pid={:?} cwd={:?} registry={:?}",
-            s.session_id, s.state, s.pid,
+            s.session_id,
+            s.state,
+            s.pid,
             s.cwd.as_ref().map(|p| p.display().to_string()),
             s.registry
         );
@@ -474,7 +531,10 @@ fn devin_sessions_db_and_stale_lock_pid_reused() {
     assert_eq!(dbonly.pid, None);
 
     // hidden=1 row skipped entirely.
-    assert!(get("sess-hidden").is_none(), "hidden session must be skipped");
+    assert!(
+        get("sess-hidden").is_none(),
+        "hidden session must be skipped"
+    );
 
     // Orphan live lock (no db row) → observability warning, no session.
     assert!(get("sess-orphan").is_none());
@@ -604,8 +664,16 @@ fn hook_valid_payloads_per_agent_exit_zero_with_dead_socket() {
             "cwd": "/tmp",
             "agent": agent,
         });
-        let o = run_hook(agent, None, serde_json::to_string(&payload).unwrap().as_bytes());
-        assert!(o.status.success(), "{agent} SessionStart: {:?}", o.status.code());
+        let o = run_hook(
+            agent,
+            None,
+            serde_json::to_string(&payload).unwrap().as_bytes(),
+        );
+        assert!(
+            o.status.success(),
+            "{agent} SessionStart: {:?}",
+            o.status.code()
+        );
         assert!(
             o.elapsed < Duration::from_secs(10),
             "{agent}: IPC-unreachable took {:?} (IPC_TIMEOUT=1.5s bound)",
@@ -614,11 +682,22 @@ fn hook_valid_payloads_per_agent_exit_zero_with_dead_socket() {
     }
     // Every canonical event name through the dead socket.
     for ev in [
-        "SessionStart", "SessionEnd", "PostToolUse", "UserPromptSubmit", "Stop",
-        "WorktreeCreate", "WorktreeRemove", "PreCompact", "PostCompact",
+        "SessionStart",
+        "SessionEnd",
+        "PostToolUse",
+        "UserPromptSubmit",
+        "Stop",
+        "WorktreeCreate",
+        "WorktreeRemove",
+        "PreCompact",
+        "PostCompact",
     ] {
         let payload = json!({"hook_event_name": ev, "session_id": "s", "cwd": "/tmp"});
-        let o = run_hook("claude", None, serde_json::to_string(&payload).unwrap().as_bytes());
+        let o = run_hook(
+            "claude",
+            None,
+            serde_json::to_string(&payload).unwrap().as_bytes(),
+        );
         assert!(o.status.success(), "event {ev}: {:?}", o.status.code());
     }
     // Unknown event → no-op exit 0.
@@ -654,9 +733,16 @@ fn hook_stdin_never_closes_still_exits_zero() {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    eprintln!("[hook_stdin_open] exit after {:?}: {:?}", t.elapsed(), status.code());
+    eprintln!(
+        "[hook_stdin_open] exit after {:?}: {:?}",
+        t.elapsed(),
+        status.code()
+    );
     assert!(status.success(), "exit-0-always: {:?}", status.code());
-    assert!(t.elapsed() < Duration::from_secs(5), "must exit near STDIN_TIMEOUT");
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "must exit near STDIN_TIMEOUT"
+    );
 }
 
 #[test]

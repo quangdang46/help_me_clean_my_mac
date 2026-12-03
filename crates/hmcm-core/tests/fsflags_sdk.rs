@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn sdk_stat_h() -> Option<PathBuf> {
-    let out = Command::new("xcrun").args(["--show-sdk-path"]).output().ok()?;
+    let out = Command::new("xcrun")
+        .args(["--show-sdk-path"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -27,14 +30,24 @@ fn parse_defines(header: &str) -> HashMap<String, u32> {
         let line = line.trim();
         // SF_SNAPSHOT is a commented-out define in the SDK — accept defines
         // appearing anywhere in the line (code or comment).
-        let Some(pos) = line.find("#define ") else { continue };
+        let Some(pos) = line.find("#define ") else {
+            continue;
+        };
         let rest = &line[pos + "#define ".len()..];
         // NAME value — value may be hex or dec
         let mut it = rest.split_whitespace();
-        let name = match it.next() { Some(n) => n, None => continue };
-        let val = match it.next() { Some(v) => v.trim_end_matches('/').trim_end_matches(';'), None => continue };
+        let name = match it.next() {
+            Some(n) => n,
+            None => continue,
+        };
+        let val = match it.next() {
+            Some(v) => v.trim_end_matches('/').trim_end_matches(';'),
+            None => continue,
+        };
         // skip function-like or expression defines
-        if name.contains('(') || val.contains(|c: char| !(c.is_ascii_hexdigit() || c == 'x' || c.is_ascii_digit())) {
+        if name.contains('(')
+            || val.contains(|c: char| !(c.is_ascii_hexdigit() || c == 'x' || c.is_ascii_digit()))
+        {
             continue;
         }
         let v = if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
@@ -92,5 +105,9 @@ fn fsflags_match_sdk_stat_h() {
             None => failures.push(format!("{name}: not defined in {}", header_path.display())),
         }
     }
-    assert!(failures.is_empty(), "FsFlags/SDK mismatch:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "FsFlags/SDK mismatch:\n{}",
+        failures.join("\n")
+    );
 }

@@ -678,11 +678,7 @@ impl WorktreeFsm {
     /// Worst-case posture across all covering leases: any Active blocks
     /// everything; else any in-grace SuspectedIdle blocks staleness;
     /// else stale-or-none.
-    fn lease_posture(
-        &self,
-        leases: &[LeaseSnapshot],
-        now_mono: u64,
-    ) -> LeasePosture {
+    fn lease_posture(&self, leases: &[LeaseSnapshot], now_mono: u64) -> LeasePosture {
         let grace = self.config.grace_mono_ms();
         let mut saw_idle = false;
         for l in leases {
@@ -705,15 +701,21 @@ impl WorktreeFsm {
     fn screen_vetoes(&self, ev: &WorktreeEvidence) -> (Vec<SkipReason>, Vec<String>) {
         let mut vetoes = ev.vetoes.clone();
         let mut notes = Vec::new();
-        let push = |r: SkipReason, note: &str, vetoes: &mut Vec<SkipReason>, notes: &mut Vec<String>| {
-            if !vetoes.contains(&r) {
-                vetoes.push(r);
-            }
-            notes.push(note.to_string());
-        };
+        let push =
+            |r: SkipReason, note: &str, vetoes: &mut Vec<SkipReason>, notes: &mut Vec<String>| {
+                if !vetoes.contains(&r) {
+                    vetoes.push(r);
+                }
+                notes.push(note.to_string());
+            };
 
         if self.config.check_locks && (ev.locked || ev.git.locked) {
-            push(SkipReason::WorktreeLocked, "worktree locked", &mut vetoes, &mut notes);
+            push(
+                SkipReason::WorktreeLocked,
+                "worktree locked",
+                &mut vetoes,
+                &mut notes,
+            );
         }
         if self.config.exclude_submodules && ev.git.has_submodules {
             push(
@@ -735,7 +737,12 @@ impl WorktreeFsm {
             );
         }
         if ev.bare || ev.git.is_bare {
-            push(SkipReason::ProtectedClass, "bare repository worktree", &mut vetoes, &mut notes);
+            push(
+                SkipReason::ProtectedClass,
+                "bare repository worktree",
+                &mut vetoes,
+                &mut notes,
+            );
         }
         if self.config.require_clean {
             match ev.git.dirty {
@@ -816,7 +823,9 @@ impl WorktreeFsm {
             }
             _ => {}
         }
-        let fs_ok = fs_days.map(|d| d >= self.config.idle_threshold_days).unwrap_or(false);
+        let fs_ok = fs_days
+            .map(|d| d >= self.config.idle_threshold_days)
+            .unwrap_or(false);
         if fs_days.is_none() {
             notes.push("newest_mtime absent — fs idle unproven".into());
         }
@@ -867,7 +876,11 @@ impl WorktreeFsm {
             let mut c = Classification::new(
                 ev.state,
                 tier,
-                format!("worktree {} already terminal ({})", ev.path.display(), ev.state.as_str()),
+                format!(
+                    "worktree {} already terminal ({})",
+                    ev.path.display(),
+                    ev.state.as_str()
+                ),
             );
             c.requires_review = ReviewLevel::None;
             return c;
@@ -878,8 +891,13 @@ impl WorktreeFsm {
         // collector already hands us EvidenceGathering (and re-entry on
         // Classified/Reclaimable must not emit backwards edges).
         if ev.state == WorktreeState::Discovered {
-            let t = self.tr(&ev.path, WorktreeState::Discovered, WorktreeState::Collecting,
-                "discovered via worktree inventory/hooks", &[]);
+            let t = self.tr(
+                &ev.path,
+                WorktreeState::Discovered,
+                WorktreeState::Collecting,
+                "discovered via worktree inventory/hooks",
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Collecting;
         }
@@ -890,28 +908,46 @@ impl WorktreeFsm {
         // `prunable` in porcelain while we still hold evidence = git and
         // the filesystem disagree; never guess.
         if ev.prunable_reason.is_some() {
-            let t = self.tr(&ev.path, from, WorktreeState::Unknown,
-                format!("evidence conflict: prunable ({})", ev.prunable_reason.as_deref().unwrap_or("?")),
-                &[]);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::Unknown,
+                format!(
+                    "evidence conflict: prunable ({})",
+                    ev.prunable_reason.as_deref().unwrap_or("?")
+                ),
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Unknown;
             let mut c = Classification::new(
                 WorktreeState::Unknown,
                 Tier::Unknown,
-                format!("worktree {} prunable-but-present: evidence conflict", ev.path.display()),
+                format!(
+                    "worktree {} prunable-but-present: evidence conflict",
+                    ev.path.display()
+                ),
             );
             c.transitions = out_transitions;
             return c;
         }
         if !ev.git.is_worktree {
-            let t = self.tr(&ev.path, from, WorktreeState::Unknown,
-                "evidence conflict: git.is_worktree=false", &[]);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::Unknown,
+                "evidence conflict: git.is_worktree=false",
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Unknown;
             let mut c = Classification::new(
                 WorktreeState::Unknown,
                 Tier::Unknown,
-                format!("worktree {} evidence says not-a-worktree", ev.path.display()),
+                format!(
+                    "worktree {} evidence says not-a-worktree",
+                    ev.path.display()
+                ),
             );
             c.transitions = out_transitions;
             return c;
@@ -922,9 +958,20 @@ impl WorktreeFsm {
         ev.vetoes = vetoes.clone();
 
         if vetoes.iter().any(|v| crate::decide::is_hard_veto(*v)) {
-            let t = self.tr(&ev.path, from, WorktreeState::Protected,
-                format!("hard veto: {}", vetoes.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(",")),
-                &vetoes);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::Protected,
+                format!(
+                    "hard veto: {}",
+                    vetoes
+                        .iter()
+                        .map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                &vetoes,
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Protected;
             let mut c = Classification::new(
@@ -945,15 +992,30 @@ impl WorktreeFsm {
         }
         // Soft vetoes only (e.g. countermanded by config): UNCERTAIN.
         if !vetoes.is_empty() {
-            let t = self.tr(&ev.path, from, WorktreeState::Classified,
-                format!("soft veto: {}", vetoes.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(",")),
-                &vetoes);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::Classified,
+                format!(
+                    "soft veto: {}",
+                    vetoes
+                        .iter()
+                        .map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                &vetoes,
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Classified;
             let mut c = Classification::new(
                 WorktreeState::Classified,
                 Tier::Uncertain,
-                format!("worktree {} uncertain: soft veto {}", ev.path.display(), vetoes[0].as_str()),
+                format!(
+                    "worktree {} uncertain: soft veto {}",
+                    ev.path.display(),
+                    vetoes[0].as_str()
+                ),
             );
             c.vetoes = vetoes;
             c.notes = notes;
@@ -967,8 +1029,13 @@ impl WorktreeFsm {
         // Collecting this pass (collector input already sits at
         // EvidenceGathering — a self-edge would be journal noise).
         if ev.state == WorktreeState::Collecting {
-            let t = self.tr(&ev.path, from, WorktreeState::EvidenceGathering,
-                "two-sided snapshot intent + lease cross-check", &[]);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::EvidenceGathering,
+                "two-sided snapshot intent + lease cross-check",
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::EvidenceGathering;
             from = WorktreeState::EvidenceGathering;
@@ -976,15 +1043,24 @@ impl WorktreeFsm {
 
         // Lease view unavailable → UNCERTAIN (never assume no leases).
         let Some(lease_list) = leases.leases_for_worktree(&ev.path) else {
-            let t = self.tr(&ev.path, from, WorktreeState::Classified,
-                "lease view unavailable — cannot prove no-lease", &[]);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::Classified,
+                "lease view unavailable — cannot prove no-lease",
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Classified;
             notes.push("lease cross-check unavailable".into());
             let mut c = Classification::new(
                 WorktreeState::Classified,
                 Tier::Uncertain,
-                format!("worktree {} uncertain: lease view unavailable at {}", ev.path.display(), now_wall.as_millis()),
+                format!(
+                    "worktree {} uncertain: lease view unavailable at {}",
+                    ev.path.display(),
+                    now_wall.as_millis()
+                ),
             );
             c.notes = notes;
             c.transitions = out_transitions;
@@ -993,14 +1069,23 @@ impl WorktreeFsm {
 
         // Active lease → worktree is Active, full stop.
         if self.lease_posture(&lease_list, now_mono) == LeasePosture::Active {
-            let t = self.tr(&ev.path, from, WorktreeState::Active,
-                "active lease covers worktree", &[]);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::Active,
+                "active lease covers worktree",
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Active;
             let mut c = Classification::new(
                 WorktreeState::Active,
                 Tier::ReportOnly,
-                format!("worktree {} active: live lease at {}", ev.path.display(), now_wall.as_millis()),
+                format!(
+                    "worktree {} active: live lease at {}",
+                    ev.path.display(),
+                    now_wall.as_millis()
+                ),
             );
             c.notes = notes;
             c.transitions = out_transitions;
@@ -1010,15 +1095,24 @@ impl WorktreeFsm {
         // Coverage gate (spec §51.2: not OK → UNCERTAIN + report).
         let coverage_ok = coverage.map(|c| c.clean_for_safe()).unwrap_or(false);
         if !coverage_ok {
-            let t = self.tr(&ev.path, from, WorktreeState::Classified,
-                "coverage not clean_for_safe — UNCERTAIN ceiling", &[]);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::Classified,
+                "coverage not clean_for_safe — UNCERTAIN ceiling",
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Classified;
             notes.push("coverage degraded (pids_denied/fsevents_dropped/tcc/fd-sweep)".into());
             let mut c = Classification::new(
                 WorktreeState::Classified,
                 Tier::Uncertain,
-                format!("worktree {} uncertain: coverage ceiling at {}", ev.path.display(), now_wall.as_millis()),
+                format!(
+                    "worktree {} uncertain: coverage ceiling at {}",
+                    ev.path.display(),
+                    now_wall.as_millis()
+                ),
             );
             c.notes = notes;
             c.transitions = out_transitions;
@@ -1027,8 +1121,13 @@ impl WorktreeFsm {
 
         // -- CLASSIFIED ----------------------------------------------------
         if from != WorktreeState::Classified {
-            let t = self.tr(&ev.path, from, WorktreeState::Classified,
-                "evidence complete: classified", &[]);
+            let t = self.tr(
+                &ev.path,
+                from,
+                WorktreeState::Classified,
+                "evidence complete: classified",
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
         }
         ev.state = WorktreeState::Classified;
@@ -1048,13 +1147,23 @@ impl WorktreeFsm {
             gaps.push("merged-into-main undetermined and unpushed unknown".into());
         }
         if !gaps.is_empty() {
-            let t = self.tr(&ev.path, WorktreeState::Classified, WorktreeState::Classified,
-                format!("evidence gaps: {}", gaps.join("; ")), &[]);
+            let t = self.tr(
+                &ev.path,
+                WorktreeState::Classified,
+                WorktreeState::Classified,
+                format!("evidence gaps: {}", gaps.join("; ")),
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             let mut c = Classification::new(
                 WorktreeState::Classified,
                 Tier::Uncertain,
-                format!("worktree {} uncertain: {} evidence gap(s) at {}", ev.path.display(), gaps.len(), now_wall.as_millis()),
+                format!(
+                    "worktree {} uncertain: {} evidence gap(s) at {}",
+                    ev.path.display(),
+                    gaps.len(),
+                    now_wall.as_millis()
+                ),
             );
             c.notes = gaps;
             c.transitions = out_transitions;
@@ -1067,14 +1176,23 @@ impl WorktreeFsm {
         match self.lease_posture(&lease_list, now_mono) {
             LeasePosture::Active => unreachable!("active handled above"),
             LeasePosture::SuspectedIdle => {
-                let t = self.tr(&ev.path, WorktreeState::Classified, WorktreeState::SuspectedIdle,
-                    "leases suspected-idle within grace period", &[]);
+                let t = self.tr(
+                    &ev.path,
+                    WorktreeState::Classified,
+                    WorktreeState::SuspectedIdle,
+                    "leases suspected-idle within grace period",
+                    &[],
+                );
                 self.emit(&mut out_transitions, journal, t);
                 ev.state = WorktreeState::SuspectedIdle;
                 let mut c = Classification::new(
                     WorktreeState::SuspectedIdle,
                     Tier::ReportOnly,
-                    format!("worktree {} suspected-idle: lease grace at {}", ev.path.display(), now_wall.as_millis()),
+                    format!(
+                        "worktree {} suspected-idle: lease grace at {}",
+                        ev.path.display(),
+                        now_wall.as_millis()
+                    ),
                 );
                 c.notes = notes;
                 c.transitions = out_transitions;
@@ -1085,14 +1203,23 @@ impl WorktreeFsm {
 
         // Not idle → still in use → Active.
         if !idle_ok {
-            let t = self.tr(&ev.path, WorktreeState::Classified, WorktreeState::Active,
-                "activity within idle thresholds", &[]);
+            let t = self.tr(
+                &ev.path,
+                WorktreeState::Classified,
+                WorktreeState::Active,
+                "activity within idle thresholds",
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::Active;
             let mut c = Classification::new(
                 WorktreeState::Active,
                 Tier::ReportOnly,
-                format!("worktree {} active: idle threshold not met at {}", ev.path.display(), now_wall.as_millis()),
+                format!(
+                    "worktree {} active: idle threshold not met at {}",
+                    ev.path.display(),
+                    now_wall.as_millis()
+                ),
             );
             c.notes = notes;
             c.transitions = out_transitions;
@@ -1102,14 +1229,24 @@ impl WorktreeFsm {
         // Idle but content not proven merged-or-abandoned → StaleCandidate
         // (stale, but NOT reclaimable — preserve + report as UNCERTAIN).
         if !content_ok {
-            let t = self.tr(&ev.path, WorktreeState::Classified, WorktreeState::StaleCandidate,
-                format!("stale but {}", content_which), &[]);
+            let t = self.tr(
+                &ev.path,
+                WorktreeState::Classified,
+                WorktreeState::StaleCandidate,
+                format!("stale but {}", content_which),
+                &[],
+            );
             self.emit(&mut out_transitions, journal, t);
             ev.state = WorktreeState::StaleCandidate;
             let mut c = Classification::new(
                 WorktreeState::StaleCandidate,
                 Tier::Uncertain,
-                format!("worktree {} stale-candidate: {} at {}", ev.path.display(), content_which, now_wall.as_millis()),
+                format!(
+                    "worktree {} stale-candidate: {} at {}",
+                    ev.path.display(),
+                    content_which,
+                    now_wall.as_millis()
+                ),
             );
             c.notes = notes;
             c.transitions = out_transitions;
@@ -1126,8 +1263,13 @@ impl WorktreeFsm {
         } else {
             (Tier::Uncertain, content_which)
         };
-        let t = self.tr(&ev.path, WorktreeState::Classified, WorktreeState::Reclaimable,
-            format!("reclaimable: idle+{}+no-lease+no-veto", basis_which), &[]);
+        let t = self.tr(
+            &ev.path,
+            WorktreeState::Classified,
+            WorktreeState::Reclaimable,
+            format!("reclaimable: idle+{}+no-lease+no-veto", basis_which),
+            &[],
+        );
         self.emit(&mut out_transitions, journal, t);
         ev.state = WorktreeState::Reclaimable;
 
@@ -1316,12 +1458,22 @@ impl WorktreeFsm {
             Err(e) => return abort(format!("revalidate failed: {e}"), ops, Some(&lock), journal),
         };
         if let Err(why) = self.revalidation_passes(&fresh, plan) {
-            return abort(format!("revalidation failed: {why}"), ops, Some(&lock), journal);
+            return abort(
+                format!("revalidation failed: {why}"),
+                ops,
+                Some(&lock),
+                journal,
+            );
         }
 
         // The actual op: plain `git worktree remove`, never --force.
         if let Err(e) = ops.git_worktree_remove(&plan.repo, &path) {
-            return abort(format!("git worktree remove refused: {e}"), ops, Some(&lock), journal);
+            return abort(
+                format!("git worktree remove refused: {e}"),
+                ops,
+                Some(&lock),
+                journal,
+            );
         }
 
         // Verify — unverified is ABORTED+report, never claimed success.
@@ -1344,7 +1496,12 @@ impl WorktreeFsm {
                 journal.record(&t)?;
                 Ok(ExecuteOutcome::Committed { path })
             }
-            Ok(false) => abort("post-remove verification failed".into(), ops, Some(&lock), journal),
+            Ok(false) => abort(
+                "post-remove verification failed".into(),
+                ops,
+                Some(&lock),
+                journal,
+            ),
             Err(e) => abort(format!("verify error: {e}"), ops, Some(&lock), journal),
         }
     }
@@ -1373,7 +1530,12 @@ impl WorktreeFsm {
         if !fresh.vetoes.is_empty() || fresh.has_absolute_veto() {
             return Err(format!(
                 "fresh vetoes: {}",
-                fresh.vetoes.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(",")
+                fresh
+                    .vetoes
+                    .iter()
+                    .map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
             ));
         }
         if self.config.require_clean && fresh.git.dirty != Some(false) {
@@ -1497,7 +1659,12 @@ mod tests {
         StaticLeaseView { leases: vec![] }
     }
 
-    fn lease(state: LeaseSnapshotState, expires_in_ms: i64, state_since_ago_ms: i64, mc: &ManualClock) -> LeaseSnapshot {
+    fn lease(
+        state: LeaseSnapshotState,
+        expires_in_ms: i64,
+        state_since_ago_ms: i64,
+        mc: &ManualClock,
+    ) -> LeaseSnapshot {
         LeaseSnapshot {
             owner: "devin".into(),
             session_id: Some("s1".into()),
@@ -1522,7 +1689,10 @@ mod tests {
         assert_eq!(c.state, WorktreeState::Reclaimable);
         assert_eq!(c.tier, Tier::Safe);
         assert!(c.verdict.safe_eligible);
-        assert!(!c.verdict.quarantine_eligible, "worktrees never quarantine v1");
+        assert!(
+            !c.verdict.quarantine_eligible,
+            "worktrees never quarantine v1"
+        );
         assert_eq!(e.state, WorktreeState::Reclaimable);
         // journal trail: Collecting→EvidenceGathering→Classified→Reclaimable
         let states: Vec<_> = j.records().iter().map(|t| t.to).collect();
@@ -1649,7 +1819,11 @@ mod tests {
         // check: unpushed==0 still proves content-safe → UNCERTAIN tier.
         let cls = fsm.classify(&mut e, &no_leases(), Some(&cov), &j);
         assert_eq!(cls.state, WorktreeState::Reclaimable);
-        assert_eq!(cls.tier, Tier::Uncertain, "disallow_squash cannot prove merge");
+        assert_eq!(
+            cls.tier,
+            Tier::Uncertain,
+            "disallow_squash cannot prove merge"
+        );
     }
 
     // -- 7. submodule → veto ---------------------------------------------------
@@ -1820,7 +1994,14 @@ mod tests {
 
         // SAFE → plan proceeds, GitWorktreeRemove stamped.
         let plan = fsm
-            .plan(&e, &cls, fp(&e.path), "policy-v1", ReviewDecision::Proceed, &j)
+            .plan(
+                &e,
+                &cls,
+                fp(&e.path),
+                "policy-v1",
+                ReviewDecision::Proceed,
+                &j,
+            )
             .unwrap()
             .expect("safe reclaimable plans");
         assert!(matches!(plan.op, CleanOp::GitWorktreeRemove { .. }));
@@ -2122,7 +2303,11 @@ other_section:
         e.newest_mtime = Some(days_ago(&mc, 20)); // fs idle 20d
         e.last_session_activity = Some(days_ago(&mc, 5)); // session 5d < 30d
         let c = fsm.classify(&mut e, &no_leases(), Some(&cov), &j);
-        assert_eq!(c.state, WorktreeState::Active, "fresh session blocks staleness");
+        assert_eq!(
+            c.state,
+            WorktreeState::Active,
+            "fresh session blocks staleness"
+        );
     }
 
     // -- 17. no activity evidence → UNCERTAIN -----------------------------------------------

@@ -47,10 +47,10 @@ pub mod consts {
     /// dirfd's subtree (macOS 26+). **Missing from libc — declared
     /// manually.** Value `0x00001000` (same bit as `FMARK`, open-only).
     pub const O_RESOLVE_BENEATH: c_int = 0x0000_1000;
-    /// Open must name a directory.
-    pub use libc::O_DIRECTORY;
     /// Set `FD_CLOEXEC` on the returned fd.
     pub use libc::O_CLOEXEC;
+    /// Open must name a directory.
+    pub use libc::O_DIRECTORY;
 
     // ---- *at(2) flags ---------------------------------------------------
     /// `unlinkat`/`fstatat`: path refers to a directory.
@@ -66,10 +66,10 @@ pub mod consts {
     pub const AT_RESOLVE_BENEATH: c_int = 0x2000;
 
     // ---- renameatx_np(2) flags ------------------------------------------
-    /// Atomically exchange two paths.
-    pub use libc::RENAME_SWAP;
     /// Fail with `EEXIST` if the destination exists (no replace).
     pub use libc::RENAME_EXCL;
+    /// Atomically exchange two paths.
+    pub use libc::RENAME_SWAP;
     /// Rename must not traverse symlinks in either path (macOS 26+).
     /// **Missing from libc — declared manually.** `0x00000010`.
     pub const RENAME_NOFOLLOW_ANY: c_uint = 0x0000_0010;
@@ -158,12 +158,7 @@ pub fn renameatx_np(
 /// [`consts::AT_*`] bits (`AT_REMOVEDIR` is meaningless here but
 /// harmless; `AT_SYMLINK_NOFOLLOW*` / `AT_RESOLVE_BENEATH` control
 /// traversal). On success `stat` is filled; on failure it is unspecified.
-pub fn fstatat(
-    dirfd: RawFd,
-    name: &CStr,
-    stat: &mut libc::stat,
-    flags: libc::c_int,
-) -> Result<()> {
+pub fn fstatat(dirfd: RawFd, name: &CStr, stat: &mut libc::stat, flags: libc::c_int) -> Result<()> {
     // SAFETY: `name` NUL-terminated via CStr; `stat` is a valid out
     // pointer for the duration of the call; `dirfd` per caller contract.
     let ret = unsafe { libc::fstatat(dirfd, name.as_ptr(), stat, flags) };

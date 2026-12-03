@@ -15,6 +15,7 @@
 pub mod benchutil;
 pub mod fakeclock;
 pub mod fakefs;
+pub mod guard;
 pub mod mockgit;
 pub mod mockreview;
 pub mod mocks;
@@ -22,6 +23,11 @@ pub mod replay;
 
 pub use fakeclock::{manual_clock, ManualClock, SharedManualClock};
 pub use fakefs::{FailPoint, FakeFs, FakeFsInner, FakeNode};
+pub use guard::{
+    assert_hmcm_env_root_isolated, assert_isolated_test_root, check_isolated_test_root,
+    is_real_install_path, isolated_temp_root, real_install_root, resolved_data_root,
+    REAL_INSTALL_SUFFIX,
+};
 pub use mockgit::GitFixture;
 pub use mockreview::{MockReviewOutcome, MockReviewPanel, MockReviewer};
 pub use mocks::{

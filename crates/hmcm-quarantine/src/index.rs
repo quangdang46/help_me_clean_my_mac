@@ -120,9 +120,7 @@ pub fn get_entry(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<Option<QuarantineEntry>, HmcmError> {
-    let mut stmt = conn.prepare(
-        "SELECT entry_json FROM quarantine_entries WHERE id = ?1",
-    )?;
+    let mut stmt = conn.prepare("SELECT entry_json FROM quarantine_entries WHERE id = ?1")?;
     let mut rows = stmt.query(params![id])?;
     match rows.next()? {
         Some(r) => {

@@ -448,7 +448,8 @@ impl PauseSet {
     pub fn pause(&mut self, scope: PauseScope, secs: u64, now_mono_ms: u64) {
         // Replace any existing pause for the same scope (latest wins).
         self.pauses.retain(|(s, _)| *s != scope);
-        self.pauses.push((scope, now_mono_ms.saturating_add(secs.saturating_mul(1000))));
+        self.pauses
+            .push((scope, now_mono_ms.saturating_add(secs.saturating_mul(1000))));
     }
 
     pub fn resume(&mut self, scope: PauseScope) {
@@ -463,9 +464,9 @@ impl PauseSet {
     }
 
     fn active(&self, scope: PauseScope, now_mono_ms: u64) -> bool {
-        self.pauses.iter().any(|(s, until)| {
-            (*s == scope || *s == PauseScope::All) && now_mono_ms < *until
-        })
+        self.pauses
+            .iter()
+            .any(|(s, until)| (*s == scope || *s == PauseScope::All) && now_mono_ms < *until)
     }
 
     pub fn scan_paused(&self, now_mono_ms: u64) -> bool {
@@ -544,11 +545,7 @@ pub fn mode_allows(mode: Mode, cap: Capability) -> bool {
 /// itself checks `mode.allows_mutation()` + disabled_ops). This is the
 /// single admission point — the exec worker trusts it (SI-9 serialization
 /// is separate; admission is policy's job).
-pub fn exec_admitted(
-    mode: Mode,
-    op_kind: &str,
-    policy: &dyn hmcm_scan::veto::PolicyView,
-) -> bool {
+pub fn exec_admitted(mode: Mode, op_kind: &str, policy: &dyn hmcm_scan::veto::PolicyView) -> bool {
     mode_allows(mode, Capability::Exec) && policy.op_allowed(op_kind)
 }
 
@@ -570,7 +567,10 @@ pub struct CycleTracker {
 
 impl CycleTracker {
     pub fn new() -> Self {
-        CycleTracker { next: 1, current: 0 }
+        CycleTracker {
+            next: 1,
+            current: 0,
+        }
     }
 
     /// Issue the next cycle id. `current` always advances — an in-flight
@@ -664,7 +664,7 @@ mod tests {
         s.last_sweep_mono_ms = 10_000;
         s.last_purge_mono_ms = 10_000;
         let c = cfg(); // rescan 3600s
-        // +1h−1ms → not due
+                       // +1h−1ms → not due
         let acts = s.plan_tick(&c, &input(10_000 + 3_599_999));
         assert!(!acts.iter().any(|a| matches!(a, TickAction::Scan(_))));
         // +1h → due
@@ -742,7 +742,11 @@ mod tests {
         i.scan_paused = true;
         let acts = s.plan_tick(&c, &i);
         assert!(!acts.iter().any(|a| matches!(a, TickAction::Scan(_))));
-        assert_eq!(s.pending_manual_scans.len(), 1, "manual scan waits out pause");
+        assert_eq!(
+            s.pending_manual_scans.len(),
+            1,
+            "manual scan waits out pause"
+        );
         // unpause → drains
         i.scan_paused = false;
         i.now_mono_ms = 2_000;
@@ -771,7 +775,7 @@ mod tests {
         s.last_scan_mono_ms = u64::MAX;
         s.last_purge_mono_ms = 0;
         let c = cfg(); // purge 600s
-        // observe mode → no purge (preserve-only would allow restore only)
+                       // observe mode → no purge (preserve-only would allow restore only)
         let mut i = input(700_000);
         i.mode = Mode::Observe;
         let acts = s.plan_tick(&c, &i);
@@ -841,7 +845,7 @@ mod tests {
         let mut p = PauseSet::default();
         p.pause(PauseScope::Scan, 60, 1_000);
         assert!(p.scan_paused(30_000)); // now=31_000 < until=61_000? no:
-        // now_mono 30_000 → until 61_000 → active
+                                        // now_mono 30_000 → until 61_000 → active
         assert!(p.scan_paused(60_999));
         assert!(!p.scan_paused(61_000)); // expired
         p.pause(PauseScope::Exec, 60, 1_000);
@@ -920,7 +924,13 @@ mod tests {
     fn shutdown_order_is_mandated_sequence() {
         assert_eq!(
             SHUTDOWN_ORDER,
-            &["stop_accept", "drain_exec", "flush_ledger", "bootout", "exit"]
+            &[
+                "stop_accept",
+                "drain_exec",
+                "flush_ledger",
+                "bootout",
+                "exit"
+            ]
         );
         // bootout MUST precede exit — plain exit(0) respawns under
         // KeepAlive=true (research finding #17).

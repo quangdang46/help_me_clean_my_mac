@@ -281,12 +281,11 @@ pub fn load_fixture(path: &Path) -> Result<ReplayFixture, ReplayError> {
                         msg: "duplicate replay_fixture header".into(),
                     });
                 }
-                let m: FixtureMeta = serde_json::from_value(v).map_err(|e| {
-                    ReplayError::Malformed {
+                let m: FixtureMeta =
+                    serde_json::from_value(v).map_err(|e| ReplayError::Malformed {
                         line: line_no,
                         msg: e.to_string(),
-                    }
-                })?;
+                    })?;
                 if m.v > FIXTURE_FORMAT_VERSION {
                     return Err(ReplayError::UnsupportedVersion { found: m.v });
                 }
@@ -294,12 +293,11 @@ pub fn load_fixture(path: &Path) -> Result<ReplayFixture, ReplayError> {
             }
             Some(CASE_KIND) => {
                 // `kind` is an unknown field to ReplayCase — serde ignores it.
-                let case: ReplayCase = serde_json::from_value(v).map_err(|e| {
-                    ReplayError::Malformed {
+                let case: ReplayCase =
+                    serde_json::from_value(v).map_err(|e| ReplayError::Malformed {
                         line: line_no,
                         msg: e.to_string(),
-                    }
-                })?;
+                    })?;
                 cases.push(case);
             }
             Some(_) | None => {
@@ -344,10 +342,7 @@ fn match_key(cycle: &str, candidate: &str, path: &str) -> String {
 /// records are matched by `candidate_id`, then `path`, then `cycle_id`
 /// (most recent unmatched wins). `scan_cycle` records feed [`FixtureMeta`]
 /// version fields when the caller left them blank.
-pub fn fixture_from_ledger_records(
-    records: &[LedgerRecord],
-    meta: FixtureMeta,
-) -> ReplayFixture {
+pub fn fixture_from_ledger_records(records: &[LedgerRecord], meta: FixtureMeta) -> ReplayFixture {
     let mut meta = meta;
     let mut cases: Vec<ReplayCase> = Vec::new();
     // pending candidate payloads awaiting their decision record
@@ -374,15 +369,27 @@ pub fn fixture_from_ledger_records(
                 }
             }
             k if k == kinds::CANDIDATE => {
-                let cycle = payload_str(p, &["cycle_id", "scan_id"]).unwrap_or("").to_string();
-                let cand = payload_str(p, &["candidate_id", "id"]).unwrap_or("").to_string();
-                let path = payload_str(p, &["path", "canonical"]).unwrap_or("").to_string();
+                let cycle = payload_str(p, &["cycle_id", "scan_id"])
+                    .unwrap_or("")
+                    .to_string();
+                let cand = payload_str(p, &["candidate_id", "id"])
+                    .unwrap_or("")
+                    .to_string();
+                let path = payload_str(p, &["path", "canonical"])
+                    .unwrap_or("")
+                    .to_string();
                 pending.push((match_key(&cycle, &cand, &path), p.clone()));
             }
             k if k == kinds::DECISION => {
-                let cycle = payload_str(p, &["cycle_id", "scan_id"]).unwrap_or("").to_string();
-                let cand = payload_str(p, &["candidate_id", "id"]).unwrap_or("").to_string();
-                let path = payload_str(p, &["path", "canonical"]).unwrap_or("").to_string();
+                let cycle = payload_str(p, &["cycle_id", "scan_id"])
+                    .unwrap_or("")
+                    .to_string();
+                let cand = payload_str(p, &["candidate_id", "id"])
+                    .unwrap_or("")
+                    .to_string();
+                let path = payload_str(p, &["path", "canonical"])
+                    .unwrap_or("")
+                    .to_string();
 
                 // expected verdict: `verdict` sub-object, else whole payload
                 let expected = p
@@ -408,11 +415,7 @@ pub fn fixture_from_ledger_records(
                             .cloned()
                             .unwrap_or_else(|| Value::Object(pay))
                     })
-                    .or_else(|| {
-                        p.get("evidence")
-                            .cloned()
-                            .filter(|v| !v.is_null())
-                    })
+                    .or_else(|| p.get("evidence").cloned().filter(|v| !v.is_null()))
                     .unwrap_or_else(|| Value::Object(Map::new()));
 
                 cases.push(ReplayCase {
@@ -434,9 +437,15 @@ pub fn fixture_from_ledger_records(
     // unmatched candidate records become cases with empty expected verdict —
     // replay will flag them rather than silently drop evidence.
     for (key, pay) in pending {
-        let cycle = payload_str(&pay, &["cycle_id", "scan_id"]).unwrap_or("").to_string();
-        let cand = payload_str(&pay, &["candidate_id", "id"]).unwrap_or("").to_string();
-        let path = payload_str(&pay, &["path", "canonical"]).unwrap_or("").to_string();
+        let cycle = payload_str(&pay, &["cycle_id", "scan_id"])
+            .unwrap_or("")
+            .to_string();
+        let cand = payload_str(&pay, &["candidate_id", "id"])
+            .unwrap_or("")
+            .to_string();
+        let path = payload_str(&pay, &["path", "canonical"])
+            .unwrap_or("")
+            .to_string();
         cases.push(ReplayCase {
             seq: cases.len() as u64 + 1,
             case_id: key,
@@ -721,11 +730,7 @@ fn veto_set(v: &Value) -> Vec<String> {
                 .map(|x| {
                     x.as_str()
                         .map(String::from)
-                        .or_else(|| {
-                            x.get("reason")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                        })
+                        .or_else(|| x.get("reason").and_then(Value::as_str).map(String::from))
                         .unwrap_or_else(|| x.to_string())
                 })
                 .collect()
@@ -798,10 +803,8 @@ pub fn replay(
                         });
                     }
                 }
-                let basis_changed =
-                    case.expected_verdict.get("basis") != actual.get("basis");
-                let tier_move =
-                    classify_move(expected_tier.as_deref(), actual_tier.as_deref());
+                let basis_changed = case.expected_verdict.get("basis") != actual.get("basis");
+                let tier_move = classify_move(expected_tier.as_deref(), actual_tier.as_deref());
                 outcomes.push(CaseOutcome {
                     case_id: case.case_id.clone(),
                     cycle_id: case.cycle_id.clone(),

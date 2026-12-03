@@ -200,10 +200,15 @@ impl ModeMachine {
                 // N clean windows elapsed. Manual may pick observe|canary;
                 // enforce is refused outright (§27.3).
                 match target {
-                    Mode::Enforce | Mode::FallbackSafe => (false, "fallback_safe NEVER recovers to enforce"),
+                    Mode::Enforce | Mode::FallbackSafe => {
+                        (false, "fallback_safe NEVER recovers to enforce")
+                    }
                     Mode::Observe | Mode::Canary => {
                         if req.manual {
-                            (req.evidence.clean_windows_met, "fallback_safe→prev manual: clean_windows_met")
+                            (
+                                req.evidence.clean_windows_met,
+                                "fallback_safe→prev manual: clean_windows_met",
+                            )
                         } else {
                             let auto_target_ok = Mode::parse(&cfg.auto_recover_to)
                                 .map(|m| m == target)
@@ -228,10 +233,7 @@ impl ModeMachine {
             // enforce→canary|observe explicitly; symmetric manual downgrade
             // canary→observe is permitted — it is strictly MORE restrictive
             // and can never bypass a gate) -------------------------------
-            (Mode::Canary, Mode::Observe) => (
-                req.manual,
-                "canary→observe: MANUAL ONLY",
-            ),
+            (Mode::Canary, Mode::Observe) => (req.manual, "canary→observe: MANUAL ONLY"),
 
             // ---- everything else is illegal --------------------------------
             // observe→enforce, observe→fallback_safe handled above,

@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use hmcm_core::{
-    basis_ok, floor_match, AdapterClass, Certainty, EvidenceBundle, FsFlags, HARD_VETO_FLAGS,
-    ReviewLevel, SkipReason, Tier, Verdict, WorktreeState,
+    basis_ok, floor_match, AdapterClass, Certainty, EvidenceBundle, FsFlags, ReviewLevel,
+    SkipReason, Tier, Verdict, WorktreeState, HARD_VETO_FLAGS,
 };
 
 use crate::veto::{evaluate_vetoes, path_outside_admitted_roots, DecisionCtx};
@@ -144,9 +144,7 @@ fn hard_conditions(cand: &EvidenceBundle, ctx: &DecisionCtx, op_kind: &str) -> H
     // H6 — git state clean where applicable: no in-progress op (already a
     // worktree veto), no `.git` path component (floor also covers this —
     // defense in depth), dirty non-worktree repos do NOT block caches.
-    let has_git_component = canon
-        .components()
-        .any(|c| c.as_os_str() == ".git");
+    let has_git_component = canon.components().any(|c| c.as_os_str() == ".git");
     let git_in_progress = cand
         .git
         .as_ref()
@@ -163,9 +161,7 @@ fn hard_conditions(cand: &EvidenceBundle, ctx: &DecisionCtx, op_kind: &str) -> H
     let h8 = ctx.coverage.pids_denied == 0 || ctx.class.tolerates_degraded_coverage;
 
     // H9 — category not suspended by regret calibration.
-    let h9 = !ctx
-        .suspended_categories
-        .contains(cand.category.as_str());
+    let h9 = !ctx.suspended_categories.contains(cand.category.as_str());
 
     // H10 — volume headroom ≥ reserve after op estimate.
     let h10 = ctx
@@ -287,9 +283,7 @@ pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
             SkipReason::FloorMatch
         } else if protected_class {
             SkipReason::ProtectedClass
-        } else if non_dataless_hard.intersects(
-            FsFlags::SF_IMMUTABLE | FsFlags::UF_IMMUTABLE,
-        ) {
+        } else if non_dataless_hard.intersects(FsFlags::SF_IMMUTABLE | FsFlags::UF_IMMUTABLE) {
             SkipReason::ImmutableFlag
         } else if non_dataless_hard.intersects(FsFlags::SF_APPEND | FsFlags::UF_APPEND) {
             SkipReason::AppendFlag
@@ -308,7 +302,11 @@ pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
         let basis = if basis_ok(&basis) {
             basis
         } else {
-            format!("PROTECTED: {} is floor-matched ({}B), never auto-managed", canon.display(), cand.size_bytes)
+            format!(
+                "PROTECTED: {} is floor-matched ({}B), never auto-managed",
+                canon.display(),
+                cand.size_bytes
+            )
         };
         let mut v = vetoes.clone();
         if !v.contains(&reason) {
@@ -403,8 +401,8 @@ pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
     let cond_tree = a.descendant_audit_clean && a.descendant_audit_within_budget;
     // 4. execution_safety — concurrent_use excluded (native tool semantics
     //    via tool_native_prune OR tolerant class) AND coverage clean.
-    let cond_exec = (a.tool_native_prune || a.concurrent_use_tolerant)
-        && ctx.coverage.clean_for_safe();
+    let cond_exec =
+        (a.tool_native_prune || a.concurrent_use_tolerant) && ctx.coverage.clean_for_safe();
     // 5. policy_permission — guardian.yaml enables class; floor respected.
     let cond_policy = key
         .as_deref()
@@ -412,7 +410,10 @@ pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
         .unwrap_or(false)
         && !floor_hit;
 
-    let certainty_ok = matches!(a.certainty, Certainty::Definite | Certainty::PolicySufficient);
+    let certainty_ok = matches!(
+        a.certainty,
+        Certainty::Definite | Certainty::PolicySufficient
+    );
     let category_ok = !ctx.suspended_categories.contains(cand.category.as_str());
     let mode_ok = ctx.mode.allows_mutation();
     let hard = hard_conditions(cand, ctx, op_kind);
@@ -461,9 +462,8 @@ pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
         // quarantine_move_safe = filesystem_move_capable ∧
         // operationally_move_safe — PRECOMPUTED in ctx (needs statfs/fs).
         // Mode must also permit mutation; plan-referenced paths never move.
-        let quarantinable = ctx.quarantine_move_safe
-            && ctx.mode.allows_mutation()
-            && !ctx.plan_referenced;
+        let quarantinable =
+            ctx.quarantine_move_safe && ctx.mode.allows_mutation() && !ctx.plan_referenced;
         let basis = if quarantinable {
             format!(
                 "UNCERTAIN: {} identified ({}, {}B) but SAFE gates incomplete (vetoes={}, conds i{}/r{}/t{}/e{}/p{}) — quarantine_move_safe",
@@ -546,10 +546,10 @@ pub use crate::veto::ClassAssessment;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::veto::{ClassAssessment, PathProbe, StowawayScan, StaticPolicy};
+    use crate::veto::{ClassAssessment, PathProbe, StaticPolicy, StowawayScan};
     use hmcm_core::{
-        ArtifactCategory, Coverage, EvidenceBundle, FsIdentity, GitEvidence, Mode,
-        PathFingerprint, TccCoverage, Timestamp,
+        ArtifactCategory, Coverage, EvidenceBundle, FsIdentity, GitEvidence, Mode, PathFingerprint,
+        TccCoverage, Timestamp,
     };
     use std::collections::HashSet;
     use std::path::PathBuf;
@@ -881,7 +881,11 @@ mod tests {
         let mut x = ctx();
         x.mode = Mode::Canary;
         let v = decide(&safe_cand(), &x);
-        assert_eq!(v.tier, Tier::Safe, "canary allows mutation on allowlisted roots");
+        assert_eq!(
+            v.tier,
+            Tier::Safe,
+            "canary allows mutation on allowlisted roots"
+        );
     }
 
     #[test]
@@ -1051,5 +1055,4 @@ mod tests {
         assert!(!is_hard_veto(SkipReason::ModeObserve));
         assert!(!is_hard_veto(SkipReason::CategorySuspended));
     }
-
 }

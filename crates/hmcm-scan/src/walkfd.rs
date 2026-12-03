@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use hmcm_core::clock::Clock;
 use hmcm_core::error::HmcmError;
-use hmcm_core::traits::{BulkEntry, FsOps, Fd, SharedFd};
+use hmcm_core::traits::{BulkEntry, Fd, FsOps, SharedFd};
 use hmcm_core::types::{EntryKind, FsFlags, FsMeta};
 use serde::{Deserialize, Serialize};
 
@@ -147,17 +147,27 @@ impl Default for WalkConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum WalkEventKind {
     /// A budget cap fired. `path` = directory/context where first seen.
-    BudgetExhausted { budget: BudgetKind },
+    BudgetExhausted {
+        budget: BudgetKind,
+    },
     /// One directory hit `max_entries_per_dir` — its tail is unenumerated.
-    DirEntryCap { limit: usize },
+    DirEntryCap {
+        limit: usize,
+    },
     /// `open_dir_at` failed for a recorded dir entry (ELOOP race, EPERM,
     /// ENOTDIR, …). Subtree skipped; counted in `scan_errors`.
-    DirOpenFailed { error: String },
+    DirOpenFailed {
+        error: String,
+    },
     /// `bulk_entries` failed mid/post enumeration. Partial dir recorded.
-    DirEnumFailed { error: String },
+    DirEnumFailed {
+        error: String,
+    },
     /// Dir entry carries HARD_VETO_FLAGS — never descended (spec §7.3:
     /// "record FsMeta; continue — never open content").
-    HardVetoFlags { flags: FsFlags },
+    HardVetoFlags {
+        flags: FsFlags,
+    },
     /// Post-open `(dev, ino[, kind])` verification failed — possible fd
     /// escape / dirent swap. Subtree skipped; counted in `fd_escapes`.
     FdEscape {
@@ -167,18 +177,32 @@ pub enum WalkEventKind {
         found_ino: u64,
     },
     /// `stat_at` verification itself failed — fail closed, subtree skipped.
-    StatVerifyFailed { error: String },
+    StatVerifyFailed {
+        error: String,
+    },
     /// Entry's effective volume discriminator differs from its parent —
     /// a mount boundary inside the walked tree (spec §7.3: compare
     /// volume per subtree, not st_dev).
-    CrossVolume { dev: u64 },
+    CrossVolume {
+        dev: u64,
+    },
     /// An above-root ancestor directory (display context only) could not
     /// be enumerated — ancestor marker context degraded, walk continues.
-    AncestorEnumFailed { error: String },
+    AncestorEnumFailed {
+        error: String,
+    },
     /// Process-table or per-pid sweep failures (coverage accounting).
-    ProcListFailed { error: String },
-    ProcPathFailed { pid: u32, error: String },
-    ProcRegionFailed { pid: u32, error: String },
+    ProcListFailed {
+        error: String,
+    },
+    ProcPathFailed {
+        pid: u32,
+        error: String,
+    },
+    ProcRegionFailed {
+        pid: u32,
+        error: String,
+    },
 }
 
 /// One walk anomaly/budget event. `path` is the CANONICAL display path —
@@ -520,7 +544,11 @@ enum Task {
     /// Lazily open a recorded subdir relative to its parent fd, verify
     /// identity, then queue `Enumerate`. Lazy-open keeps live fds ≈
     /// depth (≤ fd_budget) even for pathologically wide directories.
-    OpenChild { parent: CountedFd, name: OsString, child: u32 },
+    OpenChild {
+        parent: CountedFd,
+        name: OsString,
+        child: u32,
+    },
 }
 
 /// Result of [`walk_tree`].
@@ -604,13 +632,13 @@ pub(crate) fn walk_tree(
     let mut notified_budgets: HashSet<BudgetKind> = HashSet::new();
     let mut cross_volume_seen: HashSet<u64> = HashSet::new();
 
-    let deadline = cfg
-        .time_budget
-        .map(|d| clock.mono_ms().saturating_add(d.as_millis().min(u64::MAX as u128) as u64));
+    let deadline = cfg.time_budget.map(|d| {
+        clock
+            .mono_ms()
+            .saturating_add(d.as_millis().min(u64::MAX as u128) as u64)
+    });
     // Lazy-open DFS holds ≤ depth+1 fds ⇒ effective depth respects fd_budget.
-    let eff_max_depth = cfg
-        .max_depth
-        .min(cfg.fd_budget.saturating_sub(1) as u32);
+    let eff_max_depth = cfg.max_depth.min(cfg.fd_budget.saturating_sub(1) as u32);
 
     // -- root entry (index 0) ------------------------------------------------
     let root_name = canon_root
@@ -658,7 +686,10 @@ pub(crate) fn walk_tree(
     let root_fd = CountedFd::wrap(fs.open_dir_pinned(canon_root)?, live.clone());
     stats.dirs_opened += 1;
     stats.fd_peak = stats.fd_peak.max(live.load(Ordering::SeqCst) as u32);
-    stack.push(Task::Enumerate { fd: root_fd, dir: 0 });
+    stack.push(Task::Enumerate {
+        fd: root_fd,
+        dir: 0,
+    });
 
     // Tree links are u32 indices — hard ceiling regardless of config.
     let entry_cap = cfg.max_entries_total.min(u32::MAX as u64 - 1);
@@ -728,7 +759,11 @@ pub(crate) fn walk_tree(
         stats.fd_peak = stats.fd_peak.max(live.load(Ordering::SeqCst) as u32);
 
         match task {
-            Task::OpenChild { parent, name, child } => {
+            Task::OpenChild {
+                parent,
+                name,
+                child,
+            } => {
                 let child_idx = child as usize;
                 let (canon, depth) = {
                     let e = &entries[child_idx];
@@ -745,12 +780,10 @@ pub(crate) fn walk_tree(
                         match fs.stat_at(Some(&*parent), &name) {
                             Ok(Some(meta)) => {
                                 let e = &entries[child_idx];
-                                let same_id =
-                                    meta.dev == e.dev && meta.ino == e.ino;
+                                let same_id = meta.dev == e.dev && meta.ino == e.ino;
                                 let same_kind = meta.kind == EntryKind::Dir;
-                                let still_clean = !meta.fs_flags.intersects(
-                                    hmcm_core::types::HARD_VETO_FLAGS,
-                                );
+                                let still_clean =
+                                    !meta.fs_flags.intersects(hmcm_core::types::HARD_VETO_FLAGS);
                                 if same_id && same_kind && still_clean {
                                     stack.push(Task::Enumerate { fd, dir: child });
                                 } else {
@@ -847,8 +880,7 @@ pub(crate) fn walk_tree(
                         interrupted = true;
                         break 'pages;
                     }
-                    let remaining_dir =
-                        cfg.max_entries_per_dir.saturating_sub(dir_recorded);
+                    let remaining_dir = cfg.max_entries_per_dir.saturating_sub(dir_recorded);
                     if remaining_dir == 0 {
                         emit(
                             events,
@@ -907,11 +939,7 @@ pub(crate) fn walk_tree(
                         }
                         // Global per-pass entry budget.
                         if stats.entries_seen >= entry_cap {
-                            set_stop!(
-                                BudgetKind::MaxEntriesTotal,
-                                &dir_canon,
-                                dir_depth
-                            );
+                            set_stop!(BudgetKind::MaxEntriesTotal, &dir_canon, dir_depth);
                             interrupted = true;
                             break 'pages;
                         }
@@ -919,22 +947,14 @@ pub(crate) fn walk_tree(
                         if stats.entries_seen & (STOP_CHECK_INTERVAL - 1) == 0 {
                             if let Some(d) = deadline {
                                 if clock.mono_ms() > d {
-                                    set_stop!(
-                                        BudgetKind::TimeBudget,
-                                        &dir_canon,
-                                        dir_depth
-                                    );
+                                    set_stop!(BudgetKind::TimeBudget, &dir_canon, dir_depth);
                                     interrupted = true;
                                     break 'pages;
                                 }
                             }
                             if let Some(c) = &cfg.cancel {
                                 if c.load(Ordering::Relaxed) {
-                                    set_stop!(
-                                        BudgetKind::Cancelled,
-                                        &dir_canon,
-                                        dir_depth
-                                    );
+                                    set_stop!(BudgetKind::Cancelled, &dir_canon, dir_depth);
                                     interrupted = true;
                                     break 'pages;
                                 }
@@ -988,29 +1008,17 @@ pub(crate) fn walk_tree(
                                 emit(
                                     events,
                                     stats,
-                                    WalkEventKind::HardVetoFlags {
-                                        flags: e.fs_flags,
-                                    },
+                                    WalkEventKind::HardVetoFlags { flags: e.fs_flags },
                                     &child_canon,
                                     child_depth,
                                 );
                             } else if child_depth > eff_max_depth {
                                 // Per-subtree skip — walk continues elsewhere.
                                 stats.budget_skipped_dirs += 1;
-                                note_budget!(
-                                    BudgetKind::MaxDepth,
-                                    &child_canon,
-                                    child_depth
-                                );
-                            } else if live.load(Ordering::SeqCst)
-                                >= cfg.fd_budget
-                            {
+                                note_budget!(BudgetKind::MaxDepth, &child_canon, child_depth);
+                            } else if live.load(Ordering::SeqCst) >= cfg.fd_budget {
                                 stats.budget_skipped_dirs += 1;
-                                note_budget!(
-                                    BudgetKind::FdBudget,
-                                    &child_canon,
-                                    child_depth
-                                );
+                                note_budget!(BudgetKind::FdBudget, &child_canon, child_depth);
                             } else {
                                 pending.push(Task::OpenChild {
                                     parent: fd.clone(),

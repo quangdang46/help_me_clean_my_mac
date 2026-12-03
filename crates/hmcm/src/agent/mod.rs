@@ -30,11 +30,11 @@ pub mod store;
 pub mod sweeper;
 
 pub use config::LeaseConfig;
-pub use manager::{
-    AcquireRequest, AcquireResult, HeartbeatOutcome, LeaseEntry, LeaseManager, SweepReport,
-};
 pub use ipc_handlers::{
     HandlerError, LeaseIpcHandlers, NoopScanSink, ScanHint, ScanHintSink, ScanScope,
+};
+pub use manager::{
+    AcquireRequest, AcquireResult, HeartbeatOutcome, LeaseEntry, LeaseManager, SweepReport,
 };
 pub use probe::{NoopProbe, ProbeResult, RegistryProbe};
 pub use store::{LeaseKey, LeaseStore, MemoryLeaseStore, PersistedLease};

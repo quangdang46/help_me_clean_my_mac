@@ -33,7 +33,9 @@ where
     match v {
         Repr::Int(n) => Ok(n),
         Repr::Str(s) => parse_byte_size(&s).ok_or_else(|| {
-            D::Error::custom(format!("invalid byte size: {s:?} (want e.g. 20GB, 512MB, 1024)"))
+            D::Error::custom(format!(
+                "invalid byte size: {s:?} (want e.g. 20GB, 512MB, 1024)"
+            ))
         }),
     }
 }
@@ -96,6 +98,11 @@ pub struct GuardianConfig {
     /// No parallel mechanism may exist elsewhere (P1.5).
     pub regret: RegretConfig,
     pub modes: ModeConfig,
+    /// `canary:` block — S52.3 explicit opt-in scope for `mode: canary`.
+    /// `roots` = allowlist of real-cache roots canary ops may touch;
+    /// EMPTY ⇒ canary scope matches nothing (fail-closed). Canary is a
+    /// production-rollout activity, NEVER a test activity.
+    pub canary: CanaryConfig,
     pub notify: NotifyConfig,
     pub self_monitor: SelfMonitorConfig,
 
@@ -358,6 +365,15 @@ pub struct ModeConfig {
     pub auto_recover_to: String,
 }
 
+/// `canary:` section — the ONLY roots `mode: canary` may mutate
+/// (spec §52.3). One item per line; templates expanded + canonicalized
+/// into `ResolvedPaths::canary_roots` at load.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CanaryConfig {
+    pub roots: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotifyConfig {
@@ -403,8 +419,12 @@ impl GuardianConfig {
     /// Parsed policy mode; `Err` on unrecognized value (validation also
     /// rejects it, so a loaded config always yields `Ok`).
     pub fn mode(&self) -> Result<hmcm_core::Mode, String> {
-        hmcm_core::Mode::parse(&self.mode)
-            .ok_or_else(|| format!("mode {:?} must be observe|canary|enforce|fallback_safe", self.mode))
+        hmcm_core::Mode::parse(&self.mode).ok_or_else(|| {
+            format!(
+                "mode {:?} must be observe|canary|enforce|fallback_safe",
+                self.mode
+            )
+        })
     }
 }
 
@@ -430,6 +450,7 @@ impl Default for GuardianConfig {
             review: ReviewConfig::default(),
             regret: RegretConfig::default(),
             modes: ModeConfig::default(),
+            canary: CanaryConfig::default(),
             notify: NotifyConfig::default(),
             self_monitor: SelfMonitorConfig::default(),
             policy: PolicyMetaConfig::default(),

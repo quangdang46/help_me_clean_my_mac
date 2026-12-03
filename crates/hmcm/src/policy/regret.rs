@@ -149,7 +149,11 @@ pub struct CellKey {
 }
 
 impl CellKey {
-    pub fn new(tier: impl Into<String>, skip_class: impl Into<String>, artifact_class: impl Into<String>) -> Self {
+    pub fn new(
+        tier: impl Into<String>,
+        skip_class: impl Into<String>,
+        artifact_class: impl Into<String>,
+    ) -> Self {
         CellKey {
             tier: tier.into(),
             skip_class: skip_class.into(),
@@ -258,11 +262,14 @@ impl RegretTracker {
         op_id: impl Into<String>,
         at: Timestamp,
     ) {
-        self.events.entry(cell.clone()).or_default().push(CellEvent {
-            at,
-            outcome,
-            op_id: op_id.into(),
-        });
+        self.events
+            .entry(cell.clone())
+            .or_default()
+            .push(CellEvent {
+                at,
+                outcome,
+                op_id: op_id.into(),
+            });
     }
 
     /// Trailing-window counts for a cell at `now`.
@@ -294,12 +301,7 @@ impl RegretTracker {
     /// P(true regret rate > `alpha_threshold` | data) for a cell.
     /// posterior = Beta(1+regrets, 1+cleans); P(rate>α) = 1 − I_α(a,b)
     ///            = I_{1−α}(b,a)   [beta symmetry — exact, no approx].
-    pub fn prob_rate_exceeds_alpha(
-        &self,
-        cleans: u64,
-        regrets: u64,
-        alpha_threshold: f64,
-    ) -> f64 {
+    pub fn prob_rate_exceeds_alpha(&self, cleans: u64, regrets: u64, alpha_threshold: f64) -> f64 {
         // Beta(α_post, β_post) with α_post = 1+regrets ("successes"=regrets
         // for the rate-of-regret distribution), β_post = 1+cleans.
         let a = 1.0 + regrets as f64;

@@ -1,13 +1,15 @@
 //! Testkit self-tests — prove the fakes behave like the real PAL surface
 //! well enough for downstream crates' suites (bead gyn acceptance).
 
-use hmcm_core::traits::{Fd, FsOps, NotifyOps, OpenFlags, ProcOps, RenameFlags, UnlinkFlags, VolumeOps};
+use hmcm_core::traits::{
+    Fd, FsOps, NotifyOps, OpenFlags, ProcOps, RenameFlags, UnlinkFlags, VolumeOps,
+};
 use hmcm_core::types::{EntryKind, FsFlags, HARD_VETO_FLAGS};
 use hmcm_testkit::fakeclock::ManualClock;
 use hmcm_testkit::fakefs::{FailPoint, FakeFs};
 use hmcm_testkit::mockgit::GitFixture;
-use hmcm_testkit::mocks::MockProcOps;
 use hmcm_testkit::mockreview::{MockReviewOutcome, MockReviewer};
+use hmcm_testkit::mocks::MockProcOps;
 use hmcm_testkit::mocks::{MockPal, MockVolumeOps};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,8 @@ fn fs_with_tree() -> FakeFs {
     fs.insert_dir("/root/sub");
     fs.insert_file("/root/sub/c.log", b"log");
     fs.insert_symlink("/root/link", "/root/sub");
-    fs.insert_hardlink("/root/a.txt", "/root/a-hard.txt").unwrap();
+    fs.insert_hardlink("/root/a.txt", "/root/a-hard.txt")
+        .unwrap();
     fs
 }
 
@@ -30,7 +33,10 @@ fn fakefs_bulk_entries_and_stat() {
     let fs = fs_with_tree();
     let dir = fs.open_dir_pinned(Path::new("/root")).unwrap();
     let entries = fs.bulk_entries(&*dir, 100).unwrap();
-    let names: Vec<_> = entries.iter().map(|e| e.name.to_string_lossy().to_string()).collect();
+    let names: Vec<_> = entries
+        .iter()
+        .map(|e| e.name.to_string_lossy().to_string())
+        .collect();
     assert!(names.contains(&"a.txt".to_string()));
     assert!(names.contains(&"link".to_string()));
     assert!(names.contains(&"sub".to_string()));
@@ -42,7 +48,10 @@ fn fakefs_bulk_entries_and_stat() {
     let meta = fs.stat_path(Path::new("/root/a.txt")).unwrap().unwrap();
     assert_eq!(meta.logical_data_bytes, 5);
     // hardlink shares file_id, nlink=2
-    let hard = fs.stat_path(Path::new("/root/a-hard.txt")).unwrap().unwrap();
+    let hard = fs
+        .stat_path(Path::new("/root/a-hard.txt"))
+        .unwrap()
+        .unwrap();
     assert_eq!(hard.file_id, meta.file_id);
     assert_eq!(hard.nlink, 2);
 }
@@ -54,14 +63,20 @@ fn fakefs_nofollow_any_rejects_symlink_components() {
     let r = fs.open_file_at(
         None,
         Path::new("/root/link/c.log"),
-        OpenFlags { nofollow_any: true, ..OpenFlags::READ_FILE },
+        OpenFlags {
+            nofollow_any: true,
+            ..OpenFlags::READ_FILE
+        },
     );
     assert!(r.is_err());
     // without flag → allowed (lexical resolve in the fake)
     let ok = fs.open_file_at(
         None,
         Path::new("/root/link/c.log"),
-        OpenFlags { nofollow_any: false, ..OpenFlags::READ_FILE },
+        OpenFlags {
+            nofollow_any: false,
+            ..OpenFlags::READ_FILE
+        },
     );
     assert!(ok.is_ok());
 }
@@ -71,19 +86,48 @@ fn fakefs_unlink_and_rename_excl() {
     let fs = fs_with_tree();
     let root = fs.open_dir_pinned(Path::new("/root")).unwrap();
     // rename file into subdir
-    fs.rename_atx(&*root, OsStr::new("a.txt"), &*root, OsStr::new("sub/a-moved.txt"),
-        RenameFlags::NO_REPLACE_ANY).unwrap();
-    assert!(fs.stat_path(Path::new("/root/sub/a-moved.txt")).unwrap().is_some());
+    fs.rename_atx(
+        &*root,
+        OsStr::new("a.txt"),
+        &*root,
+        OsStr::new("sub/a-moved.txt"),
+        RenameFlags::NO_REPLACE_ANY,
+    )
+    .unwrap();
+    assert!(fs
+        .stat_path(Path::new("/root/sub/a-moved.txt"))
+        .unwrap()
+        .is_some());
     assert!(fs.stat_path(Path::new("/root/a.txt")).unwrap().is_none());
     // EXCL refuses overwrite
-    let r = fs.rename_atx(&*root, OsStr::new("b.bin"), &*root, OsStr::new("sub/a-moved.txt"),
-        RenameFlags::NO_REPLACE_ANY);
+    let r = fs.rename_atx(
+        &*root,
+        OsStr::new("b.bin"),
+        &*root,
+        OsStr::new("sub/a-moved.txt"),
+        RenameFlags::NO_REPLACE_ANY,
+    );
     assert!(r.is_err());
     // unlink file
-    fs.unlink_at(&*root, OsStr::new("b.bin"), UnlinkFlags { removedir: false, nofollow_any: true }).unwrap();
+    fs.unlink_at(
+        &*root,
+        OsStr::new("b.bin"),
+        UnlinkFlags {
+            removedir: false,
+            nofollow_any: true,
+        },
+    )
+    .unwrap();
     assert!(fs.stat_path(Path::new("/root/b.bin")).unwrap().is_none());
     // non-empty dir unlink refused
-    let r = fs.unlink_at(&*root, OsStr::new("sub"), UnlinkFlags { removedir: true, nofollow_any: true });
+    let r = fs.unlink_at(
+        &*root,
+        OsStr::new("sub"),
+        UnlinkFlags {
+            removedir: true,
+            nofollow_any: true,
+        },
+    );
     assert!(r.is_err());
 }
 
@@ -131,12 +175,24 @@ fn manual_clock_ttl_determinism() {
 fn mockproc_eperm_injection_and_coverage() {
     let proc = MockProcOps::new()
         .with_process(hmcm_core::ProcInfo {
-            pid: 1, ppid: 0, uid: 0, comm: "launchd".into(),
-            start_time_ns: 0, boot_uuid: None, denied: false, zombie: false,
+            pid: 1,
+            ppid: 0,
+            uid: 0,
+            comm: "launchd".into(),
+            start_time_ns: 0,
+            boot_uuid: None,
+            denied: false,
+            zombie: false,
         })
         .with_process(hmcm_core::ProcInfo {
-            pid: 2, ppid: 1, uid: 501, comm: "myagent".into(),
-            start_time_ns: 0, boot_uuid: None, denied: false, zombie: false,
+            pid: 2,
+            ppid: 1,
+            uid: 501,
+            comm: "myagent".into(),
+            start_time_ns: 0,
+            boot_uuid: None,
+            denied: false,
+            zombie: false,
         })
         .deny(1);
     let procs = proc.list_processes().unwrap();
@@ -150,7 +206,8 @@ fn mockproc_eperm_injection_and_coverage() {
 #[test]
 fn mockgit_real_repo_and_worktree() {
     let fx = GitFixture::new().unwrap();
-    fx.commit_file("src/main.rs", "fn main() {}", "add main").unwrap();
+    fx.commit_file("src/main.rs", "fn main() {}", "add main")
+        .unwrap();
     let wt = fx.add_worktree("wt-feature", Some("feature-x")).unwrap();
     assert!(wt.exists());
     let list = fx.worktree_list().unwrap();
@@ -161,7 +218,10 @@ fn mockgit_real_repo_and_worktree() {
 #[test]
 fn mockreview_outcomes() {
     let mut r = MockReviewer::new("r1")
-        .then(MockReviewOutcome::Approve { confidence: 0.9, reasons: "ok".into() })
+        .then(MockReviewOutcome::Approve {
+            confidence: 0.9,
+            reasons: "ok".into(),
+        })
         .then(MockReviewOutcome::Garbage("not json".into()));
     assert!(matches!(r.next(), MockReviewOutcome::Approve { .. }));
     assert!(matches!(r.next(), MockReviewOutcome::Garbage(_)));

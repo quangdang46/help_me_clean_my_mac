@@ -33,7 +33,9 @@ impl MockReviewer {
         MockReviewer {
             name: name.into(),
             script: VecDeque::new(),
-            default: MockReviewOutcome::Abstain { reason: "no script".into() },
+            default: MockReviewOutcome::Abstain {
+                reason: "no script".into(),
+            },
         }
     }
     pub fn then(mut self, outcome: MockReviewOutcome) -> Self {
@@ -41,7 +43,9 @@ impl MockReviewer {
         self
     }
     pub fn next(&mut self) -> MockReviewOutcome {
-        self.script.pop_front().unwrap_or_else(|| self.default.clone())
+        self.script
+            .pop_front()
+            .unwrap_or_else(|| self.default.clone())
     }
 }
 

@@ -115,13 +115,15 @@ impl LeaseStore for StoreLeaseStore {
             .lease_load_all()
             .map_err(|e| e.to_string())?
             .iter()
-            .filter_map(|row| match serde_json::from_str::<PersistedLease>(&row.payload) {
-                Ok(rec) => Some(Ok(rec)),
-                Err(e) => {
-                    tracing::error!(lease_id = %row.lease_id, "corrupt lease payload: {e}");
-                    None
-                }
-            })
+            .filter_map(
+                |row| match serde_json::from_str::<PersistedLease>(&row.payload) {
+                    Ok(rec) => Some(Ok(rec)),
+                    Err(e) => {
+                        tracing::error!(lease_id = %row.lease_id, "corrupt lease payload: {e}");
+                        None
+                    }
+                },
+            )
             .collect()
     }
 

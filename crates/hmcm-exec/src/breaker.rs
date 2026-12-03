@@ -156,7 +156,9 @@ impl CircuitBreaker {
         self.kinds
             .iter()
             .filter(|(_, s)| {
-                s.open_until_mono_ms.map(|u| now < u || s.probe_in_flight).unwrap_or(false)
+                s.open_until_mono_ms
+                    .map(|u| now < u || s.probe_in_flight)
+                    .unwrap_or(false)
             })
             .map(|(k, _)| k.clone())
             .collect()

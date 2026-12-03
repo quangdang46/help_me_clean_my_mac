@@ -143,7 +143,13 @@ pub fn payload_agent(payload: &Value) -> Option<String> {
 pub fn payload_session_id(payload: &Value) -> String {
     payload_str(
         payload,
-        &["session_id", "sessionId", "session", "conversation_id", "conversationId"],
+        &[
+            "session_id",
+            "sessionId",
+            "session",
+            "conversation_id",
+            "conversationId",
+        ],
     )
     .unwrap_or("unknown")
     .to_string()
@@ -449,20 +455,47 @@ mod tests {
 
     #[test]
     fn normalize_event_variants() {
-        assert_eq!(normalize_event("SessionStart"), Some(HookEvent::SessionStart));
-        assert_eq!(normalize_event("session_start"), Some(HookEvent::SessionStart));
-        assert_eq!(normalize_event("sessionstart"), Some(HookEvent::SessionStart));
+        assert_eq!(
+            normalize_event("SessionStart"),
+            Some(HookEvent::SessionStart)
+        );
+        assert_eq!(
+            normalize_event("session_start"),
+            Some(HookEvent::SessionStart)
+        );
+        assert_eq!(
+            normalize_event("sessionstart"),
+            Some(HookEvent::SessionStart)
+        );
         assert_eq!(normalize_event("Session End"), Some(HookEvent::SessionEnd));
-        assert_eq!(normalize_event("post_tool_use"), Some(HookEvent::PostToolUse));
+        assert_eq!(
+            normalize_event("post_tool_use"),
+            Some(HookEvent::PostToolUse)
+        );
         assert_eq!(normalize_event("PostToolUse"), Some(HookEvent::PostToolUse));
-        assert_eq!(normalize_event("UserPromptSubmit"), Some(HookEvent::UserPromptSubmit));
-        assert_eq!(normalize_event("user_prompt_submit"), Some(HookEvent::UserPromptSubmit));
+        assert_eq!(
+            normalize_event("UserPromptSubmit"),
+            Some(HookEvent::UserPromptSubmit)
+        );
+        assert_eq!(
+            normalize_event("user_prompt_submit"),
+            Some(HookEvent::UserPromptSubmit)
+        );
         assert_eq!(normalize_event("Stop"), Some(HookEvent::Stop));
         assert_eq!(normalize_event("stop"), Some(HookEvent::Stop));
-        assert_eq!(normalize_event("WorktreeCreate"), Some(HookEvent::WorktreeCreate));
-        assert_eq!(normalize_event("worktree_remove"), Some(HookEvent::WorktreeRemove));
+        assert_eq!(
+            normalize_event("WorktreeCreate"),
+            Some(HookEvent::WorktreeCreate)
+        );
+        assert_eq!(
+            normalize_event("worktree_remove"),
+            Some(HookEvent::WorktreeRemove)
+        );
         assert_eq!(normalize_event("PreCompact"), Some(HookEvent::PreCompact));
-        assert_eq!(normalize_event("post-compact"), Some(HookEvent::PostCompact));
+        assert_eq!(
+            normalize_event("post-compact"),
+            Some(HookEvent::PostCompact)
+        );
         assert_eq!(normalize_event("bogus"), None);
         assert_eq!(normalize_event(""), None);
         assert_eq!(normalize_event("PostToolUseFailure"), None);
@@ -487,16 +520,16 @@ mod tests {
         );
         // payload DEVIN_PROJECT_DIR field
         let p = json!({"DEVIN_PROJECT_DIR": "/payload/devin"});
-        assert_eq!(
-            resolve_cwd(&p, None, pwd),
-            PathBuf::from("/payload/devin")
-        );
+        assert_eq!(resolve_cwd(&p, None, pwd), PathBuf::from("/payload/devin"));
         // $PWD of hook process last
         let p = json!({});
         assert_eq!(resolve_cwd(&p, None, pwd), pwd);
         // empty strings do not short-circuit the chain
         let p = json!({"cwd": ""});
-        assert_eq!(resolve_cwd(&p, Some("/env/devin"), pwd), PathBuf::from("/env/devin"));
+        assert_eq!(
+            resolve_cwd(&p, Some("/env/devin"), pwd),
+            PathBuf::from("/env/devin")
+        );
     }
 
     #[test]
@@ -573,7 +606,13 @@ mod tests {
             assert_eq!(p.calls[0].args["path"], json!(wt));
         }
         // no worktree hint → falls back to cwd
-        let p = plan("claude", HookEvent::WorktreeCreate, "s", Path::new("/repo"), None);
+        let p = plan(
+            "claude",
+            HookEvent::WorktreeCreate,
+            "s",
+            Path::new("/repo"),
+            None,
+        );
         assert_eq!(p.calls[0].args["path"], json!("/repo"));
     }
 
@@ -638,7 +677,9 @@ mod tests {
         let sock = dir.path().join("hmcm.sock");
         let listener = ipc::bind_socket(&sock).unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let rec = Recorder { calls: calls.clone() };
+        let rec = Recorder {
+            calls: calls.clone(),
+        };
         let events = EventBus::new();
         let handle = tokio::spawn(ipc::serve_forever(listener, Arc::new(rec), events));
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -648,7 +689,8 @@ mod tests {
     #[tokio::test]
     async fn session_start_emits_scan_and_acquire_over_ipc() {
         let (_dir, sock, calls, srv) = fake_daemon().await;
-        let payload = br#"{"hook_event_name":"SessionStart","session_id":"s-1","cwd":"/work/repo"}"#;
+        let payload =
+            br#"{"hook_event_name":"SessionStart","session_id":"s-1","cwd":"/work/repo"}"#;
         let code = run_with_bytes(Some("claude"), None, &sock, payload).await;
         assert_eq!(code, EXIT_OK);
         srv.abort();
@@ -679,13 +721,25 @@ mod tests {
         let (_dir, sock, calls, srv) = fake_daemon().await;
         // PostToolUse → heartbeat
         let p1 = br#"{"hook_event_name":"PostToolUse","session_id":"s","cwd":"/w"}"#;
-        assert_eq!(run_with_bytes(Some("claude"), None, &sock, p1).await, EXIT_OK);
+        assert_eq!(
+            run_with_bytes(Some("claude"), None, &sock, p1).await,
+            EXIT_OK
+        );
         // unknown event → no IPC at all
         let p2 = br#"{"hook_event_name":"SomethingNew","session_id":"s","cwd":"/w"}"#;
-        assert_eq!(run_with_bytes(Some("claude"), None, &sock, p2).await, EXIT_OK);
+        assert_eq!(
+            run_with_bytes(Some("claude"), None, &sock, p2).await,
+            EXIT_OK
+        );
         // malformed stdin → no IPC, exit 0
-        assert_eq!(run_with_bytes(Some("claude"), None, &sock, b"{bad").await, EXIT_OK);
-        assert_eq!(run_with_bytes(Some("claude"), None, &sock, b"").await, EXIT_OK);
+        assert_eq!(
+            run_with_bytes(Some("claude"), None, &sock, b"{bad").await,
+            EXIT_OK
+        );
+        assert_eq!(
+            run_with_bytes(Some("claude"), None, &sock, b"").await,
+            EXIT_OK
+        );
         srv.abort();
         let got = calls.lock().unwrap();
         assert_eq!(got.len(), 1);
@@ -711,7 +765,10 @@ mod tests {
         let (_dir, sock, calls, srv) = fake_daemon().await;
         // no cwd in payload → resolve_cwd uses process cwd (test process cwd)
         let payload = br#"{"hook_event_name":"SessionEnd","session_id":"s"}"#;
-        assert_eq!(run_with_bytes(Some("claude"), None, &sock, payload).await, EXIT_OK);
+        assert_eq!(
+            run_with_bytes(Some("claude"), None, &sock, payload).await,
+            EXIT_OK
+        );
         srv.abort();
         let got = calls.lock().unwrap();
         assert_eq!(got.len(), 1);
@@ -759,7 +816,10 @@ mod tests {
         assert_eq!(code, EXIT_OK);
         // IPC_TIMEOUT=1.5s; generous upper bound proves boundedness.
         assert!(elapsed < Duration::from_millis(2400), "took {elapsed:?}");
-        assert!(elapsed >= IPC_TIMEOUT, "timeout path not exercised: {elapsed:?}");
+        assert!(
+            elapsed >= IPC_TIMEOUT,
+            "timeout path not exercised: {elapsed:?}"
+        );
     }
 
     #[test]

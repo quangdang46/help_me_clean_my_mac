@@ -131,9 +131,7 @@ fn probe(root: &Path, quiet: bool) -> TccStatus {
     // SAFETY: plain syscall wrapper; fd closed on all paths below.
     let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
     if fd < 0 {
-        let errno = std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(0);
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         // EPERM/EACCES at vnode level → definitely not authorized.
         return status_from_errno(errno);
     }
@@ -153,9 +151,7 @@ fn probe(root: &Path, quiet: bool) -> TccStatus {
             // check without enumerating large trees.
             match it.next() {
                 Some(Ok(_)) | None => TccStatus::Authorized,
-                Some(Err(e)) => status_from_errno(
-                    e.raw_os_error().unwrap_or(0),
-                ),
+                Some(Err(e)) => status_from_errno(e.raw_os_error().unwrap_or(0)),
             }
         }
         Err(e) => status_from_errno(e.raw_os_error().unwrap_or(0)),
@@ -165,7 +161,10 @@ fn probe(root: &Path, quiet: bool) -> TccStatus {
 /// Probe a batch of protected roots; returns per-root status.
 /// Quiet variant never prompts — suitable for scan-adjacent checks.
 pub fn tcc_probe_many_quiet(roots: &[PathBuf]) -> Vec<(PathBuf, TccStatus)> {
-    roots.iter().map(|r| (r.clone(), tcc_probe_quiet(r))).collect()
+    roots
+        .iter()
+        .map(|r| (r.clone(), tcc_probe_quiet(r)))
+        .collect()
 }
 
 /// Full probe over roots — doctor context only (may prompt).

@@ -193,9 +193,7 @@ fn format_iso8601_utc(ms: i64) -> String {
     let hh = sod / 3600;
     let mm = (sod % 3600) / 60;
     let ss = sod % 60;
-    format!(
-        "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z"
-    )
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
 }
 
 /// One named metric value (number or string blob serialized as-is).
@@ -243,8 +241,8 @@ pub struct BoundCheck {
 
 impl BoundCheck {
     pub fn check(name: &str, actual: f64, min: Option<f64>, max: Option<f64>) -> Self {
-        let passed = min.map(|m| actual >= m).unwrap_or(true)
-            && max.map(|m| actual <= m).unwrap_or(true);
+        let passed =
+            min.map(|m| actual >= m).unwrap_or(true) && max.map(|m| actual <= m).unwrap_or(true);
         BoundCheck {
             name: name.into(),
             actual,
@@ -492,8 +490,7 @@ pub fn build_synthetic_tree(
     // (keeps depth ~log_fanout(N)); rest are small files, every 23rd a
     // symlink (walker records, never follows). VecDeque — frontier can
     // reach tens of thousands of dirs at 1M entries.
-    let mut pending_dirs: std::collections::VecDeque<PathBuf> =
-        vec![root.to_path_buf()].into();
+    let mut pending_dirs: std::collections::VecDeque<PathBuf> = vec![root.to_path_buf()].into();
     let mut created = 0u64;
     let mut idx = 0u64;
     while created < target_entries {

@@ -110,9 +110,7 @@ impl SessionPoller for ProcCwdPoller {
         let cwds = match self.source.cwds() {
             Ok(c) => c,
             Err(e) => {
-                report
-                    .warnings
-                    .push(format!("proc cwd sweep failed: {e}"));
+                report.warnings.push(format!("proc cwd sweep failed: {e}"));
                 return report;
             }
         };
@@ -205,9 +203,9 @@ mod tests {
 
     #[test]
     fn source_error_degrades_to_warning() {
-        let p = ProcCwdPoller::new(Arc::new(FakeSource(Mutex::new(Err(
-            PollError::new("EPERM"),
-        )))));
+        let p = ProcCwdPoller::new(Arc::new(FakeSource(Mutex::new(Err(PollError::new(
+            "EPERM",
+        ))))));
         let r = p.poll();
         assert!(r.sessions.is_empty());
         assert!(!r.warnings.is_empty());
@@ -215,9 +213,9 @@ mod tests {
 
     #[test]
     fn empty_comm_skipped() {
-        let mut p = ProcCwdPoller::new(Arc::new(FakeSource(Mutex::new(Ok(vec![
-            cwd(5, "   ", "/z"),
-        ])))));
+        let mut p = ProcCwdPoller::new(Arc::new(FakeSource(Mutex::new(Ok(vec![cwd(
+            5, "   ", "/z",
+        )])))));
         p.exclude_pids = vec![];
         assert!(p.poll().sessions.is_empty());
     }

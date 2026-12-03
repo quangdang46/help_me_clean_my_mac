@@ -196,9 +196,7 @@ impl MonitorState {
         }
 
         // ---- FDs >80% of budget → halve walker concurrency.
-        if s.fd_budget > 0
-            && (s.fd_used as f64) > (s.fd_budget as f64) * FD_BUDGET_FRACTION
-        {
+        if s.fd_budget > 0 && (s.fd_used as f64) > (s.fd_budget as f64) * FD_BUDGET_FRACTION {
             actions.push(MonitorAction::HalveWalkerConcurrency);
             level = level.max(DegradationLevel::Throttled);
         }
@@ -319,7 +317,12 @@ pub fn sample_fd_count() -> Option<u64> {
 /// `(mono_ms, cpu_ms)` and calls this. `cpu_ms` is total process CPU time.
 /// Returns percent over the elapsed window (0..=100 per core; we report
 /// the raw value — threshold compares against 50).
-pub fn cpu_pct_between(prev_mono_ms: u64, prev_cpu_ms: u64, now_mono_ms: u64, now_cpu_ms: u64) -> f64 {
+pub fn cpu_pct_between(
+    prev_mono_ms: u64,
+    prev_cpu_ms: u64,
+    now_mono_ms: u64,
+    now_cpu_ms: u64,
+) -> f64 {
     let dmono = now_mono_ms.saturating_sub(prev_mono_ms);
     let dcpu = now_cpu_ms.saturating_sub(prev_cpu_ms);
     if dmono == 0 {
@@ -338,9 +341,8 @@ pub fn process_cpu_ms() -> Option<u64> {
         return None;
     }
     let ru = unsafe { ru.assume_init() };
-    let to_ms = |tv: libc::timeval| -> u64 {
-        (tv.tv_sec as u64) * 1000 + (tv.tv_usec as u64) / 1000
-    };
+    let to_ms =
+        |tv: libc::timeval| -> u64 { (tv.tv_sec as u64) * 1000 + (tv.tv_usec as u64) / 1000 };
     Some(to_ms(ru.ru_utime) + to_ms(ru.ru_stime))
 }
 
@@ -382,7 +384,10 @@ mod tests {
         let mut s = base_sample();
         s.rss_bytes = RSS_WARN_BYTES;
         let (a, _l) = st.evaluate(&s);
-        assert!(!a.contains(&MonitorAction::Warn), "768MB exactly is not >768MB");
+        assert!(
+            !a.contains(&MonitorAction::Warn),
+            "768MB exactly is not >768MB"
+        );
         s.rss_bytes = RSS_WARN_BYTES + 1;
         let (a, l) = st.evaluate(&s);
         assert!(a.contains(&MonitorAction::Warn));

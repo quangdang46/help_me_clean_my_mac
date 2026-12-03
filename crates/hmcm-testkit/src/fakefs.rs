@@ -88,7 +88,8 @@ impl FakeNode {
         self.logical_data_bytes.unwrap_or(self.data.len() as u64)
     }
     fn allfork_size(&self) -> u64 {
-        self.logical_allfork_bytes.unwrap_or_else(|| self.logical_size())
+        self.logical_allfork_bytes
+            .unwrap_or_else(|| self.logical_size())
     }
     fn to_meta(&self, name: OsString) -> FsMeta {
         FsMeta {
@@ -97,7 +98,9 @@ impl FakeNode {
             logical_data_bytes: self.logical_size(),
             logical_allfork_bytes: self.allfork_size(),
             allocated_bytes: self.allocated_bytes.max(self.logical_size()),
-            private_bytes_est: self.clone_refcnt.map(|c| self.logical_size() / c.max(1) as u64),
+            private_bytes_est: self
+                .clone_refcnt
+                .map(|c| self.logical_size() / c.max(1) as u64),
             fs_flags: self.fs_flags,
             ext_flags: self.ext_flags,
             clone_id: self.clone_id,
@@ -226,7 +229,15 @@ impl FakeFs {
         let mut g = self.lock();
         let id = g.next_fd;
         g.next_fd += 1;
-        g.fds.insert(id, FakeFdState { path: path.clone(), is_dir, writable, unlinked: false });
+        g.fds.insert(
+            id,
+            FakeFdState {
+                path: path.clone(),
+                is_dir,
+                writable,
+                unlinked: false,
+            },
+        );
         Arc::new(FakeFdObj { id, path })
     }
 
@@ -264,9 +275,16 @@ impl FakeFs {
 
     /// Hardlink: new path pointing at SAME inode/file_id as `existing`.
     /// nlink on the shared identity is incremented.
-    pub fn insert_hardlink(&self, existing: impl AsRef<Path>, link: impl AsRef<Path>) -> Result<u64, HmcmError> {
+    pub fn insert_hardlink(
+        &self,
+        existing: impl AsRef<Path>,
+        link: impl AsRef<Path>,
+    ) -> Result<u64, HmcmError> {
         let mut g = self.lock();
-        let src = g.nodes.get(existing.as_ref()).cloned()
+        let src = g
+            .nodes
+            .get(existing.as_ref())
+            .cloned()
             .ok_or_else(|| HmcmError::NotFound(existing.as_ref().display().to_string()))?;
         if src.kind == EntryKind::Dir {
             return Err(HmcmError::InvalidInput("hardlink to dir".into()));
@@ -435,10 +453,21 @@ impl FsOps for FakeFs {
                 g.calls.push(format!("open_dir_pinned:{}", p.display()));
                 let id = g.next_fd;
                 g.next_fd += 1;
-                g.fds.insert(id, FakeFdState { path: p.clone(), is_dir: true, writable: false, unlinked: false });
+                g.fds.insert(
+                    id,
+                    FakeFdState {
+                        path: p.clone(),
+                        is_dir: true,
+                        writable: false,
+                        unlinked: false,
+                    },
+                );
                 Ok(Arc::new(FakeFdObj { id, path: p }))
             }
-            Some(_) => Err(HmcmError::InvalidInput(format!("not a dir: {}", p.display()))),
+            Some(_) => Err(HmcmError::InvalidInput(format!(
+                "not a dir: {}",
+                p.display()
+            ))),
             None => Err(HmcmError::NotFound(p.display().to_string())),
         }
     }
@@ -496,9 +525,13 @@ impl FsOps for FakeFs {
                         let mut seen = false;
                         for c in resolved.components() {
                             np.push(c.as_os_str());
-                            if np == cur && g.nodes.get(&np).map(|n| n.kind) == Some(EntryKind::Symlink) {
+                            if np == cur
+                                && g.nodes.get(&np).map(|n| n.kind) == Some(EntryKind::Symlink)
+                            {
                                 np.pop();
-                                if t.is_absolute() { np = PathBuf::new(); }
+                                if t.is_absolute() {
+                                    np = PathBuf::new();
+                                }
                                 np.push(&t);
                                 seen = true;
                             }
@@ -527,12 +560,15 @@ impl FsOps for FakeFs {
                 }
                 let id = g.next_fd;
                 g.next_fd += 1;
-                g.fds.insert(id, FakeFdState {
-                    path: p.clone(),
-                    is_dir,
-                    writable: flags.write,
-                    unlinked: false,
-                });
+                g.fds.insert(
+                    id,
+                    FakeFdState {
+                        path: p.clone(),
+                        is_dir,
+                        writable: flags.write,
+                        unlinked: false,
+                    },
+                );
                 g.calls.push(format!("open_file_at:{}", p.display()));
                 Ok(Arc::new(FakeFdObj { id, path: p }))
             }
@@ -547,7 +583,15 @@ impl FsOps for FakeFs {
                     ensure_implicit_parents(&mut g, &p);
                     let id = g.next_fd;
                     g.next_fd += 1;
-                    g.fds.insert(id, FakeFdState { path: p.clone(), is_dir: false, writable: true, unlinked: false });
+                    g.fds.insert(
+                        id,
+                        FakeFdState {
+                            path: p.clone(),
+                            is_dir: false,
+                            writable: true,
+                            unlinked: false,
+                        },
+                    );
                     return Ok(Arc::new(FakeFdObj { id, path: p }));
                 }
                 Err(HmcmError::NotFound(p.display().to_string()))
@@ -566,7 +610,11 @@ impl FsOps for FakeFs {
                 out.push(n.to_bulk(name));
             }
         }
-        g.calls.push(format!("bulk_entries:{}({})", dir_path.display(), out.len()));
+        g.calls.push(format!(
+            "bulk_entries:{}({})",
+            dir_path.display(),
+            out.len()
+        ));
         Ok(out)
     }
 
@@ -631,7 +679,10 @@ impl FsOps for FakeFs {
             return Err(HmcmError::NotFound(src.display().to_string()));
         }
         if flags.excl && g.nodes.contains_key(&dst) {
-            return Err(HmcmError::InvalidInput(format!("EEXIST: {}", dst.display())));
+            return Err(HmcmError::InvalidInput(format!(
+                "EEXIST: {}",
+                dst.display()
+            )));
         }
         let node = g.nodes.remove(&src).unwrap();
         g.nodes.insert(dst.clone(), node);
@@ -641,7 +692,8 @@ impl FsOps for FakeFs {
                 fd.path = dst.clone();
             }
         }
-        g.calls.push(format!("rename_atx:{}->{}", src.display(), dst.display()));
+        g.calls
+            .push(format!("rename_atx:{}->{}", src.display(), dst.display()));
         Ok(())
     }
 
@@ -657,7 +709,10 @@ impl FsOps for FakeFs {
         self.check_fail(&mut g, FailPoint::Write)?;
         // resolve via fd table to honor unlinked fds
         let fd_id = file.raw() as u64;
-        let path = g.fds.get(&fd_id).map(|f| f.path.clone())
+        let path = g
+            .fds
+            .get(&fd_id)
+            .map(|f| f.path.clone())
             .unwrap_or_else(|| file.path().to_path_buf());
         let Some(n) = g.nodes.get_mut(&path) else {
             return Err(HmcmError::NotFound(path.display().to_string()));
@@ -672,7 +727,10 @@ impl FsOps for FakeFs {
         let mut g = self.lock();
         self.check_fail(&mut g, FailPoint::Read)?;
         let fd_id = file.raw() as u64;
-        let path = g.fds.get(&fd_id).map(|f| f.path.clone())
+        let path = g
+            .fds
+            .get(&fd_id)
+            .map(|f| f.path.clone())
             .unwrap_or_else(|| file.path().to_path_buf());
         let Some(n) = g.nodes.get(&path) else {
             return Err(HmcmError::NotFound(path.display().to_string()));
@@ -689,7 +747,9 @@ impl FsOps for FakeFs {
         if let Some(n) = g.nodes.get(&p) {
             if n.kind == EntryKind::Symlink {
                 if let Some(t) = &n.link_target {
-                    return Ok(canonicalize_lexical(&p.parent().unwrap_or(Path::new("/")).join(t)));
+                    return Ok(canonicalize_lexical(
+                        &p.parent().unwrap_or(Path::new("/")).join(t),
+                    ));
                 }
             }
         }

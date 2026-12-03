@@ -58,21 +58,23 @@ use serde_json::{json, Map, Value};
 
 use hmcm_core::clock::SharedClock;
 use hmcm_core::traits::{FsEvent, FsOps, Pal, ProcOps, ProcPathRef, VolumeOps};
+use hmcm_core::verdict::ProcRelation as VerdictProcRelation;
 use hmcm_core::volume::Trigger;
 use hmcm_core::{
-    Certainty, CleanOp, Coverage, DeletionUnit, EntryKind, EvidenceBundle, Lease, LeaseKind,
-    Mode, PartialPolicy, Plan, PlanItem, PressureLevel, SkippedItem, TccCoverage,
+    Certainty, CleanOp, Coverage, DeletionUnit, EntryKind, EvidenceBundle, Lease, LeaseKind, Mode,
+    PartialPolicy, Plan, PlanItem, PressureLevel, SkippedItem, TccCoverage,
 };
-use hmcm_core::verdict::ProcRelation as VerdictProcRelation;
 use hmcm_exec::{
     never_cancel, ExecEngine, ExecLimits, ExecRequest, ExecWorker, L4Hooks, NoQuarantine,
     OpExecContext, SharedCancel, VolumeView,
 };
 use hmcm_scan::adapters::AdapterSet;
-use hmcm_scan::classify::{self, AuditEntry, AuditReport, Classifier, ClassOutcome, Provenance};
+use hmcm_scan::classify::{self, AuditEntry, AuditReport, ClassOutcome, Classifier, Provenance};
 use hmcm_scan::decide::decide;
-use hmcm_scan::evidence::{assemble_evidence, bundle_to_json, to_ledger_candidate, EvidenceInputs, ESTIMATE_NOTE};
-use hmcm_scan::forecast::{ForecasterPool, ForecastConfig, HeadroomSample};
+use hmcm_scan::evidence::{
+    assemble_evidence, bundle_to_json, to_ledger_candidate, EvidenceInputs, ESTIMATE_NOTE,
+};
+use hmcm_scan::forecast::{ForecastConfig, ForecasterPool, HeadroomSample};
 use hmcm_scan::pressure::PressureConfig as ScanPressureConfig;
 use hmcm_scan::stowaway::{self, StowawayConfig};
 use hmcm_scan::veto::{ClassAssessment, DecisionCtx, PathProbe, PolicyView, StowawayScan};
@@ -80,14 +82,13 @@ use hmcm_scan::walker::{scan_root, ProcSweep};
 use hmcm_scan::walkfd::WalkConfig;
 use hmcm_store::recover::{has_blocking_recovery, reconcile_journal, FsProbe, JournalRecovery};
 
-use hmcm::agent::store::StoreLeaseStore;
-use hmcm::agent::{
-    LeaseConfig as AgentLeaseConfig, LeaseIpcHandlers, LeaseManager, ScanHint,
-    ScanHintSink,
-};
 use crate::ipc::{self, codes, CommandHandler, EventBus, IpcError, Request};
 use crate::monitor::{self, DegradationLevel, MonitorSample, MonitorState};
 use crate::notify_dispatch::{Category, NotifyDispatcher};
+use hmcm::agent::store::StoreLeaseStore;
+use hmcm::agent::{
+    LeaseConfig as AgentLeaseConfig, LeaseIpcHandlers, LeaseManager, ScanHint, ScanHintSink,
+};
 use hmcm::policy::schema::GuardianConfig;
 use hmcm::policy::{self, Policy};
 use hmcm::scheduler::{
@@ -197,11 +198,7 @@ impl L4Hooks for DaemonL4Hooks {
     }
 
     fn policy_recheck(&self, op: &CleanOp) -> Result<(), hmcm_core::SkipReason> {
-        let view = self
-            .shared
-            .lock()
-            .ok()
-            .map(|s| s.policy.policy_view());
+        let view = self.shared.lock().ok().map(|s| s.policy.policy_view());
         match view {
             Some(v) if v.op_allowed(op.kind_name()) => Ok(()),
             _ => Err(hmcm_core::SkipReason::PolicyChanged),
@@ -360,7 +357,9 @@ impl QuarantineSvc {
         ) -> Result<Vec<String>, IpcError> {
             let mapped = stmt
                 .query_map(params, |r| r.get::<_, String>(0))
-                .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}")))?;
+                .map_err(|e| {
+                    IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}"))
+                })?;
             let mut out = Vec::new();
             for r in mapped {
                 if let Ok(v) = r {
@@ -378,10 +377,10 @@ impl QuarantineSvc {
             collect_rows(&mut stmt, &[&st])?
         } else {
             let mut stmt = conn
-                .prepare(
-                    "SELECT entry_json FROM quarantine_entries ORDER BY quarantined_at DESC",
-                )
-                .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}")))?;
+                .prepare("SELECT entry_json FROM quarantine_entries ORDER BY quarantined_at DESC")
+                .map_err(|e| {
+                    IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}"))
+                })?;
             collect_rows(&mut stmt, &[])?
         };
         let mut out = Vec::with_capacity(rows.len());
@@ -398,7 +397,10 @@ impl QuarantineSvc {
         hmcm_quarantine::index::get_entry(db.conn(), id)
             .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine get: {e}")))?
             .ok_or_else(|| {
-                IpcError::protocol(codes::E_NOTFOUND, format!("quarantine entry {id} not found"))
+                IpcError::protocol(
+                    codes::E_NOTFOUND,
+                    format!("quarantine entry {id} not found"),
+                )
             })
     }
 
@@ -473,7 +475,10 @@ impl QuarantineSvc {
         )
         .map_err(|e| IpcError::protocol(e.code(), e.to_string()))?;
         Ok(match outcome {
-            hmcm_quarantine::purge::PurgeOutcome::Purged { entries_deleted, bytes } => json!({
+            hmcm_quarantine::purge::PurgeOutcome::Purged {
+                entries_deleted,
+                bytes,
+            } => json!({
                 "entry_id": id, "result": "purged",
                 "entries_deleted": entries_deleted, "bytes": bytes,
             }),
@@ -499,7 +504,9 @@ struct LeaseCheckSnapshot {
 impl hmcm_quarantine::purge::LeaseCheck for LeaseCheckSnapshot {
     fn lease_active(&self, _entry_id: &str, path: &Path) -> bool {
         let canon = hmcm::agent::manager::canon_path(path);
-        self.paths.iter().any(|lp| canon == *lp || canon.starts_with(lp))
+        self.paths
+            .iter()
+            .any(|lp| canon == *lp || canon.starts_with(lp))
     }
 }
 
@@ -622,13 +629,8 @@ impl Daemon {
         //    intents against live fs state; report into daemon_started.
         //    GAP: auto-resolution writes are NOT performed — classification
         //    is reported; ambiguous states alert only.
-        let recovery = reconcile_journal(
-            store.journal_path(),
-            &PalFsProbe {
-                fs: pal.fs.clone(),
-            },
-        )
-        .ok();
+        let recovery =
+            reconcile_journal(store.journal_path(), &PalFsProbe { fs: pal.fs.clone() }).ok();
 
         // 6. Notify dispatcher (store-backed ledger + throttle file).
         let notify = Arc::new(NotifyDispatcher::production(store.clone()));
@@ -803,17 +805,18 @@ impl Daemon {
             m.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
             m.insert("socket".into(), json!(daemon.sock));
             m.insert("mode".into(), json!(s.policy.mode().as_str()));
-            m.insert(
-                "policy_source".into(),
-                json!(format!("{:?}", boot.source)),
-            );
+            m.insert("policy_source".into(), json!(format!("{:?}", boot.source)));
             m.insert("policy_version".into(), json!(s.policy.policy_version()));
             m.insert("adapters".into(), json!(daemon.adapters.documents.len()));
             m.insert(
                 "recovery_report".into(),
                 serde_json::to_value(&s.recovery).unwrap_or(Value::Null),
             );
-            if s.recovery.as_ref().map(has_blocking_recovery).unwrap_or(false) {
+            if s.recovery
+                .as_ref()
+                .map(has_blocking_recovery)
+                .unwrap_or(false)
+            {
                 m.insert("recovery_blocking".into(), json!(true));
             }
             let _ = store.ledger_append("daemon_started", m, true);
@@ -874,15 +877,10 @@ impl Daemon {
         tracing::info!(socket = %daemon.sock.display(), "hmcm daemon listening");
 
         // 17. Serve until shutdown.
-        let server = ipc::serve(
-            listener,
-            Arc::new(dispatcher),
-            daemon.events.clone(),
-            {
-                let n = daemon.shutdown.clone();
-                async move { n.notified().await }
-            },
-        );
+        let server = ipc::serve(listener, Arc::new(dispatcher), daemon.events.clone(), {
+            let n = daemon.shutdown.clone();
+            async move { n.notified().await }
+        });
         let _ = server.await;
         sched_handle.abort();
         sweeper.abort();
@@ -1119,10 +1117,7 @@ impl Daemon {
             journal_fsync_p99_ms: 0.0, // GAP: p99 not instrumented yet
             disk_queue_depth: 0.0,     // GAP: no iostat source wired
             exec_consec_failures: 0,   // GAP: fed by exec results — counter pending
-            journal_fault: matches!(
-                self.store.health(),
-                hmcm_store::LedgerHealth::Failed
-            ),
+            journal_fault: matches!(self.store.health(), hmcm_store::LedgerHealth::Failed),
         };
         let (actions, level) = {
             let mut s = self.shared.lock().unwrap();
@@ -1193,11 +1188,10 @@ impl Daemon {
     fn enter_fallback_safe(&self, trigger: policy::FallbackTrigger, note: &str) {
         let transitioned = {
             let mut s = self.shared.lock().unwrap();
-            let t = s.policy.mode_machine.enter_fallback_safe(
-                trigger,
-                self.clock.wall(),
-                note,
-            );
+            let t = s
+                .policy
+                .mode_machine
+                .enter_fallback_safe(trigger, self.clock.wall(), note);
             (t.from, t.to)
         };
         let _ = self.store.ledger_append(
@@ -1213,11 +1207,8 @@ impl Daemon {
             },
             true,
         );
-        self.notify.dispatch(
-            Category::ModeChange,
-            "hmcm: mode → fallback_safe",
-            note,
-        );
+        self.notify
+            .dispatch(Category::ModeChange, "hmcm: mode → fallback_safe", note);
     }
 
     // -- scan pipeline -------------------------------------------------------
@@ -1313,12 +1304,10 @@ impl Daemon {
                             .collect();
                         let n = rows.len() as u64;
                         let _ = store.sweep_replace(root, rows);
-                        report["rows"] =
-                            json!(report["rows"].as_u64().unwrap_or(0) + n);
+                        report["rows"] = json!(report["rows"].as_u64().unwrap_or(0) + n);
                     }
                     Err(e) => {
-                        report["errors"] =
-                            json!(report["errors"].as_u64().unwrap_or(0) + 1);
+                        report["errors"] = json!(report["errors"].as_u64().unwrap_or(0) + 1);
                         tracing::warn!("sweep {} failed: {e}", root.display());
                     }
                 }
@@ -1352,22 +1341,17 @@ impl Daemon {
         let pressure = pressure_level_from_snapshot(&shared);
         let _ = tokio::task::spawn_blocking(move || {
             // Snapshot active lease paths once — no mutex held across fs.
-            let lease_snap = leases
-                .lock()
-                .ok()
-                .map(|m| {
-                    LeaseCheckSnapshot {
-                        paths: m
-                            .all_entries()
-                            .into_iter()
-                            .filter(|e| {
-                                e.state != hmcm_core::LeaseState::Released
-                                    && e.state != hmcm_core::LeaseState::Expired
-                            })
-                            .map(|e| e.lease.path)
-                            .collect(),
-                    }
-                });
+            let lease_snap = leases.lock().ok().map(|m| LeaseCheckSnapshot {
+                paths: m
+                    .all_entries()
+                    .into_iter()
+                    .filter(|e| {
+                        e.state != hmcm_core::LeaseState::Released
+                            && e.state != hmcm_core::LeaseState::Expired
+                    })
+                    .map(|e| e.lease.path)
+                    .collect(),
+            });
             let view = shared.lock().ok().map(|s| s.policy.policy_view());
             let pol_check = view.map(|v| PolicyCheckAdapter { view: v });
 
@@ -1386,8 +1370,12 @@ impl Daemon {
                 let bytes = e.get("bytes").and_then(Value::as_u64).unwrap_or(0);
                 match qsvc.purge(
                     id,
-                    lease_snap.as_ref().map(|l| l as &dyn hmcm_quarantine::purge::LeaseCheck),
-                    pol_check.as_ref().map(|p| p as &dyn hmcm_quarantine::purge::PolicyCheck),
+                    lease_snap
+                        .as_ref()
+                        .map(|l| l as &dyn hmcm_quarantine::purge::LeaseCheck),
+                    pol_check
+                        .as_ref()
+                        .map(|p| p as &dyn hmcm_quarantine::purge::PolicyCheck),
                     pressure,
                 ) {
                     Ok(v) => {
@@ -1429,11 +1417,9 @@ impl Daemon {
         let exec = self.exec.lock().unwrap().take();
         if let Some(w) = exec {
             let timeout = self.cfg.shutdown_timeout;
-            let _ = tokio::time::timeout(
-                timeout,
-                tokio::task::spawn_blocking(move || w.shutdown()),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || w.shutdown()))
+                    .await;
         }
         // Flush ledger + join store worker.
         self.store.shutdown();
@@ -1542,11 +1528,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // Re-read drop flag: dirty.take() above consumed it — capture BEFORE
     // take next cycle. Simplification: read current flag state (take()
     // cleared it; the flag ALSO feeds sweep_due which already ran).
-    coverage.fsevents_dropped = ctx
-        .shared
-        .lock()
-        .map(|s| s.dirty.dropped)
-        .unwrap_or(false);
+    coverage.fsevents_dropped = ctx.shared.lock().map(|s| s.dirty.dropped).unwrap_or(false);
 
     // Dedupe proc refs across roots (the proc sweep is system-wide and
     // identical per scan_root call) and hard-cap — `open_files_intersect`
@@ -1635,9 +1617,8 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 .walk
                 .newest_file_mtime
                 .map(|t| collected_at.days_since(t).max(0.0));
-            let mut classification = classifier.classify(
-                &cand.classify_input(&ctx.home, "macos", age_days, None),
-            );
+            let mut classification =
+                classifier.classify(&cand.classify_input(&ctx.home, "macos", age_days, None));
             if classification.requires_descendant_audit() {
                 // GAP: bounded std::fs audit (no fd-relative subtree API
                 // exported yet); fs_flags unavailable → empty.
@@ -1647,9 +1628,12 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                     &ctx.home,
                     guardian.classify.descendant_audit_max_entries.max(1),
                 );
-                classification = classifier.classify(
-                    &cand.classify_input(&ctx.home, "macos", age_days, Some(report)),
-                );
+                classification = classifier.classify(&cand.classify_input(
+                    &ctx.home,
+                    "macos",
+                    age_days,
+                    Some(report),
+                ));
             }
 
             // ---- stowaway scan (sacred markers inside the tree) ---------
@@ -1659,7 +1643,9 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             let stowaway = if classification.outcome == ClassOutcome::Candidate
                 && cand.walk.kind == EntryKind::Dir
             {
-                let prov = |e: &AuditEntry| audit_provenance(e, &cand.walk.canonical, &classifier, &ctx.home);
+                let prov = |e: &AuditEntry| {
+                    audit_provenance(e, &cand.walk.canonical, &classifier, &ctx.home)
+                };
                 match stowaway::stowaway_scan(
                     ctx.fs.as_ref(),
                     &cand.walk.canonical,
@@ -1722,7 +1708,9 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                         hmcm_core::traits::ProcRelation::Executable => {
                             VerdictProcRelation::ExecutableInside
                         }
-                        hmcm_core::traits::ProcRelation::Region => VerdictProcRelation::RegionInside,
+                        hmcm_core::traits::ProcRelation::Region => {
+                            VerdictProcRelation::RegionInside
+                        }
                     },
                 })
                 .collect();
@@ -1794,8 +1782,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                         fingerprint: fp,
                         deletion_unit: DeletionUnit::WholeTree,
                         partial_policy: PartialPolicy::AbortAll,
-                        max_entries: guardian.scan.max_entries_per_dir.min(u32::MAX as u64)
-                            as u32,
+                        max_entries: guardian.scan.max_entries_per_dir.min(u32::MAX as u64) as u32,
                         expected_min_bytes: 0,
                     };
                     plan_items.push(PlanItem {
@@ -1838,7 +1825,10 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         s.cycles.accept(ctx.cycle_id)
     };
     if !accepted {
-        return Err(format!("cycle {} superseded — result discarded", ctx.cycle_id));
+        return Err(format!(
+            "cycle {} superseded — result discarded",
+            ctx.cycle_id
+        ));
     }
 
     // ---- build + store plan ---------------------------------------------
@@ -1882,7 +1872,12 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             cycle_id: ctx.cycle_id,
             candidate_id: cid.clone(),
             tier: verdict.tier,
-            action: if verdict.safe_eligible { "plan" } else { "skip" }.into(),
+            action: if verdict.safe_eligible {
+                "plan"
+            } else {
+                "skip"
+            }
+            .into(),
             op_kind: None,
             policy_version: policy_version.clone(),
             mode: mode.as_str().into(),
@@ -1923,9 +1918,10 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             s.plan_referenced = p
                 .items
                 .iter()
-                .filter_map(|i| i.op.primary_path().map(|p| {
-                    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
-                }))
+                .filter_map(|i| {
+                    i.op.primary_path()
+                        .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+                })
                 .collect();
         }
         // refresh open-file cache stamp + bound
@@ -2125,9 +2121,7 @@ fn agent_lease_config(g: &GuardianConfig) -> AgentLeaseConfig {
 fn tcc_probe_roots(roots: &[PathBuf]) -> (Option<bool>, Vec<PathBuf>) {
     let mut denied = Vec::new();
     for r in roots {
-        if hmcm_macos::tcc::tcc_probe_quiet(r)
-            == hmcm_macos::tcc::TccStatus::Denied
-        {
+        if hmcm_macos::tcc::tcc_probe_quiet(r) == hmcm_macos::tcc::TccStatus::Denied {
             denied.push(r.clone());
         }
     }
@@ -2296,8 +2290,16 @@ impl CommandHandler for DaemonDispatcher {
         match req.cmd.as_str() {
             "status" => Ok(self.status()),
             "doctor" => {
-                let deep = req.args.get("deep").and_then(Value::as_bool).unwrap_or(false)
-                    || req.args.get("fix").and_then(Value::as_bool).unwrap_or(false);
+                let deep = req
+                    .args
+                    .get("deep")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || req
+                        .args
+                        .get("fix")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                 let mut report = crate::doctor::collect(deep);
                 if deep {
                     report.checks.extend(crate::doctor::collect_deep_extras());
@@ -2355,7 +2357,9 @@ impl CommandHandler for DaemonDispatcher {
             "policy_set_mode" => self.policy_set_mode(req),
             "shutdown" => {
                 self.daemon.shutdown.notify_one();
-                Ok(json!({"draining": true, "timeout_secs": self.daemon.cfg.shutdown_timeout.as_secs()}))
+                Ok(
+                    json!({"draining": true, "timeout_secs": self.daemon.cfg.shutdown_timeout.as_secs()}),
+                )
             }
             _ => Err(IpcError::protocol(
                 codes::HMCMM_4001,
@@ -2370,19 +2374,23 @@ impl DaemonDispatcher {
 
     fn scan_now(&self, req: &Request) -> Result<Value, IpcError> {
         let d = &self.daemon;
-        let roots: Option<Vec<PathBuf>> = req
-            .args
-            .get("roots")
-            .and_then(Value::as_array)
-            .map(|a| {
+        let roots: Option<Vec<PathBuf>> =
+            req.args.get("roots").and_then(Value::as_array).map(|a| {
                 a.iter()
                     .filter_map(|v| v.as_str().map(PathBuf::from))
                     .collect()
             });
-        let full = req.args.get("full").and_then(Value::as_bool).unwrap_or(false);
+        let full = req
+            .args
+            .get("full")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         {
             let mut s = d.shared.lock().unwrap();
-            if !s.scheduler.request_manual_scan(d.cfg.queue_capacity.min(64)) {
+            if !s
+                .scheduler
+                .request_manual_scan(d.cfg.queue_capacity.min(64))
+            {
                 s.backpressure_events += 1;
                 return Err(IpcError::protocol(codes::E_BUSY, "scan queue full"));
             }
@@ -2417,13 +2425,10 @@ impl DaemonDispatcher {
                 .cloned();
             match p {
                 Some(p) => {
-                    let j = serde_json::to_value(&p)
-                        .map_err(|e| IpcError::Frame(e.to_string()))?;
+                    let j = serde_json::to_value(&p).map_err(|e| IpcError::Frame(e.to_string()))?;
                     (j, Some(p))
                 }
-                None => {
-                    return Err(IpcError::protocol(codes::E_NOTFOUND, "no pending plan"))
-                }
+                None => return Err(IpcError::protocol(codes::E_NOTFOUND, "no pending plan")),
             }
         };
         if !approve_safe {
@@ -2535,14 +2540,26 @@ impl DaemonDispatcher {
     }
 
     fn approve(&self, req: &Request) -> Result<Value, IpcError> {
-        let plan_id = req.args.get("plan_id").and_then(Value::as_str).unwrap_or("");
+        let plan_id = req
+            .args
+            .get("plan_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let only: HashSet<String> = req
             .args
             .get("only")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
-        let dry_run = req.args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let dry_run = req
+            .args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let plan = {
             let s = self.daemon.shared.lock().unwrap();
@@ -2583,7 +2600,9 @@ impl DaemonDispatcher {
             if scheduler::exec_admitted(mode, item.op.kind_name(), view.as_ref()) {
                 admitted += 1;
             } else {
-                denied.push(json!({"candidate_id": item.candidate_id, "reason": "policy/mode denied"}));
+                denied.push(
+                    json!({"candidate_id": item.candidate_id, "reason": "policy/mode denied"}),
+                );
             }
         }
         if dry_run {
@@ -2603,7 +2622,11 @@ impl DaemonDispatcher {
     }
 
     fn reject(&self, req: &Request) -> Result<Value, IpcError> {
-        let plan_id = req.args.get("plan_id").and_then(Value::as_str).unwrap_or("");
+        let plan_id = req
+            .args
+            .get("plan_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let mut s = self.daemon.shared.lock().unwrap();
         if !s.plans.iter().any(|p| p.plan_id == plan_id) {
             return Err(IpcError::protocol(codes::E_NOTFOUND, "plan not found"));
@@ -2626,7 +2649,10 @@ impl DaemonDispatcher {
                 s.cancels.remove(op_id);
                 Ok(json!({"op_id": op_id, "cancelled": true}))
             }
-            None => Err(IpcError::protocol(codes::E_NOTFOUND, "no in-flight op with that id")),
+            None => Err(IpcError::protocol(
+                codes::E_NOTFOUND,
+                "no in-flight op with that id",
+            )),
         }
     }
 
@@ -2697,21 +2723,37 @@ impl DaemonDispatcher {
                 }));
             }
         }
-        Err(IpcError::protocol(codes::E_NOTFOUND, "op/candidate not found"))
+        Err(IpcError::protocol(
+            codes::E_NOTFOUND,
+            "op/candidate not found",
+        ))
     }
 
     fn pause(&self, req: &Request) -> Result<Value, IpcError> {
-        let scope_s = req.args.get("scope").and_then(Value::as_str).unwrap_or("all");
+        let scope_s = req
+            .args
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("all");
         let secs = req.args.get("secs").and_then(Value::as_u64).unwrap_or(3600);
         let scope = PauseScope::parse(scope_s)
             .ok_or_else(|| IpcError::protocol(codes::E_ARG, "scope must be exec|scan|all"))?;
         let now = self.daemon.clock.mono_ms();
-        self.daemon.shared.lock().unwrap().pause.pause(scope, secs, now);
+        self.daemon
+            .shared
+            .lock()
+            .unwrap()
+            .pause
+            .pause(scope, secs, now);
         Ok(json!({"scope": scope_s, "paused_for_secs": secs}))
     }
 
     fn resume(&self, req: &Request) -> Result<Value, IpcError> {
-        let scope_s = req.args.get("scope").and_then(Value::as_str).unwrap_or("all");
+        let scope_s = req
+            .args
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("all");
         let scope = PauseScope::parse(scope_s)
             .ok_or_else(|| IpcError::protocol(codes::E_ARG, "scope must be exec|scan|all"))?;
         self.daemon.shared.lock().unwrap().pause.resume(scope);
@@ -2827,7 +2869,11 @@ impl DaemonDispatcher {
 
     fn quarantine_list(&self, req: &Request) -> Result<Value, IpcError> {
         let state = req.args.get("state").and_then(Value::as_str);
-        let stats = req.args.get("stats").and_then(Value::as_bool).unwrap_or(false);
+        let stats = req
+            .args
+            .get("stats")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let entries = self.daemon.qsvc.list(state)?;
         if stats {
             let mut by_state: HashMap<String, u64> = HashMap::new();
@@ -2850,7 +2896,10 @@ impl DaemonDispatcher {
             .map(|s| s.policy.mode())
             .unwrap_or(Mode::Observe);
         if !scheduler::mode_allows(mode, Capability::QuarantineRestore) {
-            return Err(IpcError::protocol(codes::E_MODE, "mode does not permit restore"));
+            return Err(IpcError::protocol(
+                codes::E_MODE,
+                "mode does not permit restore",
+            ));
         }
         let id = req
             .args
@@ -2875,7 +2924,10 @@ impl DaemonDispatcher {
             .map(|s| s.policy.mode())
             .unwrap_or(Mode::Observe);
         if !scheduler::mode_allows(mode, Capability::Purge) {
-            return Err(IpcError::protocol(codes::E_MODE, "mode does not permit purge"));
+            return Err(IpcError::protocol(
+                codes::E_MODE,
+                "mode does not permit purge",
+            ));
         }
         let id = req
             .args
@@ -2888,27 +2940,25 @@ impl DaemonDispatcher {
         }
         let d = &self.daemon;
         // Snapshot lease paths (no mutex across fs work).
-        let lease_snap = d
-            .leases
-            .lock()
-            .ok()
-            .map(|m| LeaseCheckSnapshot {
-                paths: m
-                    .all_entries()
-                    .into_iter()
-                    .filter(|e| {
-                        e.state != hmcm_core::LeaseState::Released
-                            && e.state != hmcm_core::LeaseState::Expired
-                    })
-                    .map(|e| e.lease.path)
-                    .collect(),
-            });
+        let lease_snap = d.leases.lock().ok().map(|m| LeaseCheckSnapshot {
+            paths: m
+                .all_entries()
+                .into_iter()
+                .filter(|e| {
+                    e.state != hmcm_core::LeaseState::Released
+                        && e.state != hmcm_core::LeaseState::Expired
+                })
+                .map(|e| e.lease.path)
+                .collect(),
+        });
         let view = d.shared.lock().unwrap().policy.policy_view();
         let pol_check = PolicyCheckAdapter { view };
         let pressure = pressure_level_from_snapshot(&d.shared);
         d.qsvc.purge(
             id,
-            lease_snap.as_ref().map(|l| l as &dyn hmcm_quarantine::purge::LeaseCheck),
+            lease_snap
+                .as_ref()
+                .map(|l| l as &dyn hmcm_quarantine::purge::LeaseCheck),
             Some(&pol_check),
             pressure,
         )
@@ -2958,8 +3008,16 @@ impl DaemonDispatcher {
     }
 
     fn lease_release(&self, req: &Request) -> Result<Value, IpcError> {
-        let path = req.args.get("path").and_then(Value::as_str).map(PathBuf::from);
-        let owner = req.args.get("owner").and_then(Value::as_str).unwrap_or("cli");
+        let path = req
+            .args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let owner = req
+            .args
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("cli");
         let session_id = req.args.get("session_id").and_then(Value::as_str);
         let mut mgr = self.daemon.leases.lock().unwrap();
         let n = mgr.release(owner, session_id, path.as_deref());
@@ -2967,8 +3025,16 @@ impl DaemonDispatcher {
     }
 
     fn lease_heartbeat(&self, req: &Request) -> Result<Value, IpcError> {
-        let path = req.args.get("path").and_then(Value::as_str).map(PathBuf::from);
-        let owner = req.args.get("owner").and_then(Value::as_str).unwrap_or("cli");
+        let path = req
+            .args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let owner = req
+            .args
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("cli");
         let session_id = req.args.get("session_id").and_then(Value::as_str);
         let mut mgr = self.daemon.leases.lock().unwrap();
         let outcomes = mgr.heartbeat(owner, session_id, path.as_deref());
@@ -2979,7 +3045,11 @@ impl DaemonDispatcher {
 
     fn lease_list(&self, req: &Request) -> Result<Value, IpcError> {
         let mgr = self.daemon.leases.lock().unwrap();
-        let path_filter = req.args.get("path").and_then(Value::as_str).map(PathBuf::from);
+        let path_filter = req
+            .args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
         let session_filter = req.args.get("session_id").and_then(Value::as_str);
         let entries: Vec<Value> = mgr
             .all_entries()
@@ -3037,7 +3107,12 @@ impl DaemonDispatcher {
     }
 
     fn ledger_tail(&self, req: &Request) -> Result<Value, IpcError> {
-        let n = req.args.get("n").and_then(Value::as_u64).unwrap_or(50).min(1000);
+        let n = req
+            .args
+            .get("n")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .min(1000);
         let ledger_dir = self.daemon.store.ledger_dir().clone();
         let mut segs: Vec<PathBuf> = std::fs::read_dir(&ledger_dir)
             .map(|rd| {
@@ -3094,7 +3169,12 @@ impl DaemonDispatcher {
     }
 
     fn journal_tail(&self, req: &Request) -> Result<Value, IpcError> {
-        let n = req.args.get("n").and_then(Value::as_u64).unwrap_or(50).min(1000);
+        let n = req
+            .args
+            .get("n")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .min(1000);
         let path = self.daemon.store.journal_path().clone();
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let mut lines: Vec<Value> = text

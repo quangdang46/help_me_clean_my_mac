@@ -38,14 +38,14 @@ use hmcm_core::EvidenceBundle;
 use hmcm_scan::adapters::{builtin_adapters, load_adapters};
 use hmcm_scan::classify::{
     audit_tree, AdapterAction, AdapterRule, AgentAdapter, AgentPathRule, AuditEntry, AuditStatus,
-    CertaintyHint, ClassOutcome, ClassifyInput, ClassifyStep, Classifier, Provenance,
+    CertaintyHint, ClassOutcome, Classifier, ClassifyInput, ClassifyStep, Provenance,
 };
 use hmcm_scan::decide::decide;
 use hmcm_scan::forecast::{ForecastConfig, HeadroomSample, SimpleForecaster};
 use hmcm_scan::pressure::{PressureConfig, PressureTracker};
 use hmcm_scan::quarantine::{
-    evaluate_move_safety, filesystem_move_capable, operationally_move_safe,
-    quarantine_move_safe, FsFacts, OpsFacts,
+    evaluate_move_safety, filesystem_move_capable, operationally_move_safe, quarantine_move_safe,
+    FsFacts, OpsFacts,
 };
 use hmcm_scan::veto::{ClassAssessment, DecisionCtx, PathProbe, StaticPolicy, StowawayScan};
 
@@ -188,7 +188,10 @@ fn classifier_matrix_all_steps() {
     assert_eq!(c.step, ClassifyStep::Adapter);
     assert_eq!(c.adapter_class, Some(AdapterClass::Regenerable));
     assert!(c.deterministic);
-    assert!(c.tree_audit_required, "delete_tree requires descendant audit");
+    assert!(
+        c.tree_audit_required,
+        "delete_tree requires descendant audit"
+    );
     // deterministic + audit not yet run → ceiling UNCERTAIN until audit Clean
     assert_eq!(c.suggested_tier(), Tier::Uncertain);
 
@@ -318,7 +321,9 @@ fn classifier_audit_status_matrix() {
         |_| Provenance::ToolOutput,
     );
     assert_eq!(r.status, AuditStatus::VetoFlagInside);
-    assert!(r.veto_reasons.contains(&hmcm_core::SkipReason::DatalessFile));
+    assert!(r
+        .veto_reasons
+        .contains(&hmcm_core::SkipReason::DatalessFile));
 
     let r = audit_tree(
         vec![entries(FsFlags::empty(), Provenance::Unrecognized)],
@@ -407,26 +412,55 @@ fn coverage_tier_ceiling_matrix() {
     // Iterate single-defect and combined EPERM mixes.
     let cases: Vec<(&str, Box<dyn Fn(&mut Coverage)>)> = vec![
         ("clean", Box::new(|_| {})),
-        ("pids_denied=1", Box::new(|c: &mut Coverage| c.pids_denied = 1)),
-        ("pids_denied=624", Box::new(|c: &mut Coverage| c.pids_denied = 624)),
-        ("fsevents_dropped", Box::new(|c: &mut Coverage| c.fsevents_dropped = true)),
-        ("fd_sweep_incomplete", Box::new(|c: &mut Coverage| c.fd_sweep_completed = false)),
+        (
+            "pids_denied=1",
+            Box::new(|c: &mut Coverage| c.pids_denied = 1),
+        ),
+        (
+            "pids_denied=624",
+            Box::new(|c: &mut Coverage| c.pids_denied = 624),
+        ),
+        (
+            "fsevents_dropped",
+            Box::new(|c: &mut Coverage| c.fsevents_dropped = true),
+        ),
+        (
+            "fd_sweep_incomplete",
+            Box::new(|c: &mut Coverage| c.fd_sweep_completed = false),
+        ),
         // spec §5.1 v1 gates on fd_sweep only — region sweep is recorded
         // for telemetry, NOT part of clean_for_safe (documented scope).
-        ("region_sweep_incomplete_ok", Box::new(|c: &mut Coverage| c.region_sweep_completed = false)),
-        ("tcc_fda_denied", Box::new(|c: &mut Coverage| c.tcc.fda = Some(false))),
+        (
+            "region_sweep_incomplete_ok",
+            Box::new(|c: &mut Coverage| c.region_sweep_completed = false),
+        ),
+        (
+            "tcc_fda_denied",
+            Box::new(|c: &mut Coverage| c.tcc.fda = Some(false)),
+        ),
         // fail-closed (5800a74): untested FDA is NOT proof of access —
         // clean_for_safe requires fda == Some(true).
-        ("tcc_fda_unknown", Box::new(|c: &mut Coverage| c.tcc.fda = None)),
-        ("folders_denied", Box::new(|c: &mut Coverage| {
-            c.tcc.folders_denied.push(PathBuf::from("/Users/test/Library/Mail"));
-        })),
-        ("eprem_mix_all", Box::new(|c: &mut Coverage| {
-            c.pids_denied = 300;
-            c.fsevents_dropped = true;
-            c.fd_sweep_completed = false;
-            c.tcc.fda = Some(false);
-        })),
+        (
+            "tcc_fda_unknown",
+            Box::new(|c: &mut Coverage| c.tcc.fda = None),
+        ),
+        (
+            "folders_denied",
+            Box::new(|c: &mut Coverage| {
+                c.tcc
+                    .folders_denied
+                    .push(PathBuf::from("/Users/test/Library/Mail"));
+            }),
+        ),
+        (
+            "eprem_mix_all",
+            Box::new(|c: &mut Coverage| {
+                c.pids_denied = 300;
+                c.fsevents_dropped = true;
+                c.fd_sweep_completed = false;
+                c.tcc.fda = Some(false);
+            }),
+        ),
     ];
     for (name, mutate) in cases {
         let mut cov = clean_coverage();
@@ -455,10 +489,14 @@ fn evidence_bundle(path: &str) -> EvidenceBundle {
         fingerprint: Some(hmcm_core::fingerprint::PathFingerprint {
             canonical_path: PathBuf::from(path),
             identity: Some(hmcm_core::types::FsIdentity {
-                dev: 1, ino: 2, kind: hmcm_core::EntryKind::Dir,
+                dev: 1,
+                ino: 2,
+                kind: hmcm_core::EntryKind::Dir,
             }),
             size_bytes: 1 << 30,
-            mtime_ns: 1, ctime_ns: 1, link_id: None,
+            mtime_ns: 1,
+            ctime_ns: 1,
+            link_id: None,
             computed_at: ts(NOW_MS),
         }),
         category: ArtifactCategory::new("rust_target"),
@@ -519,23 +557,39 @@ fn decide_demotes_on_degraded_coverage() {
     let cand = evidence_bundle("/Users/test/proj/target");
 
     let v = decide(&cand, &decide_ctx(clean_coverage()));
-    eprintln!("[decide clean] tier={:?} safe_eligible={} vetoes={:?} basis={}",
-        v.tier, v.safe_eligible, v.vetoes, v.basis);
+    eprintln!(
+        "[decide clean] tier={:?} safe_eligible={} vetoes={:?} basis={}",
+        v.tier, v.safe_eligible, v.vetoes, v.basis
+    );
     assert_eq!(v.tier, Tier::Safe);
     assert!(v.safe_eligible);
 
     let degrades: Vec<(&str, Box<dyn Fn(&mut Coverage)>)> = vec![
-        ("pids_denied", Box::new(|c: &mut Coverage| c.pids_denied = 1)),
-        ("fsevents_dropped", Box::new(|c: &mut Coverage| c.fsevents_dropped = true)),
-        ("fd_sweep", Box::new(|c: &mut Coverage| c.fd_sweep_completed = false)),
-        ("tcc_fda", Box::new(|c: &mut Coverage| c.tcc.fda = Some(false))),
+        (
+            "pids_denied",
+            Box::new(|c: &mut Coverage| c.pids_denied = 1),
+        ),
+        (
+            "fsevents_dropped",
+            Box::new(|c: &mut Coverage| c.fsevents_dropped = true),
+        ),
+        (
+            "fd_sweep",
+            Box::new(|c: &mut Coverage| c.fd_sweep_completed = false),
+        ),
+        (
+            "tcc_fda",
+            Box::new(|c: &mut Coverage| c.tcc.fda = Some(false)),
+        ),
     ];
     for (name, degrade) in degrades {
         let mut cov = clean_coverage();
         degrade(&mut cov);
         let v = decide(&cand, &decide_ctx(cov));
-        eprintln!("[decide degraded:{name}] tier={:?} safe_eligible={} vetoes={:?}",
-            v.tier, v.safe_eligible, v.vetoes);
+        eprintln!(
+            "[decide degraded:{name}] tier={:?} safe_eligible={} vetoes={:?}",
+            v.tier, v.safe_eligible, v.vetoes
+        );
         assert_ne!(v.tier, Tier::Safe, "degraded coverage must demote ({name})");
         assert!(!v.safe_eligible, "({name})");
     }
@@ -578,11 +632,17 @@ fn forecast_hysteresis_synthetic_series() {
 
     // degrade to Yellow (12%) — needs up_ticks=4 consecutive ticks
     feed(&mut f, &mut mono, 12.0, 3);
-    assert_eq!(f.last_forecast().unwrap().level, PressureLevel::Green,
-        "3 ticks < up_ticks=4 must not promote");
+    assert_eq!(
+        f.last_forecast().unwrap().level,
+        PressureLevel::Green,
+        "3 ticks < up_ticks=4 must not promote"
+    );
     feed(&mut f, &mut mono, 12.0, 1);
-    assert_eq!(f.last_forecast().unwrap().level, PressureLevel::Yellow,
-        "4th consecutive worse tick promotes");
+    assert_eq!(
+        f.last_forecast().unwrap().level,
+        PressureLevel::Yellow,
+        "4th consecutive worse tick promotes"
+    );
 
     // oscillation stalls promotion (documented conservative deviation)
     for _ in 0..10 {
@@ -591,8 +651,11 @@ fn forecast_hysteresis_synthetic_series() {
     }
     let lvl = f.last_forecast().unwrap().level;
     eprintln!("[forecast oscillation] level after mixed worse ticks = {lvl:?}");
-    assert_ne!(lvl, PressureLevel::Critical,
-        "alternating worse candidates must not accumulate to Critical");
+    assert_ne!(
+        lvl,
+        PressureLevel::Critical,
+        "alternating worse candidates must not accumulate to Critical"
+    );
 
     // statfs failure freezes level AND hysteresis state
     let before = f.last_forecast().unwrap().level;
@@ -600,13 +663,19 @@ fn forecast_hysteresis_synthetic_series() {
         mono += 15_000;
         f.observe(&sample(mono, 0, TOTAL, false));
     }
-    assert_eq!(f.last_forecast().unwrap().level, before,
-        "statfs failure is not a pressure signal");
+    assert_eq!(
+        f.last_forecast().unwrap().level,
+        before,
+        "statfs failure is not a pressure signal"
+    );
 
     // recover to Green — needs down_ticks=8
     feed(&mut f, &mut mono, 30.0, 7);
-    assert_ne!(f.last_forecast().unwrap().level, PressureLevel::Green,
-        "7 ticks < down_ticks=8 must not demote");
+    assert_ne!(
+        f.last_forecast().unwrap().level,
+        PressureLevel::Green,
+        "7 ticks < down_ticks=8 must not demote"
+    );
     feed(&mut f, &mut mono, 30.0, 1);
     assert_eq!(f.last_forecast().unwrap().level, PressureLevel::Green);
 }
@@ -619,10 +688,16 @@ fn pressure_tracker_standalone_hysteresis() {
     for _ in 0..3 {
         assert_eq!(t.observe(Some(PressureLevel::Yellow)), PressureLevel::Green);
     }
-    assert_eq!(t.observe(Some(PressureLevel::Yellow)), PressureLevel::Yellow);
+    assert_eq!(
+        t.observe(Some(PressureLevel::Yellow)),
+        PressureLevel::Yellow
+    );
     // None = statfs failure → freeze
     assert_eq!(t.observe(None), PressureLevel::Yellow);
-    assert_eq!(t.observe(Some(PressureLevel::Unknown)), PressureLevel::Yellow);
+    assert_eq!(
+        t.observe(Some(PressureLevel::Unknown)),
+        PressureLevel::Yellow
+    );
     // demotion needs 8
     for i in 0..8 {
         let lvl = t.observe(Some(PressureLevel::Green));
@@ -696,17 +771,44 @@ fn quarantine_move_safe_public_matrix() {
         ("cross-volume", Box::new(|f| f.qroot_volume = qvol("vol-b"))),
         ("src-readonly", Box::new(|f| f.src_read_only = true)),
         ("qroot-not-writable", Box::new(|f| f.qroot_writable = false)),
-        ("qroot-wrong-owner", Box::new(|f| f.qroot_owner_is_euid = false)),
-        ("qroot-mode-0755", Box::new(|f| f.qroot_mode_is_0700 = false)),
-        ("qroot-parent-unsafe", Box::new(|f| f.qroot_parent_unsafe = true)),
-        ("qroot-symlink-comp", Box::new(|f| f.qroot_has_symlink_components = true)),
-        ("src-dataless", Box::new(|f| f.src_fs_flags |= FsFlags::SF_DATALESS)),
-        ("src-immutable", Box::new(|f| f.src_fs_flags |= FsFlags::UF_IMMUTABLE)),
-        ("tree-veto-flag", Box::new(|f| f.tree_has_hard_veto_flags = true)),
-        ("over-cycle-cap", Box::new(|f| f.estimated_move_bytes = 100 << 30)),
+        (
+            "qroot-wrong-owner",
+            Box::new(|f| f.qroot_owner_is_euid = false),
+        ),
+        (
+            "qroot-mode-0755",
+            Box::new(|f| f.qroot_mode_is_0700 = false),
+        ),
+        (
+            "qroot-parent-unsafe",
+            Box::new(|f| f.qroot_parent_unsafe = true),
+        ),
+        (
+            "qroot-symlink-comp",
+            Box::new(|f| f.qroot_has_symlink_components = true),
+        ),
+        (
+            "src-dataless",
+            Box::new(|f| f.src_fs_flags |= FsFlags::SF_DATALESS),
+        ),
+        (
+            "src-immutable",
+            Box::new(|f| f.src_fs_flags |= FsFlags::UF_IMMUTABLE),
+        ),
+        (
+            "tree-veto-flag",
+            Box::new(|f| f.tree_has_hard_veto_flags = true),
+        ),
+        (
+            "over-cycle-cap",
+            Box::new(|f| f.estimated_move_bytes = 100 << 30),
+        ),
         ("depth-65", Box::new(|f| f.src_path_depth = 65)),
         ("name-256B", Box::new(|f| f.src_name_len_bytes = 256)),
-        ("headroom-short", Box::new(|f| f.volume_headroom_bytes = 5 << 30)),
+        (
+            "headroom-short",
+            Box::new(|f| f.volume_headroom_bytes = 5 << 30),
+        ),
         ("no-plan-dir", Box::new(|f| f.plan_dir_creatable = false)),
         ("rename-probe-fail", Box::new(|f| f.rename_probe_ok = false)),
     ];
@@ -714,8 +816,12 @@ fn quarantine_move_safe_public_matrix() {
         let mut f = ok_fs();
         mutate(&mut f);
         let m = evaluate_move_safety(&f, &ok_ops());
-        eprintln!("[qmove fs:{name}] filesystem={} operational={} safe={}",
-            m.filesystem, m.operational, m.safe());
+        eprintln!(
+            "[qmove fs:{name}] filesystem={} operational={} safe={}",
+            m.filesystem,
+            m.operational,
+            m.safe()
+        );
         assert!(!m.filesystem, "fs case {name} must fail filesystem half");
         assert!(m.operational, "fs case {name} must leave ops half intact");
         assert!(!quarantine_move_safe(&f, &ok_ops()));
@@ -724,18 +830,28 @@ fn quarantine_move_safe_public_matrix() {
     // operational single-fault table
     let ops_cases: Vec<(&str, Box<dyn Fn(&mut OpsFacts)>)> = vec![
         ("observe-mode", Box::new(|o| o.mode_allows_mutation = false)),
-        ("coverage-degraded", Box::new(|o| o.coverage_clean_for_safe = false)),
+        (
+            "coverage-degraded",
+            Box::new(|o| o.coverage_clean_for_safe = false),
+        ),
         ("active-lease", Box::new(|o| o.active_lease = true)),
         ("process-inside", Box::new(|o| o.process_inside = true)),
-        ("class-not-tolerant", Box::new(|o| o.class_move_tolerant = false)),
+        (
+            "class-not-tolerant",
+            Box::new(|o| o.class_move_tolerant = false),
+        ),
         ("plan-referenced", Box::new(|o| o.plan_referenced = true)),
     ];
     for (name, mutate) in ops_cases {
         let mut o = ok_ops();
         mutate(&mut o);
         let m = evaluate_move_safety(&ok_fs(), &o);
-        eprintln!("[qmove ops:{name}] filesystem={} operational={} safe={}",
-            m.filesystem, m.operational, m.safe());
+        eprintln!(
+            "[qmove ops:{name}] filesystem={} operational={} safe={}",
+            m.filesystem,
+            m.operational,
+            m.safe()
+        );
         assert!(m.filesystem);
         assert!(!m.operational, "ops case {name} must fail operational half");
         assert!(!quarantine_move_safe(&ok_fs(), &o));
@@ -795,8 +911,11 @@ required_markers = 0
     let i = input_for("/Users/test/Documents");
     let c = classifier.classify(&i);
     trace("floor-merge-documents", &c);
-    assert_ne!(c.outcome, ClassOutcome::Candidate,
-        "adapter must not promote floor user-dir root");
+    assert_ne!(
+        c.outcome,
+        ClassOutcome::Candidate,
+        "adapter must not promote floor user-dir root"
+    );
     assert_eq!(c.step, ClassifyStep::Floor);
     assert!(c.vetoes.contains(&hmcm_core::SkipReason::FloorMatch));
 
@@ -814,8 +933,15 @@ required_markers = 0
     let mut x = decide_ctx(clean_coverage());
     x.class = safe_class();
     let v = decide(&cand, &x);
-    eprintln!("[decide floor] tier={:?} vetoes={:?} basis={}", v.tier, v.vetoes, v.basis);
-    assert!(matches!(v.tier, Tier::ReportOnly | Tier::Protected), "floor path must not be manageable: {:?}", v.tier);
+    eprintln!(
+        "[decide floor] tier={:?} vetoes={:?} basis={}",
+        v.tier, v.vetoes, v.basis
+    );
+    assert!(
+        matches!(v.tier, Tier::ReportOnly | Tier::Protected),
+        "floor path must not be manageable: {:?}",
+        v.tier
+    );
     assert!(!v.safe_eligible);
 }
 
@@ -839,8 +965,7 @@ tool = "cargo-cache"
 never = ["--target-dir", "/", "~/.cargo/bin"]
 commands = [ { args = ["cargo-cache", "trim"], cls = "report_only" } ]
 "#;
-    let doc = hmcm_scan::adapter_toml::parse_strict(toml_text, "test:never")
-        .expect("parse_strict");
+    let doc = hmcm_scan::adapter_toml::parse_strict(toml_text, "test:never").expect("parse_strict");
     doc.validate().expect("validate");
     // the never list survived validation intact
     let never = &doc.tool_prune[0].never;
@@ -858,8 +983,11 @@ commands = [ { args = ["cargo-cache", "trim"], cls = "report_only" } ]
     trace("non-deterministic", &c);
     assert_eq!(c.outcome, ClassOutcome::Candidate);
     assert!(!c.deterministic);
-    assert_eq!(c.suggested_tier(), Tier::Uncertain,
-        "non-deterministic adapter can never ceiling SAFE");
+    assert_eq!(
+        c.suggested_tier(),
+        Tier::Uncertain,
+        "non-deterministic adapter can never ceiling SAFE"
+    );
 }
 
 // ===========================================================================
@@ -913,11 +1041,11 @@ fn builtin_catalog_classifies_real_artifacts() {
 mod walk_model {
     use super::*;
     use hmcm_core::traits::FsOps;
-    use std::path::Path;
     use hmcm_scan::walker::scan_root;
     use hmcm_scan::walkfd::WalkConfig;
     use hmcm_testkit::fakefs::FakeFs;
     use std::collections::BTreeMap;
+    use std::path::Path;
 
     /// xorshift64* — deterministic per-seed tree generation, no external deps.
     struct Rng(u64);
@@ -936,9 +1064,21 @@ mod walk_model {
     }
 
     const NAMES: &[&str] = &[
-        "src", "target", "node_modules", "my proj", "café",
-        "a.b.c", "x", "build", "dist", ".hidden", "file.txt",
-        "Cargo.toml", "Makefile", "data.bin", "z",
+        "src",
+        "target",
+        "node_modules",
+        "my proj",
+        "café",
+        "a.b.c",
+        "x",
+        "build",
+        "dist",
+        ".hidden",
+        "file.txt",
+        "Cargo.toml",
+        "Makefile",
+        "data.bin",
+        "z",
     ];
 
     /// Build a random tree under /root on a fresh FakeFs.
@@ -1050,8 +1190,14 @@ mod walk_model {
                 actual.len(),
                 model.len(),
                 "seed {seed}: candidate count mismatch\nactual-only: {:?}\nmodel-only: {:?}",
-                actual.keys().filter(|k| !model.contains_key(*k)).collect::<Vec<_>>(),
-                model.keys().filter(|k| !actual.contains_key(*k)).collect::<Vec<_>>(),
+                actual
+                    .keys()
+                    .filter(|k| !model.contains_key(*k))
+                    .collect::<Vec<_>>(),
+                model
+                    .keys()
+                    .filter(|k| !actual.contains_key(*k))
+                    .collect::<Vec<_>>(),
             );
             for (p, kind) in &model {
                 assert_eq!(

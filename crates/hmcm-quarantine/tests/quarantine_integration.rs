@@ -42,8 +42,8 @@ use sha2::{Digest, Sha256};
 
 struct Fx {
     _tmp: tempfile::TempDir,
-    root: PathBuf,          // fake "mount point" = tempdir
-    qroot: PathBuf,         // <root>/Users/test/Library/Application Support/hmcm/quarantine
+    root: PathBuf,  // fake "mount point" = tempdir
+    qroot: PathBuf, // <root>/Users/test/Library/Application Support/hmcm/quarantine
     src_dir: PathBuf,
     pal: Pal,
     fs: std::sync::Arc<dyn FsOps>,
@@ -84,8 +84,7 @@ fn setup() -> Fx {
     let root = tmp.path().canonicalize().unwrap();
 
     // fake volume layout: <root>/Users/test/... + <root>/Users/Shared/...
-    let qroot = root
-        .join("Users/test/Library/Application Support/hmcm/quarantine");
+    let qroot = root.join("Users/test/Library/Application Support/hmcm/quarantine");
     std::fs::create_dir_all(&qroot).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&qroot, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -197,7 +196,11 @@ fn do_move(fx: &mut Fx, src: &Path, seq: u32) -> hmcm_quarantine::txn::Quarantin
 fn fix_manifest(fx: &mut Fx, e: &mut hmcm_core::quarantine::QuarantineEntry) {
     if let Ok(Some(meta)) = fx.fs.stat_path(&e.quarantine_path) {
         e.manifest.allocated_bytes = meta.allocated_bytes.max(meta.logical_data_bytes);
-        e.manifest.file_count = if meta.kind == hmcm_core::types::EntryKind::Dir { 2 } else { 1 };
+        e.manifest.file_count = if meta.kind == hmcm_core::types::EntryKind::Dir {
+            2
+        } else {
+            1
+        };
         e.manifest.oldest_mtime_ns = 0;
         e.manifest.newest_mtime_ns = i64::MAX;
     }
@@ -215,7 +218,8 @@ fn resolver_finds_user_quarantine_root() {
     let root = fx.resolver.resolve(&vol, Some(&fx.root)).unwrap();
     assert_eq!(
         root.path,
-        fx.root.join("Users/test/Library/Application Support/hmcm/quarantine")
+        fx.root
+            .join("Users/test/Library/Application Support/hmcm/quarantine")
     );
     assert_eq!(root.verified_mode, 0o700);
 }
@@ -266,7 +270,9 @@ fn quarantine_move_commits_and_indexes() {
     assert_eq!(out.entry.state, QState::Quarantined);
     assert_eq!(sha256_file(&out.quarantine_path), before);
     assert_eq!(
-        index::get_state(fx.db.conn(), &out.entry.id).unwrap().as_deref(),
+        index::get_state(fx.db.conn(), &out.entry.id)
+            .unwrap()
+            .as_deref(),
         Some("quarantined")
     );
     let recs = hmcm_store::journal::read_all(&fx.journal_path).unwrap();
@@ -289,7 +295,13 @@ fn quarantine_move_eexist_aborts_and_preserves_src() {
     let req = move_req(&fx, &src, 1);
     let mut a = audit!(fx);
     let r = txn::quarantine_move(
-        &fx.fs, &fx.vol, &fx.resolver, &mut a, fx.db.conn_mut(), clock_of(&fx.clock), req,
+        &fx.fs,
+        &fx.vol,
+        &fx.resolver,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        req,
     );
     assert!(matches!(r, Err(QError::Aborted(_))), "got {r:?}");
     assert_eq!(std::fs::read(&src).unwrap(), b"keep me");
@@ -314,18 +326,26 @@ fn restore_roundtrip_hash_equal() {
 
     let mut a = audit!(fx);
     let res = restore::restore_entry(
-        &fx.fs, &mut a, fx.db.conn_mut(), clock_of(&fx.clock),
-        &fx.resolver, &fx.journal_path, None,
+        &fx.fs,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        &fx.resolver,
+        &fx.journal_path,
+        None,
         out.entry.clone(),
         || "r3nd0m".to_string(),
-    ).unwrap();
+    )
+    .unwrap();
 
     assert!(!res.collision_suffix);
     assert_eq!(res.restored_path, src);
     assert!(src.exists());
     assert_eq!(sha256_file(&src), before, "roundtrip hash-equality");
     assert_eq!(
-        index::get_state(fx.db.conn(), &out.entry.id).unwrap().as_deref(),
+        index::get_state(fx.db.conn(), &out.entry.id)
+            .unwrap()
+            .as_deref(),
         Some("restored")
     );
 }
@@ -343,16 +363,28 @@ fn restore_collision_never_overwrites() {
 
     let mut a = audit!(fx);
     let res = restore::restore_entry(
-        &fx.fs, &mut a, fx.db.conn_mut(), clock_of(&fx.clock),
-        &fx.resolver, &fx.journal_path, None,
+        &fx.fs,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        &fx.resolver,
+        &fx.journal_path,
+        None,
         out.entry.clone(),
         || "fix3d".to_string(),
-    ).unwrap();
+    )
+    .unwrap();
 
     assert!(res.collision_suffix);
     assert_eq!(std::fs::read(&src).unwrap(), b"new-occupant");
-    assert!(res.restored_path.to_string_lossy().contains(".hmcm-restored-fix3d"));
-    assert_eq!(std::fs::read(&res.restored_path).unwrap(), b"original-content");
+    assert!(res
+        .restored_path
+        .to_string_lossy()
+        .contains(".hmcm-restored-fix3d"));
+    assert_eq!(
+        std::fs::read(&res.restored_path).unwrap(),
+        b"original-content"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -404,10 +436,9 @@ fn revalidation_flags_protect_marker_and_journal() {
 
     // --- point 4: journal disagrees — append qabort after qcommit ---
     {
-        let mut j = Journal::open(
-            &fx.journal_path,
-            clock_of(&fx.clock),
-        ).unwrap().0;
+        let mut j = Journal::open(&fx.journal_path, clock_of(&fx.clock))
+            .unwrap()
+            .0;
         let mut p = Map::new();
         p.insert("entry_id".into(), Value::String(e.id.clone()));
         j.append("qabort", p, clock_of(&fx.clock), true).unwrap();
@@ -415,7 +446,8 @@ fn revalidation_flags_protect_marker_and_journal() {
     let ctx = reval_ctx(&fx, fx.db.conn());
     let r = revalidate::check_in_quarantine(&e, &ctx).unwrap_err();
     assert!(
-        r.iter().any(|f| matches!(f, revalidate::CheckFailure::JournalDisagrees(_))),
+        r.iter()
+            .any(|f| matches!(f, revalidate::CheckFailure::JournalDisagrees(_))),
         "{r:?}"
     );
 }
@@ -437,8 +469,15 @@ fn revalidation_protect_marker_on_dir_entry() {
 
     let mut a = audit!(fx);
     let out = txn::quarantine_move(
-        &fx.fs, &fx.vol, &fx.resolver, &mut a, fx.db.conn_mut(), clock_of(&fx.clock), req,
-    ).unwrap();
+        &fx.fs,
+        &fx.vol,
+        &fx.resolver,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        req,
+    )
+    .unwrap();
     let mut e = out.entry.clone();
     fix_manifest(&mut fx, &mut e);
 
@@ -455,7 +494,8 @@ fn revalidation_protect_marker_on_dir_entry() {
     let ctx = reval_ctx(&fx, fx.db.conn());
     let r = revalidate::check_in_quarantine(&e, &ctx).unwrap_err();
     assert!(
-        r.iter().any(|f| matches!(f, revalidate::CheckFailure::ProtectMarker(_))),
+        r.iter()
+            .any(|f| matches!(f, revalidate::CheckFailure::ProtectMarker(_))),
         "{r:?}"
     );
 }
@@ -494,8 +534,14 @@ fn write_intent(journal_path: &Path, entry_id: &str, src: &Path, dst: &Path) {
     p.insert("entry_id".into(), Value::String(entry_id.into()));
     p.insert("plan_id".into(), Value::String("20261203-a1b2c3".into()));
     p.insert("seq".into(), Value::from(1u64));
-    p.insert("original".into(), Value::String(src.to_string_lossy().into_owned()));
-    p.insert("quarantine_path".into(), Value::String(dst.to_string_lossy().into_owned()));
+    p.insert(
+        "original".into(),
+        Value::String(src.to_string_lossy().into_owned()),
+    );
+    p.insert(
+        "quarantine_path".into(),
+        Value::String(dst.to_string_lossy().into_owned()),
+    );
     p.insert("bytes".into(), Value::from(10u64));
     p.insert("reason".into(), Value::String("crash-test".into()));
     p.insert("tier_at_scan".into(), Value::String("uncertain".into()));
@@ -540,7 +586,10 @@ fn recovery_matrix_all_four_states() {
         let mut fx = setup();
         let eid = format!("q-crash-{case}");
         let src = fx.src_dir.join(format!("{case}-src.txt"));
-        let dst = fx.qroot.join("20261203-a1b2c3").join(format!("001-{case}.txt"));
+        let dst = fx
+            .qroot
+            .join("20261203-a1b2c3")
+            .join(format!("001-{case}.txt"));
         std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
         if src_exists {
             std::fs::write(&src, b"s").unwrap();
@@ -552,7 +601,9 @@ fn recovery_matrix_all_four_states() {
 
         // fresh journal/ledger handles for reconcile (main ones still open)
         let clock = manual_clock();
-        let mut j2 = Journal::open(&fx.journal_path, clock.as_ref() as &dyn Clock).unwrap().0;
+        let mut j2 = Journal::open(&fx.journal_path, clock.as_ref() as &dyn Clock)
+            .unwrap()
+            .0;
         let mut l2 = Ledger::open(&fx.root.join("store/ledger")).unwrap();
         let mut a = DirectAudit {
             journal: &mut j2,
@@ -610,9 +661,20 @@ fn purge_deletes_eligible_expired_entry() {
     let tracker = RevalidationTracker::new();
     let mut a = audit!(fx);
     let res = purge::purge_entry(
-        &fx.fs, &fx.resolver, &mut a, fx.db.conn_mut(), clock_of(&fx.clock),
-        &fx.journal_path, &e, &cfg, &tracker, None, None, None,
-        PressureLevel::Green, 0,
+        &fx.fs,
+        &fx.resolver,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        &fx.journal_path,
+        &e,
+        &cfg,
+        &tracker,
+        None,
+        None,
+        None,
+        PressureLevel::Green,
+        0,
     )
     .unwrap();
 
@@ -638,12 +700,26 @@ fn purge_defers_when_ttl_not_expired() {
     let tracker = RevalidationTracker::new();
     let mut a = audit!(fx);
     let res = purge::purge_entry(
-        &fx.fs, &fx.resolver, &mut a, fx.db.conn_mut(), clock_of(&fx.clock),
-        &fx.journal_path, &out.entry, &cfg, &tracker, None, None, None,
-        PressureLevel::Green, 0,
+        &fx.fs,
+        &fx.resolver,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        &fx.journal_path,
+        &out.entry,
+        &cfg,
+        &tracker,
+        None,
+        None,
+        None,
+        PressureLevel::Green,
+        0,
     )
     .unwrap();
-    assert!(matches!(res, PurgeOutcome::Deferred(PurgeGate::TtlNotExpired)));
+    assert!(matches!(
+        res,
+        PurgeOutcome::Deferred(PurgeGate::TtlNotExpired)
+    ));
     assert!(out.quarantine_path.exists(), "retained");
 }
 
@@ -663,7 +739,13 @@ fn purge_defers_on_protect_marker_dir_entry() {
 
     let mut a = audit!(fx);
     let out = txn::quarantine_move(
-        &fx.fs, &fx.vol, &fx.resolver, &mut a, fx.db.conn_mut(), clock_of(&fx.clock), req,
+        &fx.fs,
+        &fx.vol,
+        &fx.resolver,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        req,
     )
     .unwrap();
     fx.clock.advance(8 * 86_400_000);
@@ -678,9 +760,20 @@ fn purge_defers_on_protect_marker_dir_entry() {
     let tracker = RevalidationTracker::new();
     let mut a = audit!(fx);
     let res = purge::purge_entry(
-        &fx.fs, &fx.resolver, &mut a, fx.db.conn_mut(), clock_of(&fx.clock),
-        &fx.journal_path, &e, &cfg, &tracker, None, None, None,
-        PressureLevel::Green, 0,
+        &fx.fs,
+        &fx.resolver,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        &fx.journal_path,
+        &e,
+        &cfg,
+        &tracker,
+        None,
+        None,
+        None,
+        PressureLevel::Green,
+        0,
     )
     .unwrap();
     assert!(
@@ -705,12 +798,26 @@ fn purge_defers_under_critical_pressure() {
     let tracker = RevalidationTracker::new();
     let mut a = audit!(fx);
     let res = purge::purge_entry(
-        &fx.fs, &fx.resolver, &mut a, fx.db.conn_mut(), clock_of(&fx.clock),
-        &fx.journal_path, &e, &cfg, &tracker, None, None, None,
-        PressureLevel::Critical, 0,
+        &fx.fs,
+        &fx.resolver,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        &fx.journal_path,
+        &e,
+        &cfg,
+        &tracker,
+        None,
+        None,
+        None,
+        PressureLevel::Critical,
+        0,
     )
     .unwrap();
-    assert!(matches!(res, PurgeOutcome::Deferred(PurgeGate::PressureSuspend)));
+    assert!(matches!(
+        res,
+        PurgeOutcome::Deferred(PurgeGate::PressureSuspend)
+    ));
     assert!(e.quarantine_path.exists());
 }
 
@@ -739,7 +846,13 @@ fn dir_quarantine_restore_merkle_roundtrip() {
 
     let mut a = audit!(fx);
     let out = txn::quarantine_move(
-        &fx.fs, &fx.vol, &fx.resolver, &mut a, fx.db.conn_mut(), clock_of(&fx.clock), req,
+        &fx.fs,
+        &fx.vol,
+        &fx.resolver,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        req,
     )
     .unwrap();
     assert!(!dir.exists());
@@ -755,8 +868,13 @@ fn dir_quarantine_restore_merkle_roundtrip() {
 
     let mut a = audit!(fx);
     let res = restore::restore_entry(
-        &fx.fs, &mut a, fx.db.conn_mut(), clock_of(&fx.clock),
-        &fx.resolver, &fx.journal_path, None,
+        &fx.fs,
+        &mut a,
+        fx.db.conn_mut(),
+        clock_of(&fx.clock),
+        &fx.resolver,
+        &fx.journal_path,
+        None,
         out.entry.clone(),
         || "d1r3".to_string(),
     )

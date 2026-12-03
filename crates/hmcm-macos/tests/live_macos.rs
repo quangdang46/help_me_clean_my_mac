@@ -45,8 +45,18 @@ fn cstr(s: &str) -> CString {
 /// Open a directory fd the way the PAL does (O_RDONLY|O_DIRECTORY).
 fn open_dirfd(path: &Path) -> RawFd {
     let c = CString::new(path.as_os_str().as_bytes()).unwrap();
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
-    assert!(fd >= 0, "open dir {} failed: {}", path.display(), std::io::Error::last_os_error());
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(
+        fd >= 0,
+        "open dir {} failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
     fd
 }
 
@@ -75,8 +85,13 @@ live_test!(vol_list_mounts_finds_root, {
     assert!(root.is_some(), "root mount missing");
     let r = root.unwrap();
     assert!(r.total_bytes() > 0);
-    eprintln!("root: {} ({}), total={} avail={}",
-        r.mount_point.display(), r.fstypename, r.total_bytes(), r.avail_bytes());
+    eprintln!(
+        "root: {} ({}), total={} avail={}",
+        r.mount_point.display(),
+        r.fstypename,
+        r.total_bytes(),
+        r.avail_bytes()
+    );
 });
 
 live_test!(vol_sample_volumes_and_attrs, {
@@ -85,9 +100,12 @@ live_test!(vol_sample_volumes_and_attrs, {
     for v in &vols {
         eprintln!(
             "vol key={:?} kind={:?} total={} avail={} headroom={} ro={}",
-            v.volume_key(), v.fs_kind,
-            v.container_total_bytes, v.container_avail_bytes,
-            v.effective_headroom(), v.read_only
+            v.volume_key(),
+            v.fs_kind,
+            v.container_total_bytes,
+            v.container_avail_bytes,
+            v.effective_headroom(),
+            v.read_only
         );
         // pseudo-filesystems (autofs etc.) legitimately report 0 total
         if v.fstypename != "autofs" {
@@ -96,9 +114,13 @@ live_test!(vol_sample_volumes_and_attrs, {
     }
     // direct ATTR_VOL_* query on /
     let attrs = vol::volume_attrs(Path::new("/")).expect("volume_attrs /");
-    eprintln!("vol attrs fstype={:?} mountpoint={:?}",
+    eprintln!(
+        "vol attrs fstype={:?} mountpoint={:?}",
         attrs.vol_fstype,
-        attrs.vol_mountpoint.map(|b| String::from_utf8_lossy(&b).into_owned()));
+        attrs
+            .vol_mountpoint
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    );
 });
 
 // ---------- fullfsync ----------
@@ -135,12 +157,15 @@ live_test!(bulk_entries_lists_known_files, {
         .collect();
     eprintln!("bulk entries: {names:?}");
     for want in ["alpha.txt", "beta.log", "gamma.db", "subdir"] {
-        assert!(names.iter().any(|n| n == want), "missing {want} in {names:?}");
+        assert!(
+            names.iter().any(|n| n == want),
+            "missing {want} in {names:?}"
+        );
     }
     // flags must be populated for entries (SF_/UF_ raw bits)
-    let alpha = entries.iter().find(|e| {
-        e.name_os().map(|s| s == "alpha.txt").unwrap_or(false)
-    });
+    let alpha = entries
+        .iter()
+        .find(|e| e.name_os().map(|s| s == "alpha.txt").unwrap_or(false));
     assert!(alpha.is_some());
     assert!(alpha.unwrap().flags().is_some(), "flags attr missing");
 });
@@ -182,8 +207,13 @@ live_test!(attrs_getattrlist_file_metadata, {
         .common(attrs::cmn::NAME | attrs::cmn::OBJTYPE | attrs::cmn::MODTIME | attrs::cmn::FLAGS);
     let set2 = attrs::getattrlist(&fpath, &common_only, 0).expect("getattrlist common-only");
     assert_eq!(set2.name_str().as_deref(), Some("meta.txt"));
-    eprintln!("mixed name={:?} common-only name={:?} objtype={:?} flags={:?}",
-        set.name_str(), set2.name_str(), set.objtype, set.flags);
+    eprintln!(
+        "mixed name={:?} common-only name={:?} objtype={:?} flags={:?}",
+        set.name_str(),
+        set2.name_str(),
+        set.objtype,
+        set.flags
+    );
 });
 
 live_test!(attrs_getattrlist_symlink_nofollow, {
@@ -194,11 +224,17 @@ live_test!(attrs_getattrlist_symlink_nofollow, {
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     let spec = AttrSpec::new().common(attrs::cmn::OBJTYPE);
-    let lset = attrs::getattrlist(&link, &spec, attrs::fsopt::NOFOLLOW)
-        .expect("getattrlist nofollow");
+    let lset =
+        attrs::getattrlist(&link, &spec, attrs::fsopt::NOFOLLOW).expect("getattrlist nofollow");
     let rset = attrs::getattrlist(&link, &spec, 0).expect("getattrlist follow");
-    eprintln!("link objtype={:?} resolved={:?}", lset.objtype, rset.objtype);
-    assert_ne!(lset.objtype, rset.objtype, "nofollow should see the link itself");
+    eprintln!(
+        "link objtype={:?} resolved={:?}",
+        lset.objtype, rset.objtype
+    );
+    assert_ne!(
+        lset.objtype, rset.objtype,
+        "nofollow should see the link itself"
+    );
 });
 
 // ---------- fdops ----------
@@ -267,7 +303,11 @@ live_test!(proc_self_pidinfo_and_scan, {
     eprintln!("self: {info:?}");
 
     let table = proc::proc_list_all().expect("proc_list_all");
-    assert!(table.procs.len() > 10, "suspiciously few procs: {}", table.procs.len());
+    assert!(
+        table.procs.len() > 10,
+        "suspiciously few procs: {}",
+        table.procs.len()
+    );
     assert!(table.pids_seen >= table.procs.len() as u32);
 
     let budget = proc::ProcBudget {
@@ -279,8 +319,11 @@ live_test!(proc_self_pidinfo_and_scan, {
     let scan = proc::scan_processes(&budget).expect("scan_processes");
     eprintln!(
         "scan: {} evidence, {} shallow, coverage pids_seen={} denied={} gone={}",
-        scan.evidence.len(), scan.shallow.len(),
-        scan.coverage.pids_seen, scan.coverage.pids_denied, scan.coverage.pids_gone
+        scan.evidence.len(),
+        scan.shallow.len(),
+        scan.coverage.pids_seen,
+        scan.coverage.pids_denied,
+        scan.coverage.pids_gone
     );
     assert!(
         scan.evidence.iter().any(|e| e.proc.pid == pid),
@@ -289,8 +332,10 @@ live_test!(proc_self_pidinfo_and_scan, {
     // fd evidence for self must include at least cwd/exe-ish refs or be
     // explicitly marked incomplete — never silently empty-and-complete
     let me = scan.evidence.iter().find(|e| e.proc.pid == pid).unwrap();
-    assert!(me.cwd.is_some() || me.exe_path.is_some() || !me.fd_paths.is_empty(),
-        "self evidence has no path refs at all");
+    assert!(
+        me.cwd.is_some() || me.exe_path.is_some() || !me.fd_paths.is_empty(),
+        "self evidence has no path refs at all"
+    );
 });
 
 live_test!(proc_vnodepathinfo_self, {
@@ -329,15 +374,24 @@ live_test!(lsof_self_pid_paths, {
     let report = lsof::lsof_pid_paths(pid).expect("lsof_pid_paths self");
     eprintln!(
         "lsof self: {} entries, timed_out={}",
-        report.entries.len(), report.timed_out
+        report.entries.len(),
+        report.timed_out
     );
     for e in report.entries.iter().take(8) {
-        eprintln!("  fd={:?} type={} path={}", e.fd, e.fd_type, e.path.display());
+        eprintln!(
+            "  fd={:?} type={} path={}",
+            e.fd,
+            e.fd_type,
+            e.path.display()
+        );
     }
     // Self must have at least cwd/exe/txt refs (lsof sees our own proc)
     assert!(!report.entries.is_empty(), "lsof returned nothing for self");
     assert!(
-        report.entries.iter().any(|e| e.fd == "cwd" || e.fd_type == "txt" || e.fd_type == "REG"),
+        report
+            .entries
+            .iter()
+            .any(|e| e.fd == "cwd" || e.fd_type == "txt" || e.fd_type == "REG"),
         "no recognizable fd entries for self"
     );
 });
@@ -345,11 +399,13 @@ live_test!(lsof_self_pid_paths, {
 live_test!(lsof_dir_users_on_tmpdir, {
     let d = tempfile::tempdir().unwrap();
     // +D walks the tree — use a 15s budget; empty tempdir should be fast
-    let report = lsof::lsof_dir_users(d.path(), std::time::Duration::from_secs(15))
-        .expect("lsof_dir_users");
+    let report =
+        lsof::lsof_dir_users(d.path(), std::time::Duration::from_secs(15)).expect("lsof_dir_users");
     eprintln!(
         "lsof +D {}: {} users, timed_out={}",
-        d.path().display(), report.users.len(), report.timed_out
+        d.path().display(),
+        report.users.len(),
+        report.timed_out
     );
     // An empty private tempdir may legitimately have zero users
 });
@@ -358,8 +414,11 @@ live_test!(lsof_dir_users_on_tmpdir, {
 
 live_test!(notify_oslog_write_and_osascript_status, {
     // os_log baseline: must never fail, never block
-    notify::hmcm_log(notify::OsLogLevel::Info, notify::categories::NOTIFY,
-        "hmcm live test: os_log baseline write");
+    notify::hmcm_log(
+        notify::OsLogLevel::Info,
+        notify::categories::NOTIFY,
+        "hmcm live test: os_log baseline write",
+    );
     eprintln!("os_log_write: ok (mirrored to tracing target hmcm.oslog)");
 
     // osascript banner: shows ONE real notification — acceptable for a

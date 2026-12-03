@@ -14,7 +14,7 @@
 //! launchd artifacts live outside data_root:
 //! `~/Library/LaunchAgents/ai.hmcm.daemon.plist`, logs in `~/Library/Logs/hmcm/`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Resolve the data root: `$HMCM_DATA_ROOT` override, else the spec default.
 pub fn data_root() -> PathBuf {
@@ -40,6 +40,35 @@ pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// True when `p` is the real per-user install root
+/// (`~/Library/Application Support/hmcm`) or sits beneath it.
+/// Tests must never resolve a data root here (S52.3/E12.1).
+pub fn is_real_install_path(p: &Path) -> bool {
+    let real = default_data_root();
+    if p == real || p.starts_with(&real) {
+        return true;
+    }
+    match (std::fs::canonicalize(p), std::fs::canonicalize(&real)) {
+        (Ok(cp), Ok(cr)) => cp == cr || cp.starts_with(&cr),
+        _ => false,
+    }
+}
+
+/// Test guard (S52.3/E12.1): panic unless `data_root()` is redirected
+/// away from the real install path. Call at the top of any test that
+/// touches the ambient data root; cross-crate equivalent lives in
+/// `hmcm_testkit::assert_isolated_test_root`.
+pub fn assert_isolated_test_root() {
+    let root = data_root();
+    assert!(
+        !is_real_install_path(&root),
+        "test data_root {:?} resolves to the REAL install path — \
+         set HMCM_DATA_ROOT to a tempdir; tests never touch real user \
+         data (S52.3/E12.1)",
+        root
+    );
 }
 
 /// IPC socket path: `<data_root>/hmcm.sock` (§25.2).
@@ -96,4 +125,21 @@ pub fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
         std::fs::set_permissions(dir, p)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_install_path_detected() {
+        let real = default_data_root();
+        assert!(is_real_install_path(&real));
+        assert!(is_real_install_path(
+            &real.join("ledger").join("ledger.0000.jsonl")
+        ));
+        let td = tempfile::tempdir().unwrap();
+        assert!(!is_real_install_path(td.path()));
+        assert!(!is_real_install_path(&home_dir().join("Library/Caches")));
+    }
 }

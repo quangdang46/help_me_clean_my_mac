@@ -48,12 +48,8 @@ use hmcm_core::traits::FsOps;
 use hmcm_core::worktree::WorktreeEvidence;
 use hmcm_core::CleanOp;
 use hmcm_exec::revalidate::L4Hooks;
-use hmcm_scan::worktree::{
-    list_worktrees, prune_candidates, worktree_remove, WorktreeCollector,
-};
-use hmcm_scan::worktree_fsm::{
-    MetaLock, Result as ScanResult, WorktreeOps, WorktreePlan,
-};
+use hmcm_scan::worktree::{list_worktrees, prune_candidates, worktree_remove, WorktreeCollector};
+use hmcm_scan::worktree_fsm::{MetaLock, Result as ScanResult, WorktreeOps, WorktreePlan};
 
 use crate::agent::manager::{canon_path, LeaseManager};
 
@@ -150,15 +146,12 @@ impl WorktreeOps for GitWorktreeOps {
         let fresh = self.collector.collect_worktree(repo, worktree)?;
         if let Some(fp) = &self.fingerprint {
             let canon = &fp.canonical_path;
-            let meta = self
-                .fs
-                .stat_path(canon)?
-                .ok_or_else(|| {
-                    HmcmError::NotFound(format!(
-                        "worktree vanished during revalidation: {}",
-                        canon.display()
-                    ))
-                })?;
+            let meta = self.fs.stat_path(canon)?.ok_or_else(|| {
+                HmcmError::NotFound(format!(
+                    "worktree vanished during revalidation: {}",
+                    canon.display()
+                ))
+            })?;
             if !fp.still_matches(&meta) {
                 return Err(HmcmError::InvalidInput(format!(
                     "worktree fingerprint drifted: {}",
@@ -191,9 +184,7 @@ impl WorktreeOps for GitWorktreeOps {
     fn verify_removed(&self, repo: &Path, worktree: &Path) -> ScanResult<bool> {
         let listed = list_worktrees(repo)?;
         let want = canon_lenient_local(worktree);
-        let still_listed = listed
-            .iter()
-            .any(|e| canon_lenient_local(&e.path) == want);
+        let still_listed = listed.iter().any(|e| canon_lenient_local(&e.path) == want);
         if still_listed {
             return Ok(false);
         }
@@ -475,9 +466,7 @@ mod tests {
         assert!(records
             .iter()
             .any(|t| t.reason.contains("meta-lock acquired")));
-        assert!(records
-            .iter()
-            .any(|t| t.to == WorktreeState::Committed));
+        assert!(records.iter().any(|t| t.to == WorktreeState::Committed));
     }
 
     #[test]
@@ -599,9 +588,7 @@ mod tests {
 
         // report path: lines for user visibility, NOTHING pruned
         let hooks = WorktreeHooks::new(leases());
-        let lines = hooks
-            .git_worktree_prune_report(&repo, &[])
-            .unwrap();
+        let lines = hooks.git_worktree_prune_report(&repo, &[]).unwrap();
         assert!(lines.iter().any(|l| l.contains("gone")));
 
         // admin entry still present — report-only means no mutation
@@ -674,10 +661,7 @@ mod tests {
 
         struct NoLeases;
         impl LeaseView for NoLeases {
-            fn leases_for_worktree(
-                &self,
-                _p: &Path,
-            ) -> Option<Vec<LeaseSnapshot>> {
+            fn leases_for_worktree(&self, _p: &Path) -> Option<Vec<LeaseSnapshot>> {
                 Some(vec![])
             }
         }
@@ -696,16 +680,31 @@ mod tests {
         let f = fsm();
         let journal = MemoryJournal::new();
         let cls = f.classify(&mut ev, &NoLeases, Some(&cov), &journal);
-        assert_eq!(cls.state, WorktreeState::Reclaimable, "notes: {:?}", cls.notes);
+        assert_eq!(
+            cls.state,
+            WorktreeState::Reclaimable,
+            "notes: {:?}",
+            cls.notes
+        );
 
         let plan = f
-            .plan(&ev, &cls, fp.clone(), "test-policy", ReviewDecision::Proceed, &journal)
+            .plan(
+                &ev,
+                &cls,
+                fp.clone(),
+                "test-policy",
+                ReviewDecision::Proceed,
+                &journal,
+            )
             .unwrap()
             .expect("plan");
 
         let mut ops = GitWorktreeOps::for_plan(&plan, leases(), fs);
         let out = f.execute(&plan, &mut ops, &journal).unwrap();
-        assert!(matches!(out, ExecuteOutcome::Committed { .. }), "got {out:?}");
+        assert!(
+            matches!(out, ExecuteOutcome::Committed { .. }),
+            "got {out:?}"
+        );
         assert!(!wt.exists());
     }
 }

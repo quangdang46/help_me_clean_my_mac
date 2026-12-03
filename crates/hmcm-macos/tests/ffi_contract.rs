@@ -16,8 +16,7 @@ use hmcm_core::volume::VolumeId;
 /// time rather than silently changing cleaner behavior.
 #[test]
 fn hard_veto_flags_exact_bit_pattern() {
-    const EXPECTED: u32 =
-        FsFlags::SF_DATALESS.bits()
+    const EXPECTED: u32 = FsFlags::SF_DATALESS.bits()
         | FsFlags::SF_NOUNLINK.bits()
         | FsFlags::SF_IMMUTABLE.bits()
         | FsFlags::SF_APPEND.bits()
@@ -44,7 +43,10 @@ fn hard_veto_excludes_informational_flags() {
         FsFlags::UF_HIDDEN,
         FsFlags::UF_COMPRESSED,
     ] {
-        assert!(!HARD_VETO_FLAGS.contains(f), "{f:?} must not be a hard veto");
+        assert!(
+            !HARD_VETO_FLAGS.contains(f),
+            "{f:?} must not be a hard veto"
+        );
     }
 }
 
@@ -66,13 +68,17 @@ fn has_hard_veto_matrix() {
         FsFlags::UF_IMMUTABLE.bits(),
         FsFlags::UF_APPEND.bits(),
     ] {
-        assert!(meta_with_flags(bit).has_hard_veto(), "bit {bit:#x} must veto");
+        assert!(
+            meta_with_flags(bit).has_hard_veto(),
+            "bit {bit:#x} must veto"
+        );
     }
     // clean file does not
     assert!(!meta_with_flags(0).has_hard_veto());
     // informational-only does not
-    assert!(!meta_with_flags(FsFlags::SF_FIRMLINK.bits() | FsFlags::SF_SNAPSHOT.bits())
-        .has_hard_veto());
+    assert!(
+        !meta_with_flags(FsFlags::SF_FIRMLINK.bits() | FsFlags::SF_SNAPSHOT.bits()).has_hard_veto()
+    );
 }
 
 #[test]

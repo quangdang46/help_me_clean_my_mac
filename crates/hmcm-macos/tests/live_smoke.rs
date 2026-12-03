@@ -28,21 +28,37 @@ fn pal_fs_ops_smoke() {
 
     // /tmp is a symlink to /private/tmp — open_dir_pinned requires a
     // canonical path (O_NOFOLLOW_ANY), so canonicalize first.
-    let canon_tmp = fs.canonicalize(Path::new("/tmp")).expect("canonicalize /tmp");
-    let dir = fs.open_dir_pinned(&canon_tmp).expect("open_dir_pinned /tmp");
+    let canon_tmp = fs
+        .canonicalize(Path::new("/tmp"))
+        .expect("canonicalize /tmp");
+    let dir = fs
+        .open_dir_pinned(&canon_tmp)
+        .expect("open_dir_pinned /tmp");
     let entries = fs.bulk_entries(dir.as_ref(), 64).expect("bulk_entries");
     assert!(!entries.is_empty(), "expected entries in /tmp");
     println!("bulk_entries(/tmp): {} entries", entries.len());
     for e in entries.iter().take(5) {
-        println!("  {:?} kind={:?} size={}", e.name, e.kind_hint, e.logical_data_bytes);
+        println!(
+            "  {:?} kind={:?} size={}",
+            e.name, e.kind_hint, e.logical_data_bytes
+        );
     }
 
-    let meta = fs.stat_path(Path::new("/etc/hosts")).expect("stat_path").expect("hosts exists");
+    let meta = fs
+        .stat_path(Path::new("/etc/hosts"))
+        .expect("stat_path")
+        .expect("hosts exists");
     assert!(meta.kind != EntryKind::Symlink || meta.logical_data_bytes > 0);
-    println!("hosts meta: kind={:?} size={} ino={}", meta.kind, meta.logical_data_bytes, meta.ino);
+    println!(
+        "hosts meta: kind={:?} size={} ino={}",
+        meta.kind, meta.logical_data_bytes, meta.ino
+    );
 
     let sfs = fs.statfs(Path::new("/")).expect("statfs /");
-    println!("statfs /: bsize={} blocks={} avail={}", sfs.f_bsize, sfs.f_blocks, sfs.f_bavail);
+    println!(
+        "statfs /: bsize={} blocks={} avail={}",
+        sfs.f_bsize, sfs.f_blocks, sfs.f_bavail
+    );
     assert!(sfs.f_blocks > 0);
 }
 
@@ -62,11 +78,19 @@ fn pal_volume_ops_smoke() {
         println!("  {} ({})", m.path.display(), m.fstype);
     }
 
-    let data = mounts.iter().find(|m| m.path == Path::new("/System/Volumes/Data"))
+    let data = mounts
+        .iter()
+        .find(|m| m.path == Path::new("/System/Volumes/Data"))
         .or_else(|| mounts.iter().nth(1));
     if let Some(m) = data {
         let attrs = vol.volume_attrs(&m.path).expect("volume_attrs");
-        println!("volume_attrs {}: uuid={:?} used={:?} quota={:?}", m.path.display(), attrs.uuid, attrs.space_used, attrs.quota_size);
+        println!(
+            "volume_attrs {}: uuid={:?} used={:?} quota={:?}",
+            m.path.display(),
+            attrs.uuid,
+            attrs.space_used,
+            attrs.quota_size
+        );
     }
 }
 
@@ -82,10 +106,18 @@ fn pal_proc_ops_smoke() {
     let procs = proc.list_processes().expect("list_processes");
     assert!(!procs.is_empty());
     println!("processes: {}", procs.len());
-    let me = procs.iter().find(|p| p.pid == std::process::id()).expect("self in proc list");
-    println!("self: pid={} comm={:?} denied={} zombie={}", me.pid, me.comm, me.denied, me.zombie);
+    let me = procs
+        .iter()
+        .find(|p| p.pid == std::process::id())
+        .expect("self in proc list");
+    println!(
+        "self: pid={} comm={:?} denied={} zombie={}",
+        me.pid, me.comm, me.denied, me.zombie
+    );
 
-    let paths = proc.proc_paths(std::process::id()).expect("proc_paths self");
+    let paths = proc
+        .proc_paths(std::process::id())
+        .expect("proc_paths self");
     println!("self paths: {} refs", paths.len());
     assert!(!paths.is_empty(), "expected cwd/exe refs for self");
     for r in paths.iter().take(6) {
@@ -101,10 +133,16 @@ fn pal_canonicalize_and_exists() {
     }
     let pal = MacOsPal::new();
     let fs = pal.fs.as_ref();
-    let canon = fs.canonicalize(Path::new("/tmp")).expect("canonicalize /tmp");
+    let canon = fs
+        .canonicalize(Path::new("/tmp"))
+        .expect("canonicalize /tmp");
     println!("canon /tmp -> {}", canon.display());
-    assert!(fs.exists_lstat(Path::new("/etc/hosts")).expect("exists_lstat"));
-    assert!(!fs.exists_lstat(Path::new("/nonexistent-hmcm-path-xyz")).expect("exists_lstat missing"));
+    assert!(fs
+        .exists_lstat(Path::new("/etc/hosts"))
+        .expect("exists_lstat"));
+    assert!(!fs
+        .exists_lstat(Path::new("/nonexistent-hmcm-path-xyz"))
+        .expect("exists_lstat missing"));
 }
 
 #[test]
@@ -145,7 +183,10 @@ fn vol_attrs_bisect() {
         let spec = AttrSpec::new().vol(acc);
         match attrs::getattrlist(Path::new("/"), &spec, 0) {
             Ok(_) => println!("cum thru {name}: OK"),
-            Err(e) => { println!("cum thru {name}: ERR {e:?}"); break; }
+            Err(e) => {
+                println!("cum thru {name}: ERR {e:?}");
+                break;
+            }
         }
     }
 }
@@ -157,13 +198,29 @@ fn vol_attrs_hexdump() {
         return;
     }
     use hmcm_macos::attrs;
-    let raw = attrs::debug_getattrlist_raw(Path::new("/"), &hmcm_macos::vol::VOLUME_ATTR_SPEC, 0).expect("raw");
-    println!("record len field: {}", u32::from_le_bytes(raw[0..4].try_into().unwrap()));
+    let raw = attrs::debug_getattrlist_raw(Path::new("/"), &hmcm_macos::vol::VOLUME_ATTR_SPEC, 0)
+        .expect("raw");
+    println!(
+        "record len field: {}",
+        u32::from_le_bytes(raw[0..4].try_into().unwrap())
+    );
     for (i, chunk) in raw.chunks(16).enumerate() {
         print!("{:04x}: ", i * 16);
-        for b in chunk { print!("{:02x} ", b); }
+        for b in chunk {
+            print!("{:02x} ", b);
+        }
         print!(" |");
-        for b in chunk { let c = *b as char; print!("{}", if c.is_ascii_graphic() || c == ' ' { c } else { '.' }); }
+        for b in chunk {
+            let c = *b as char;
+            print!(
+                "{}",
+                if c.is_ascii_graphic() || c == ' ' {
+                    c
+                } else {
+                    '.'
+                }
+            );
+        }
         println!("|");
     }
 }

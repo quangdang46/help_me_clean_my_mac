@@ -50,7 +50,9 @@ pub fn is_valid_plan_id(s: &str) -> bool {
         return false;
     }
     b[..8].iter().all(|c| c.is_ascii_digit())
-        && b[9..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && b[9..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
 /// Sanitize + bound a basename for the entry filename.
@@ -132,8 +134,12 @@ pub fn parse_layout(rel: &Path) -> Option<LayoutParts> {
     if comps.next().is_some() {
         return None;
     }
-    let Component::Normal(plan_os) = plan else { return None };
-    let Component::Normal(name_os) = name else { return None };
+    let Component::Normal(plan_os) = plan else {
+        return None;
+    };
+    let Component::Normal(name_os) = name else {
+        return None;
+    };
     let plan_id = plan_os.to_str()?;
     let name = name_os.to_str()?;
     if !is_valid_plan_id(plan_id) {
@@ -364,25 +370,30 @@ mod tests {
     fn plan_id_format() {
         assert!(is_valid_plan_id("20261203-a1b2c3"));
         assert!(!is_valid_plan_id("20261203-A1B2C3")); // uppercase rejected
-        assert!(!is_valid_plan_id("2026120-a1b2c3"));  // 7 digits
+        assert!(!is_valid_plan_id("2026120-a1b2c3")); // 7 digits
         assert!(!is_valid_plan_id("202612030-a1b2c3")); // 9 digits
-        assert!(!is_valid_plan_id("20261203-a1b2c"));   // 5 rand chars
+        assert!(!is_valid_plan_id("20261203-a1b2c")); // 5 rand chars
         assert!(!is_valid_plan_id("20261203-a1b2c34")); // 7 rand chars
-        assert!(!is_valid_plan_id("abcdefgh-a1b2c3"));  // non-digit date
+        assert!(!is_valid_plan_id("abcdefgh-a1b2c3")); // non-digit date
     }
 
     #[test]
     fn sanitize_ascii() {
         assert_eq!(entry_basename("normal-file.txt"), "normal-file.txt");
         assert_eq!(entry_basename("a b\tc\nd"), "a_b_c_d");
-        assert_eq!(entry_basename("under_score-dash.dot"), "under_score-dash.dot");
+        assert_eq!(
+            entry_basename("under_score-dash.dot"),
+            "under_score-dash.dot"
+        );
     }
 
     #[test]
     fn sanitize_unicode() {
         // emoji/CJK/space/newline → '_'
         let r = entry_basename(" 🚀 final.txt");
-        assert!(r.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'));
+        assert!(r
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'));
         assert!(r.contains('_'));
         let r2 = entry_basename("");
         assert_eq!(r2, "entry");

@@ -79,9 +79,7 @@ impl SkipReason {
             SkipReason::FingerprintChanged => "fingerprint_changed",
             SkipReason::IdentityMismatch => "identity_mismatch",
             SkipReason::CrossDevice => "cross_device",
-            SkipReason::CrossVolumeQuarantineUnavailable => {
-                "cross_volume_quarantine_unavailable"
-            }
+            SkipReason::CrossVolumeQuarantineUnavailable => "cross_volume_quarantine_unavailable",
             SkipReason::ContainsProtectedMarker => "contains_protected_marker",
             SkipReason::FloorMatch => "floor_match",
             SkipReason::ProtectedClass => "protected_class",

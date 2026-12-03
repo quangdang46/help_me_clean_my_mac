@@ -112,11 +112,7 @@ pub fn assemble(checks: Vec<Check>) -> DoctorReport {
             warnings.push(format!("{}: {}", c.id, detail));
         }
         // Structured per-item warnings inside detail.warnings[] (tcc etc.)
-        if let Some(Value::Array(items)) = c
-            .detail
-            .as_ref()
-            .and_then(|d| d.get("warnings"))
-        {
+        if let Some(Value::Array(items)) = c.detail.as_ref().and_then(|d| d.get("warnings")) {
             for it in items {
                 if let Some(s) = it.as_str() {
                     warnings.push(format!("{}: {}", c.id, s));
@@ -328,7 +324,13 @@ pub fn flock_check(held_pid: Option<u32>) -> Check {
 }
 
 /// proc_scan check from a real `ProcessScan` summary — pure assembly.
-pub fn proc_scan_check(pids_seen: u32, pids_denied: u32, fd_done: bool, region_done: bool, truncated: bool) -> Check {
+pub fn proc_scan_check(
+    pids_seen: u32,
+    pids_denied: u32,
+    fd_done: bool,
+    region_done: bool,
+    truncated: bool,
+) -> Check {
     let examined = pids_seen.saturating_sub(pids_denied);
     let coverage_pct = if pids_seen > 0 {
         (examined as f64 / pids_seen as f64) * 100.0
@@ -380,10 +382,7 @@ pub fn disk_check(free_pct: f64, mount: &str) -> Check {
 /// flags that quick_check failed and the index was rebuilt from JSONL.
 pub fn sqlite_check(open_ok: bool, rebuilt: bool, err: Option<String>) -> Check {
     if !open_ok {
-        return Check::fail(
-            "sqlite",
-            json!({"error": err.unwrap_or_default()}),
-        );
+        return Check::fail("sqlite", json!({"error": err.unwrap_or_default()}));
     }
     Check::ok(
         "sqlite",
@@ -522,7 +521,8 @@ fn sqlite_probe(data_root: &Path) -> Check {
         match tempfile::tempdir() {
             Ok(t) => (t.path().join("probe.sqlite"), Some(t)),
             Err(_) => (
-                std::env::temp_dir().join(format!("hmcm-doctor-probe-{}.sqlite", std::process::id())),
+                std::env::temp_dir()
+                    .join(format!("hmcm-doctor-probe-{}.sqlite", std::process::id())),
                 None,
             ),
         }
@@ -699,7 +699,10 @@ fn tool_probe(id: &str, path: &str) -> Check {
             id,
             json!({"path": path, "detail": format!("version rc!=0: {}", err.trim())}),
         ),
-        None => Check::warn(id, json!({"path": path, "detail": "version probe timed out"})),
+        None => Check::warn(
+            id,
+            json!({"path": path, "detail": "version probe timed out"}),
+        ),
     }
 }
 
@@ -747,7 +750,10 @@ fn adapters_probe() -> Check {
     // GAP(uh1): adapter catalog directory is owned by the policy bead.
     // We probe the plausible locations and validate TOML parseability.
     let mut dirs = vec![
-        crate::paths::home_dir().join(".config").join("hmcm").join("adapters"),
+        crate::paths::home_dir()
+            .join(".config")
+            .join("hmcm")
+            .join("adapters"),
         crate::paths::data_root().join("adapters"),
     ];
     let mut loaded = 0u32;
@@ -823,7 +829,10 @@ fn journal_probe(data_root: &Path) -> Check {
                 f.seek(SeekFrom::Start(start)).ok()?;
                 let mut buf = String::new();
                 f.read_to_string(&mut buf).ok()?;
-                buf.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string)
+                buf.lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(str::to_string)
             });
             let (seq, last_kind) = tail
                 .and_then(|l| serde_json::from_str::<Value>(&l).ok())
@@ -940,7 +949,7 @@ fn disk_probe(data_root: &Path) -> Check {
     // SAFETY: c valid cstring; st zeroed statfs out-param.
     let rc = unsafe { libc::statfs(c.as_ptr(), &mut st) };
     if rc != 0 {
-        return Check::fail("disk", json!({"error": io_err()}) );
+        return Check::fail("disk", json!({"error": io_err()}));
     }
     let bsize = st.f_bsize as u64;
     let total = (st.f_blocks as u64).saturating_mul(bsize);
@@ -1034,10 +1043,7 @@ mod tests {
     #[test]
     fn assemble_verdict_logic() {
         // all ok → verdict ok
-        let r = assemble(vec![
-            Check::ok("a", "fine"),
-            Check::ok("b", "fine"),
-        ]);
+        let r = assemble(vec![Check::ok("a", "fine"), Check::ok("b", "fine")]);
         assert_eq!(r.verdict, "ok");
         assert!(r.blocking.is_empty());
         assert!(r.warnings.is_empty());
@@ -1059,7 +1065,10 @@ mod tests {
 
     #[test]
     fn assemble_collects_structured_warnings() {
-        let mut c = Check::ok("tcc", json!({"warnings": ["Desktop: denied", "Downloads: denied"]}));
+        let mut c = Check::ok(
+            "tcc",
+            json!({"warnings": ["Desktop: denied", "Downloads: denied"]}),
+        );
         c.warn = true;
         let r = assemble(vec![c]);
         assert!(r.warnings.iter().any(|w| w.contains("Desktop: denied")));
@@ -1079,7 +1088,12 @@ mod tests {
         assert_eq!(obj.len(), 4);
         // check row: only id/ok/detail keys when warn=false
         let check = &obj["checks"][0];
-        let keys: Vec<&str> = check.as_object().unwrap().keys().map(|s| s.as_str()).collect();
+        let keys: Vec<&str> = check
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|s| s.as_str())
+            .collect();
         assert!(keys.contains(&"id"));
         assert!(keys.contains(&"ok"));
         assert!(keys.contains(&"detail"));

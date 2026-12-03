@@ -166,9 +166,7 @@ fn is_sacred_marker(name: &OsStr, is_dir: bool, is_symlink: bool) -> bool {
         return true;
     }
     is_dir
-        && (name == OsStr::new(".git")
-            || name == OsStr::new(".hg")
-            || name == OsStr::new(".svn"))
+        && (name == OsStr::new(".git") || name == OsStr::new(".hg") || name == OsStr::new(".svn"))
 }
 
 fn entry_kind(e: &BulkEntry) -> EntryKind {
@@ -406,7 +404,11 @@ mod tests {
         fn entry(name: &str, is_dir: bool, is_symlink: bool, flags: FsFlags) -> BulkEntry {
             BulkEntry {
                 name: OsString::from(name),
-                kind_hint: if is_dir { EntryKind::Dir } else { EntryKind::File },
+                kind_hint: if is_dir {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                },
                 is_symlink,
                 is_dir,
                 logical_data_bytes: 100,
@@ -426,7 +428,9 @@ mod tests {
     impl FsOps for FakeFs {
         fn open_dir_pinned(&self, canon: &Path) -> Result<SharedFd, HmcmError> {
             if self.dirs.contains_key(canon) {
-                Ok(Arc::new(FakeFd { path: canon.to_path_buf() }))
+                Ok(Arc::new(FakeFd {
+                    path: canon.to_path_buf(),
+                }))
             } else {
                 Err(HmcmError::NotFound(canon.display().to_string()))
             }
@@ -448,20 +452,60 @@ mod tests {
             drained.insert(p.clone());
             Ok(self.dirs.get(&p).cloned().unwrap_or_default())
         }
-        fn stat_at(&self, _d: Option<&dyn Fd>, _n: &OsStr) -> Result<Option<FsMeta>, HmcmError> { unimplemented!() }
-        fn stat_path(&self, _p: &Path) -> Result<Option<FsMeta>, HmcmError> { unimplemented!() }
-        fn unlink_at(&self, _d: &dyn Fd, _n: &OsStr, _f: UnlinkFlags) -> Result<(), HmcmError> { unimplemented!() }
-        fn rename_atx(&self, _s: &dyn Fd, _sn: &OsStr, _d: &dyn Fd, _dn: &OsStr, _f: RenameFlags) -> Result<(), HmcmError> { unimplemented!() }
-        fn open_file_at(&self, _d: Option<&dyn Fd>, _p: &Path, _f: OpenFlags) -> Result<SharedFd, HmcmError> { unimplemented!() }
-        fn fullfsync_file(&self, _f: &dyn Fd) -> Result<(), HmcmError> { unimplemented!() }
-        fn fullfsync_dir(&self, _d: &dyn Fd) -> Result<(), HmcmError> { unimplemented!() }
-        fn write_at(&self, _f: &dyn Fd, _b: &[u8]) -> Result<usize, HmcmError> { unimplemented!() }
-        fn read_at(&self, _f: &dyn Fd, _b: &mut [u8]) -> Result<usize, HmcmError> { unimplemented!() }
-        fn canonicalize(&self, p: &Path) -> Result<PathBuf, HmcmError> { Ok(p.to_path_buf()) }
-        fn statfs(&self, _p: &Path) -> Result<StatFs, HmcmError> { unimplemented!() }
-        fn exists_lstat(&self, _p: &Path) -> Result<bool, HmcmError> { unimplemented!() }
-        fn caps(&self) -> FsCaps { FsCaps::default() }
-        fn probe_caps(&self) -> Result<FsCaps, HmcmError> { Ok(FsCaps::default()) }
+        fn stat_at(&self, _d: Option<&dyn Fd>, _n: &OsStr) -> Result<Option<FsMeta>, HmcmError> {
+            unimplemented!()
+        }
+        fn stat_path(&self, _p: &Path) -> Result<Option<FsMeta>, HmcmError> {
+            unimplemented!()
+        }
+        fn unlink_at(&self, _d: &dyn Fd, _n: &OsStr, _f: UnlinkFlags) -> Result<(), HmcmError> {
+            unimplemented!()
+        }
+        fn rename_atx(
+            &self,
+            _s: &dyn Fd,
+            _sn: &OsStr,
+            _d: &dyn Fd,
+            _dn: &OsStr,
+            _f: RenameFlags,
+        ) -> Result<(), HmcmError> {
+            unimplemented!()
+        }
+        fn open_file_at(
+            &self,
+            _d: Option<&dyn Fd>,
+            _p: &Path,
+            _f: OpenFlags,
+        ) -> Result<SharedFd, HmcmError> {
+            unimplemented!()
+        }
+        fn fullfsync_file(&self, _f: &dyn Fd) -> Result<(), HmcmError> {
+            unimplemented!()
+        }
+        fn fullfsync_dir(&self, _d: &dyn Fd) -> Result<(), HmcmError> {
+            unimplemented!()
+        }
+        fn write_at(&self, _f: &dyn Fd, _b: &[u8]) -> Result<usize, HmcmError> {
+            unimplemented!()
+        }
+        fn read_at(&self, _f: &dyn Fd, _b: &mut [u8]) -> Result<usize, HmcmError> {
+            unimplemented!()
+        }
+        fn canonicalize(&self, p: &Path) -> Result<PathBuf, HmcmError> {
+            Ok(p.to_path_buf())
+        }
+        fn statfs(&self, _p: &Path) -> Result<StatFs, HmcmError> {
+            unimplemented!()
+        }
+        fn exists_lstat(&self, _p: &Path) -> Result<bool, HmcmError> {
+            unimplemented!()
+        }
+        fn caps(&self) -> FsCaps {
+            FsCaps::default()
+        }
+        fn probe_caps(&self) -> Result<FsCaps, HmcmError> {
+            Ok(FsCaps::default())
+        }
     }
 
     fn tree_fs() -> FakeFs {
@@ -490,7 +534,10 @@ mod tests {
     fn clean_tree_is_clean() {
         let root = PathBuf::from("/cand");
         let mut fs = FakeFs::new();
-        fs.add_dir(&root, vec![FakeFs::entry("a.txt", false, false, FsFlags::empty())]);
+        fs.add_dir(
+            &root,
+            vec![FakeFs::entry("a.txt", false, false, FsFlags::empty())],
+        );
         let cfg = StowawayConfig::default();
         let rep = stowaway_scan(&fs, &root, &cfg, None).unwrap();
         assert_eq!(rep.scan, StowawayScan::Clean);
@@ -512,7 +559,10 @@ mod tests {
     fn git_file_is_not_sacred() {
         let root = PathBuf::from("/cand");
         let mut fs = FakeFs::new();
-        fs.add_dir(&root, vec![FakeFs::entry(".git", false, false, FsFlags::empty())]);
+        fs.add_dir(
+            &root,
+            vec![FakeFs::entry(".git", false, false, FsFlags::empty())],
+        );
         let rep = stowaway_scan(&fs, &root, &StowawayConfig::default(), None).unwrap();
         assert_eq!(rep.scan, StowawayScan::Clean);
     }
@@ -535,7 +585,10 @@ mod tests {
     fn unrecognized_content_is_found_when_predicate_supplied() {
         let root = PathBuf::from("/cand");
         let mut fs = FakeFs::new();
-        fs.add_dir(&root, vec![FakeFs::entry("notes.txt", false, false, FsFlags::empty())]);
+        fs.add_dir(
+            &root,
+            vec![FakeFs::entry("notes.txt", false, false, FsFlags::empty())],
+        );
         let prov = |e: &AuditEntry| {
             if e.name == "notes.txt" {
                 Provenance::Unrecognized
@@ -561,8 +614,14 @@ mod tests {
                 FakeFs::entry("sub", true, false, FsFlags::empty()),
             ],
         );
-        fs.add_dir(&root.join("sub"), vec![FakeFs::entry("c", false, false, FsFlags::empty())]);
-        let cfg = StowawayConfig { max_entries: 2, ..Default::default() };
+        fs.add_dir(
+            &root.join("sub"),
+            vec![FakeFs::entry("c", false, false, FsFlags::empty())],
+        );
+        let cfg = StowawayConfig {
+            max_entries: 2,
+            ..Default::default()
+        };
         let rep = stowaway_scan(&fs, &root, &cfg, None).unwrap();
         assert!(rep.walk.budget_exhausted);
         assert!(!rep.walk.complete());
@@ -574,10 +633,22 @@ mod tests {
     fn depth_cap_truncation_is_fail_closed() {
         let root = PathBuf::from("/cand");
         let mut fs = FakeFs::new();
-        fs.add_dir(&root, vec![FakeFs::entry("d1", true, false, FsFlags::empty())]);
-        fs.add_dir(&root.join("d1"), vec![FakeFs::entry("d2", true, false, FsFlags::empty())]);
-        fs.add_dir(&root.join("d1").join("d2"), vec![FakeFs::entry("x", false, false, FsFlags::empty())]);
-        let cfg = StowawayConfig { max_depth: 1, ..Default::default() };
+        fs.add_dir(
+            &root,
+            vec![FakeFs::entry("d1", true, false, FsFlags::empty())],
+        );
+        fs.add_dir(
+            &root.join("d1"),
+            vec![FakeFs::entry("d2", true, false, FsFlags::empty())],
+        );
+        fs.add_dir(
+            &root.join("d1").join("d2"),
+            vec![FakeFs::entry("x", false, false, FsFlags::empty())],
+        );
+        let cfg = StowawayConfig {
+            max_depth: 1,
+            ..Default::default()
+        };
         let rep = stowaway_scan(&fs, &root, &cfg, None).unwrap();
         assert_eq!(rep.walk.depth_truncated_dirs, 1);
         assert_eq!(rep.scan, StowawayScan::BudgetExhausted);
@@ -596,7 +667,10 @@ mod tests {
         );
         fs.add_dir(&root.join("d1"), vec![]);
         fs.add_dir(&root.join("d2"), vec![]);
-        let cfg = StowawayConfig { max_open_fds: 2, ..Default::default() };
+        let cfg = StowawayConfig {
+            max_open_fds: 2,
+            ..Default::default()
+        };
         let rep = stowaway_scan(&fs, &root, &cfg, None).unwrap();
         // root fd + one pending child = 2; second child is fd-limited
         assert!(rep.walk.fd_limited_dirs >= 1 || rep.walk.incomplete);
@@ -608,9 +682,15 @@ mod tests {
         let root = PathBuf::from("/cand");
         let mut fs = FakeFs::new();
         // symlink to a dir: is_symlink=true, is_dir=true — must not descend
-        fs.add_dir(&root, vec![FakeFs::entry("slink", true, true, FsFlags::empty())]);
+        fs.add_dir(
+            &root,
+            vec![FakeFs::entry("slink", true, true, FsFlags::empty())],
+        );
         // even if a dir existed at that path it must not be opened
-        fs.add_dir(&root.join("slink"), vec![FakeFs::entry("secret", false, false, FsFlags::empty())]);
+        fs.add_dir(
+            &root.join("slink"),
+            vec![FakeFs::entry("secret", false, false, FsFlags::empty())],
+        );
         let rep = stowaway_scan(&fs, &root, &StowawayConfig::default(), None).unwrap();
         assert_eq!(rep.walk.entries.len(), 1);
         assert_eq!(rep.scan, StowawayScan::Clean);
@@ -629,8 +709,19 @@ mod tests {
     fn protect_marker_at_any_depth_is_sacred() {
         let root = PathBuf::from("/cand");
         let mut fs = FakeFs::new();
-        fs.add_dir(&root, vec![FakeFs::entry("sub", true, false, FsFlags::empty())]);
-        fs.add_dir(&root.join("sub"), vec![FakeFs::entry(".hmcm-protect", false, false, FsFlags::empty())]);
+        fs.add_dir(
+            &root,
+            vec![FakeFs::entry("sub", true, false, FsFlags::empty())],
+        );
+        fs.add_dir(
+            &root.join("sub"),
+            vec![FakeFs::entry(
+                ".hmcm-protect",
+                false,
+                false,
+                FsFlags::empty(),
+            )],
+        );
         let rep = stowaway_scan(&fs, &root, &StowawayConfig::default(), None).unwrap();
         assert_eq!(rep.scan, StowawayScan::Found);
         assert_eq!(rep.sacred_paths, vec![PathBuf::from("sub/.hmcm-protect")]);

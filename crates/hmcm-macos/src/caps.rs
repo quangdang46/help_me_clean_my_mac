@@ -117,7 +117,12 @@ impl Drop for FdGuard {
 /// Open `path` as a directory fd (`O_RDONLY|O_DIRECTORY|O_CLOEXEC`).
 fn open_dir(path: &CStr) -> Option<FdGuard> {
     // SAFETY: path is NUL-terminated via CStr; flags are valid.
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     FdGuard::new(fd)
 }
 
@@ -158,7 +163,10 @@ pub fn probe_o_nofollow_any() -> bool {
     match e {
         libc::ELOOP | consts::ENOTCAPABLE => true,
         other => {
-            debug!(errno = other, "caps: unexpected errno probing O_NOFOLLOW_ANY");
+            debug!(
+                errno = other,
+                "caps: unexpected errno probing O_NOFOLLOW_ANY"
+            );
             false
         }
     }
@@ -205,7 +213,12 @@ pub fn probe_at_resolve_beneath() -> bool {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: dir valid; ".." NUL-terminated; st is a valid out-pointer.
     let ret = unsafe {
-        libc::fstatat(dir.0, c"..".as_ptr(), st.as_mut_ptr(), consts::AT_RESOLVE_BENEATH)
+        libc::fstatat(
+            dir.0,
+            c"..".as_ptr(),
+            st.as_mut_ptr(),
+            consts::AT_RESOLVE_BENEATH,
+        )
     };
     if ret == 0 {
         return false; // ".." resolved — flag ignored or unenforced.
@@ -291,7 +304,13 @@ pub fn probe_getattrlistbulk() -> bool {
     let mut buf = vec![0u8; 64 * 1024];
     // SAFETY: root valid dirfd; al/buf valid for the call; options=0.
     let ret = unsafe {
-        libc::getattrlistbulk(root.0, &mut al as *mut _ as *mut libc::c_void, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+        libc::getattrlistbulk(
+            root.0,
+            &mut al as *mut _ as *mut libc::c_void,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+            0,
+        )
     };
     ret >= 0
 }
@@ -359,7 +378,12 @@ fn probe_fullfsync_dir() -> bool {
         Err(_) => return false,
     };
     // SAFETY: c_path valid; fd closed by guard.
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     let Some(g) = FdGuard::new(fd) else {
         let _ = std::fs::remove_dir_all(&dir);
         return false;

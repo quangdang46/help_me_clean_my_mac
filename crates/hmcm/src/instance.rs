@@ -22,7 +22,9 @@ pub enum InstanceError {
     /// Another live instance holds the lock. Carries the diagnostic pid
     /// recorded in the lock file (may be `None`/stale — flock, not the
     /// pid, is authoritative).
-    AlreadyRunning { pid: Option<u32> },
+    AlreadyRunning {
+        pid: Option<u32>,
+    },
     Io(io::Error),
 }
 

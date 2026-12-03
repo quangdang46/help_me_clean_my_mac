@@ -94,7 +94,10 @@ impl Ledger {
         for e in std::fs::read_dir(dir)? {
             let e = e?;
             let name = e.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name.strip_prefix("ledger.").and_then(|s| s.strip_suffix(".jsonl")) {
+            if let Some(rest) = name
+                .strip_prefix("ledger.")
+                .and_then(|s| s.strip_suffix(".jsonl"))
+            {
                 if let Ok(idx) = rest.parse::<u32>() {
                     if best.as_ref().map(|(i, _)| idx > *i).unwrap_or(true) {
                         best = Some((idx, e.path()));
@@ -203,7 +206,9 @@ impl Ledger {
     fn rotate(&mut self) -> Result<(), HmcmError> {
         self.current.sync_all()?;
         self.current_index += 1;
-        let path = self.dir.join(format!("ledger.{:04}.jsonl", self.current_index));
+        let path = self
+            .dir
+            .join(format!("ledger.{:04}.jsonl", self.current_index));
         self.current = crate::fsync::create_durable_file(&path)
             .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger rotate: {e}")))?;
         self.current_bytes = 0;
