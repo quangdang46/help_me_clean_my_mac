@@ -536,6 +536,7 @@ fn decide_ctx(coverage: Coverage) -> DecisionCtx {
         suspended_categories: Default::default(),
         tcc_gated_roots: vec![],
         open_files: vec![],
+        open_files_index: None,
         lease_index: vec![],
         stowaway: StowawayScan::NotRun,
         worktree_state: None,

@@ -194,6 +194,12 @@ pub struct DecisionCtx {
     pub tcc_gated_roots: Vec<PathBuf>,
     /// Open-file index (path + canonical forms) for `intersects` checks.
     pub open_files: Vec<ProcPathRef>,
+    /// Optional precomputed ancestor index over `open_files` — built once
+    /// per scan cycle, shared by Arc across candidates (lzw). When `Some`,
+    /// `evaluate_vetoes` answers the intersection in O(1) instead of
+    /// scanning every open file per candidate. `None` → linear fallback
+    /// (correct for tests/replay/small inputs).
+    pub open_files_index: Option<Arc<OpenFilesIndex>>,
     /// Full lease table for ancestor matching. Candidate-local lease refs
     /// arrive on `EvidenceBundle::leases`; ancestor leases live here.
     pub lease_index: Vec<Lease>,
@@ -281,6 +287,52 @@ pub fn open_files_intersect(canon: &Path, open_files: &[ProcPathRef]) -> bool {
                 .map(|c| c == canon || c.starts_with(canon))
                 .unwrap_or(false)
     })
+}
+
+/// Precomputed ancestor-or-self set over every open-file `path` and
+/// `canonical`. `f.starts_with(canon)` ⟺ `canon` is an ancestor-or-self
+/// of `f`, so [`OpenFilesIndex::intersects`] is exactly equivalent to
+/// [`open_files_intersect`] but O(1) per candidate instead of O(open
+/// files) — the difference between ~3B path compares and ~111k hash
+/// lookups on a full Caches scan (bead lzw).
+#[derive(Debug, Default)]
+pub struct OpenFilesIndex {
+    ancestors: HashSet<PathBuf>,
+}
+
+impl OpenFilesIndex {
+    /// Build the index once per cycle. Cost is O(Σ path depth) inserts —
+    /// shared prefixes dedupe in the set, so real-world size stays far
+    /// below open_files × depth.
+    pub fn from_refs(open_files: &[ProcPathRef]) -> Self {
+        let mut ancestors = HashSet::new();
+        for r in open_files {
+            for p in r.path.ancestors() {
+                ancestors.insert(p.to_path_buf());
+            }
+            if let Some(c) = &r.canonical {
+                for p in c.ancestors() {
+                    ancestors.insert(p.to_path_buf());
+                }
+            }
+        }
+        OpenFilesIndex { ancestors }
+    }
+
+    /// `true` iff some open file equals `canon` or lives inside its tree —
+    /// identical semantics to `open_files_intersect`.
+    pub fn intersects(&self, canon: &Path) -> bool {
+        self.ancestors.contains(canon)
+    }
+
+    /// Number of distinct ancestor paths indexed (diagnostics/tests).
+    pub fn len(&self) -> usize {
+        self.ancestors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ancestors.is_empty()
+    }
 }
 
 /// Worktree-specific vetoes (E7): locked / submodules / in-progress op.
@@ -396,7 +448,11 @@ pub fn evaluate_vetoes(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Vec<SkipReas
     if exec {
         v.push(SkipReason::ExecutableRunning);
     }
-    if open_files_intersect(canon, &ctx.open_files) && !v.contains(&SkipReason::ProcessUsing) {
+    let open_hit = match &ctx.open_files_index {
+        Some(idx) => idx.intersects(canon),
+        None => open_files_intersect(canon, &ctx.open_files),
+    };
+    if open_hit && !v.contains(&SkipReason::ProcessUsing) {
         v.push(SkipReason::ProcessUsing);
     }
 
@@ -465,6 +521,7 @@ mod tests {
             suspended_categories: HashSet::new(),
             tcc_gated_roots: vec![],
             open_files: vec![],
+            open_files_index: None,
             lease_index: vec![],
             stowaway: StowawayScan::NotRun,
             worktree_state: None,

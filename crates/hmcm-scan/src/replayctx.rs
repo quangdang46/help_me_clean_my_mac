@@ -148,6 +148,9 @@ impl DecisionCtxSnapshot {
                 .collect::<HashSet<_>>(),
             tcc_gated_roots: self.tcc_gated_roots.clone(),
             open_files: self.open_files.clone(),
+            // Index is a per-cycle perf cache — rebuilt by the caller or
+            // left None (linear fallback) for replay scale.
+            open_files_index: None,
             lease_index: self.lease_index.clone(),
             stowaway: self.stowaway,
             worktree_state: self.worktree_state,

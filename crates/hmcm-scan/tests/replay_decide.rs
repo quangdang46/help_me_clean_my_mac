@@ -122,6 +122,7 @@ fn ctx_with_policy() -> (DecisionCtx, StaticPolicy) {
         suspended_categories: HashSet::new(),
         tcc_gated_roots: vec![],
         open_files: vec![],
+        open_files_index: None,
         lease_index: vec![],
         stowaway: StowawayScan::NotRun,
         worktree_state: None,
