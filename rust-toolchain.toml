@@ -2,6 +2,6 @@
 # rust-version in Cargo.toml is the hard floor; this file keeps local
 # `cargo` invocations on a known-good channel for contributors/CI.
 [toolchain]
-channel = "1.85.0"
+channel = "1.89.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
