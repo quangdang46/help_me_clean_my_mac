@@ -1,22 +1,16 @@
-//! Lease persistence abstraction.
+//! Lease persistence.
 //!
-//! GAP (store integration): `hmcm-store` already has a `leases` SQLite table
-//! (`schema.sql`), a `LeaseRow` (`rows.rs`), and a `lease_event` ledger kind
-//! (`ledger.rs`), but the `Store` worker API (`store.rs::StoreCmd`) exposes
-//! NO lease commands — only journal/ledger/decision upserts. p3A owns
-//! hmcm-store, so this bead does NOT add `StoreCmd::UpsertLease` /
-//! `DeleteLease` / lease queries there.
+//! Two implementations of [`LeaseStore`]:
+//! - [`MemoryLeaseStore`] — process-lifetime map (tests, `--no-daemon` runs).
+//! - [`StoreLeaseStore`] — durable adapter over `hmcm_store::Store`
+//!   (`lease_records` table: `lease_id` PK + JSON payload + indexed
+//!   `expires_at`, added by p3A). `PersistedLease` serializes whole into
+//!   `payload`; `lease.expires_at` feeds the indexed column so
+//!   `lease_expiring_before` can serve sweeper queries later.
 //!
-//! Needed store extension (bead note for whoever wires the daemon):
-//!   - `StoreCmd::UpsertLease { row: LeaseRow, reply }`
-//!   - `StoreCmd::DeleteLease { key, reply }` (or upsert with tombstone)
-//!   - a read path `Store::leases()` / `leases_expiring_before(ts)` backed
-//!     by `idx_lease_exp`, plus `lease_event` ledger appends for
-//!     acquire/heartbeat/expire/rotate transitions (telemetry-grade).
-//!
-//! Until then `LeaseManager` runs on `MemoryLeaseStore` (or any impl of
-//! [`LeaseStore`]); leases are in-memory authoritative for the daemon
-//! lifetime and reload best-effort after restart.
+//! `lease_event` ledger appends for acquire/heartbeat/expire/rotate
+//! transitions are the caller's job (daemon wires journal writes); this
+//! port only owns the record table.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -100,6 +94,45 @@ impl LeaseStore for MemoryLeaseStore {
     }
 }
 
+/// Durable [`LeaseStore`] over `hmcm_store::Store` (`lease_records` table).
+/// `PersistedLease` is JSON-encoded into `payload`; `expires_at` indexes
+/// `lease.expires_at` (wall deadline) for sweeper queries.
+pub struct StoreLeaseStore {
+    store: hmcm_store::Store,
+}
+
+impl StoreLeaseStore {
+    pub fn new(store: hmcm_store::Store) -> Self {
+        Self { store }
+    }
+}
+
+impl LeaseStore for StoreLeaseStore {
+    fn load_all(&self) -> Vec<PersistedLease> {
+        self.store
+            .lease_load_all()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|row| serde_json::from_str::<PersistedLease>(&row.payload).ok())
+            .collect()
+    }
+
+    fn upsert(&self, rec: &PersistedLease) -> Result<(), String> {
+        let payload = serde_json::to_string(rec).map_err(|e| e.to_string())?;
+        self.store
+            .lease_upsert(hmcm_store::rows::LeaseRecordRow {
+                lease_id: rec.lease_id.clone(),
+                payload,
+                expires_at: rec.lease.expires_at,
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, lease_id: &str) -> Result<(), String> {
+        self.store.lease_delete(lease_id).map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +174,31 @@ mod tests {
         assert_eq!(loaded[0].state, r.state);
         s.remove(&r.lease_id).unwrap();
         assert!(s.load_all().is_empty());
+    }
+
+    #[test]
+    fn store_backed_roundtrip_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = hmcm_testkit::manual_clock();
+        let (store, _) = hmcm_store::Store::open(&dir.path().to_path_buf(), clock).unwrap();
+        let ls = StoreLeaseStore::new(store.clone());
+
+        let r = sample();
+        ls.upsert(&r).unwrap();
+        let loaded = ls.load_all();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].lease_id, r.lease_id);
+        assert_eq!(loaded[0].state, r.state);
+
+        // Durable across reopen.
+        drop(ls);
+        drop(store);
+        let clock2 = hmcm_testkit::manual_clock();
+        let (store2, _) = hmcm_store::Store::open(&dir.path().to_path_buf(), clock2).unwrap();
+        let ls2 = StoreLeaseStore::new(store2);
+        assert_eq!(ls2.load_all().len(), 1);
+
+        ls2.remove(&r.lease_id).unwrap();
+        assert!(ls2.load_all().is_empty());
     }
 }
