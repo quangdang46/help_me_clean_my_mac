@@ -25,7 +25,7 @@
 //!
 //! Run: `cargo test -p hmcm-scan --test x5u_suites -- --nocapture`
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use hmcm_core::clock::Timestamp;
@@ -415,10 +415,9 @@ fn coverage_tier_ceiling_matrix() {
         // for telemetry, NOT part of clean_for_safe (documented scope).
         ("region_sweep_incomplete_ok", Box::new(|c: &mut Coverage| c.region_sweep_completed = false)),
         ("tcc_fda_denied", Box::new(|c: &mut Coverage| c.tcc.fda = Some(false))),
-        // IMPLEMENTED v1 contract: fda=None (untest ed) does NOT fail
-        // clean_for_safe — only explicit Some(false) does. Documented
-        // here; flagged for spec review (untested TCC certifying SAFE).
-        ("tcc_fda_unknown_ok", Box::new(|c: &mut Coverage| c.tcc.fda = None)),
+        // fail-closed (5800a74): untested FDA is NOT proof of access —
+        // clean_for_safe requires fda == Some(true).
+        ("tcc_fda_unknown", Box::new(|c: &mut Coverage| c.tcc.fda = None)),
         ("folders_denied", Box::new(|c: &mut Coverage| {
             c.tcc.folders_denied.push(PathBuf::from("/Users/test/Library/Mail"));
         })),
@@ -435,9 +434,9 @@ fn coverage_tier_ceiling_matrix() {
         let ceiling = cov.tier_ceiling();
         let clean = cov.clean_for_safe();
         eprintln!("[coverage {name}] clean_for_safe={clean} tier_ceiling={ceiling:?}");
-        if name == "clean" || name == "region_sweep_incomplete_ok" || name == "tcc_fda_unknown_ok" {
-            // spec §5.1 v1: region_sweep is telemetry; fda=None is "untested"
-            // and does not fail clean_for_safe (implemented contract).
+        if name == "clean" || name == "region_sweep_incomplete_ok" {
+            // spec §5.1 v1: region_sweep is telemetry, not a gate;
+            // fda=None fails closed per 5800a74.
             assert_eq!(ceiling, Tier::Safe, "case {name}");
         } else {
             assert!(!clean, "case {name}");
@@ -889,14 +888,13 @@ fn builtin_catalog_classifies_real_artifacts() {
     assert!(c.rule_id.as_deref().unwrap_or("").contains("rust"));
 
     // cargo registry cache → adapter matches (class=regenerable,
-    // action=report_only). NOTE: classify_by_rule maps Regenerable →
-    // Candidate regardless of action — the report_only ACTION does not
-    // cap the outcome. Flagged to p2R as a possible semantic gap;
-    // asserted here is the ACTUAL contract (adapter step + rule id).
+    // action=report_only). 5800a74: action=report_only caps the outcome
+    // — Regenerable no longer escapes to Candidate.
     let i = input_for(&format!("{real_home}/.cargo/registry/cache"));
     let c = classifier.classify(&i);
     trace("builtin-cargo-registry", &c);
     assert_eq!(c.step, ClassifyStep::Adapter);
+    assert_eq!(c.outcome, ClassOutcome::ReportOnly);
     assert!(c.rule_id.as_deref().unwrap_or("").contains("registry"));
 
     // ~/.cargo/bin → protected (NEVER-list encoded as class=protected)
