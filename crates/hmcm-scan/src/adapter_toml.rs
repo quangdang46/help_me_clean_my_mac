@@ -32,6 +32,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+use hmcm_core::cleaop::is_never_tool_name;
 use hmcm_core::error::HmcmError;
 use hmcm_core::verdict::AdapterClass;
 
@@ -323,6 +324,16 @@ impl ArtifactToml {
                 )));
             }
         }
+        // §11/S21.5 NEVER-list — a `tool` hint naming a never-prune target
+        // is a load error (runtime re-check happens again at dispatch).
+        if let Some(t) = &self.tool {
+            if is_never_tool_name(t) {
+                return Err(invalid(format!(
+                    "file '{}': artifact '{}': tool '{t}' is on the §11 NEVER-list",
+                    file.id, self.name
+                )));
+            }
+        }
         if let Some(d) = self.min_idle_days {
             if !(d.is_finite() && d >= 0.0) {
                 return Err(invalid(format!(
@@ -367,6 +378,15 @@ impl ToolPruneToml {
             return Err(invalid(format!(
                 "file '{}': [[tool_prune]] with empty `tool`",
                 file.id
+            )));
+        }
+        // §11/S21.5 NEVER-list — validated at load AND re-validated at
+        // dispatch (hmcm-exec toolprune). NEVER tools have no ToolKind
+        // variant, so they can never become a CleanOp::PruneToolCache.
+        if is_never_tool_name(&self.tool) {
+            return Err(invalid(format!(
+                "file '{}': [[tool_prune]] tool '{}' is on the §11 NEVER-list",
+                file.id, self.tool
             )));
         }
         if self.commands.is_empty() {

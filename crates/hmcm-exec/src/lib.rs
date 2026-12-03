@@ -15,6 +15,8 @@
 //! - `empty_dirs` (pft) DeleteEmptyDirs + TruncateLog (§24.2/§52.1)
 //! - `verify`     (hyb) post-op signed-delta verification (§22.3)
 //! - `worker`     (di3) single exec-worker + execute() (§23.10)
+//! - `toolprune`  (wp8) PruneToolCache dispatch: fixed argv table, no-shell,
+//!   env-scrubbed, 10min timeout, hard version gate, NEVER-list (S24.2/§11)
 //! - `quarantine`     exec-side QuarantineTxn seam (hmcm-quarantine stub)
 //! - `fsutil`/`cancel` shared fd-relative helpers + cancel token
 //!
@@ -34,6 +36,7 @@ pub mod quarantine;
 pub mod ratelimit;
 pub mod revalidate;
 pub mod taxonomy;
+pub mod toolprune;
 pub mod verify;
 pub mod worker;
 
@@ -49,6 +52,11 @@ pub use ratelimit::{ExecLimits, RateLimiter};
 pub use revalidate::{revalidate_l4, L4Context, L4Hooks, NoopL4Hooks, ToolRunOutput, VolumeView};
 pub use taxonomy::{
     contract_for_op, recovery_contract, FailureClass, RecoveryContract, TerminalState,
+};
+pub use toolprune::{
+    default_path_env, never_fragment_hit, parse_tool_version, version_gate, PruneCommandSpec,
+    PruneReject, PruneRunRecord, ResolvedPrune, ToolPruneEntry, ToolPruneHooks, ToolPruneRegistry,
+    ToolPruneRunner, VersionGate, PRUNE_TIMEOUT,
 };
 pub use verify::{
     classify_delta, classify_point, rollup_verdict, schedule_points, resolve_point, Confounders,

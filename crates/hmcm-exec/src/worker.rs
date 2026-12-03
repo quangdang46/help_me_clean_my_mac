@@ -598,8 +598,9 @@ impl ExecEngine {
                 cwd,
                 tool_version_detected,
             } => {
-                // NEVER-list was validated at adapter load; re-validate at
-                // dispatch happens inside tool_preflight (L4Hooks).
+                // NEVER-list + fixed-argv + version gate re-validation
+                // happen inside tool_preflight (L4Hooks) AND again inside
+                // run_tool_prune (wp8 toolprune.rs — defense in depth).
                 match self.hooks.run_tool_prune(
                     *tool,
                     argv,
@@ -607,26 +608,59 @@ impl ExecEngine {
                     tool_version_detected,
                 ) {
                     Ok(out) => {
-                        if out.exit_code == Some(0) {
+                        // §11/§24.2 REPORT_ONLY: version gate or
+                        // report_only cls — nothing was executed; record
+                        // the exact argv + version + reason, honestly.
+                        if let Some(reason) = &out.report_only_reason {
                             DispatchOutcome {
-                                terminal: TerminalState::Committed,
+                                terminal: TerminalState::NoEffect,
                                 failure: None,
-                                detail: format!("tool prune ok in {}ms", out.duration_ms),
+                                detail: format!(
+                                    "report_only:{reason} tool={} v={} argv={}",
+                                    out.argv.first().map(|s| s.as_str()).unwrap_or("?"),
+                                    out.tool_version,
+                                    out.argv.join(" ")
+                                ),
                                 quarantined_bytes: None,
                             }
                         } else {
-                            // tool prune fails → record stderr tail,
-                            // breaker count (S24.5). Tool may have
-                            // partially pruned → honest `partial`.
-                            DispatchOutcome {
-                                terminal: TerminalState::Partial,
-                                failure: Some(FailureClass::ToolFailure),
-                                detail: format!(
-                                    "tool prune exit {:?}: {}",
-                                    out.exit_code,
-                                    tail(&out.stderr_tail, 512)
-                                ),
-                                quarantined_bytes: None,
+                            let audit = format!(
+                                "tool={} v={} argv=[{}] avail_delta={:?}{}",
+                                out.argv.first().map(|s| s.as_str()).unwrap_or("?"),
+                                out.tool_version,
+                                out.argv.join(" "),
+                                out.avail_after_bytes
+                                    .zip(out.avail_before_bytes)
+                                    .map(|(a, b)| a as i64 - b as i64),
+                                if out.timed_out { " TIMED_OUT" } else { "" }
+                            );
+                            if out.exit_code == Some(0) && !out.timed_out {
+                                DispatchOutcome {
+                                    terminal: TerminalState::Committed,
+                                    failure: None,
+                                    detail: format!(
+                                        "tool prune ok in {}ms; {audit}",
+                                        out.duration_ms
+                                    ),
+                                    quarantined_bytes: None,
+                                }
+                            } else {
+                                // tool prune fails/times out → record
+                                // stderr tail, breaker count via failure
+                                // path (S24.5/E5.5). Tool may have
+                                // partially pruned → honest `partial`.
+                                DispatchOutcome {
+                                    terminal: TerminalState::Partial,
+                                    failure: Some(FailureClass::ToolFailure),
+                                    detail: format!(
+                                        "tool prune exit {:?}{}: {} | {}",
+                                        out.exit_code,
+                                        if out.timed_out { " (timeout)" } else { "" },
+                                        tail(&out.stderr_tail, 512),
+                                        audit
+                                    ),
+                                    quarantined_bytes: None,
+                                }
                             }
                         }
                     }
@@ -1359,4 +1393,190 @@ mod tests {
         // bytes_freed should NOT include quarantined bytes (SI-11)
         assert_eq!(result.bytes_freed_measured, Some(0));
     }
+
+    // ---- wp8: PruneToolCache dispatch via ToolPruneHooks -----------------
+
+    use std::os::unix::fs::PermissionsExt;
+
+    const PRUNE_TOML: &str = r#"
+id = "testtools"
+kind = "ecosystem"
+
+[[tool_prune]]
+tool = "npm"
+min_version = "2.0"
+commands = [
+  { args = ["npm","cache","prune"], cls = "auto_safe" },
+  { args = ["npm","cache","verify"], cls = "report_only" },
+]
+"#;
+
+    /// Fake `npm` on a private PATH dir: appends to a marker file, emits
+    /// stderr, exits with `exit_code`. Proves both "did it run" and
+    /// "what did it print".
+    fn fake_npm(tooldir: &tempfile::TempDir, exit_code: i32) -> PathBuf {
+        let bindir = tooldir.path().join("bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        let marker = tooldir.path().join("npm_ran");
+        let script = format!(
+            "#!/bin/sh\necho ran >> '{}'\necho fake-stderr >&2\nexit {}\n",
+            marker.display(),
+            exit_code
+        );
+        let p = bindir.join("npm");
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bindir
+    }
+
+    fn npm_ran(tooldir: &tempfile::TempDir) -> bool {
+        tooldir.path().join("npm_ran").exists()
+    }
+
+    /// ExecEngine whose L4Hooks is ToolPruneHooks (real wp8 dispatch)
+    /// decorating NoopL4Hooks, with a registry built from PRUNE_TOML and
+    /// a runner whose PATH leads with the fake-tool bindir.
+    fn prune_engine(fs: FakeFs, bindir: &Path) -> (ExecEngine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = manual_clock();
+        let (store, _records) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let doc = hmcm_scan::adapter_toml::parse_strict(PRUNE_TOML, "test").unwrap();
+        let registry = crate::toolprune::ToolPruneRegistry::from_documents(&[doc]);
+        let runner = crate::toolprune::ToolPruneRunner::new(
+            std::time::Duration::from_secs(10),
+            format!(
+                "{}:{}",
+                bindir.display(),
+                crate::toolprune::default_path_env(None)
+            ),
+        );
+        let fs_arc: Arc<dyn hmcm_core::traits::FsOps> = Arc::new(fs);
+        let hooks: Arc<dyn crate::revalidate::L4Hooks> = Arc::new(
+            crate::toolprune::ToolPruneHooks::new(
+                Arc::new(crate::revalidate::NoopL4Hooks),
+                registry,
+                runner,
+                fs_arc.clone(),
+            ),
+        );
+        let engine = ExecEngine::new(
+            fs_arc,
+            store,
+            clock,
+            hooks,
+            Arc::new(NoQuarantine),
+            test_limits(),
+        )
+        .with_settle_ms(0);
+        (engine, dir)
+    }
+
+    fn prune_op(argv: &[&str], version: &str) -> CleanOp {
+        CleanOp::PruneToolCache {
+            tool: hmcm_core::ToolKind::Npm,
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: None,
+            tool_version_detected: version.into(),
+        }
+    }
+
+    #[test]
+    fn tool_prune_success_commits_with_audit() {
+        let tooldir = tempfile::tempdir().unwrap();
+        let bindir = fake_npm(&tooldir, 0);
+        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        let op = prune_op(&["npm", "cache", "prune"], "9.9.9");
+        let (req, _rx) = req_for(op);
+        let result = engine.execute(&req);
+        eprintln!("prune ok: {:?} {}", result.terminal, result.detail);
+        assert_eq!(result.terminal, TerminalState::Committed);
+        assert!(npm_ran(&tooldir));
+        assert!(result.detail.contains("argv=[npm cache prune]"));
+        assert!(result.detail.contains("v=9.9.9"));
+    }
+
+    #[test]
+    fn tool_prune_version_gate_never_executes() {
+        let tooldir = tempfile::tempdir().unwrap();
+        let bindir = fake_npm(&tooldir, 0);
+        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        // 1.0.0 < adapter min_version 2.0 → REPORT_ONLY; NEVER spawned.
+        let op = prune_op(&["npm", "cache", "prune"], "1.0.0");
+        let (req, _rx) = req_for(op);
+        let result = engine.execute(&req);
+        assert_eq!(result.terminal, TerminalState::Skipped);
+        assert_eq!(result.skip, Some(SkipReason::ToolVersionUnknown));
+        assert!(
+            !npm_ran(&tooldir),
+            "below-min version must never reach exec"
+        );
+        // unknown/unparseable version → same REPORT_ONLY
+        let op = prune_op(&["npm", "cache", "prune"], "not-a-version");
+        let (req, _rx) = req_for(op);
+        let result = engine.execute(&req);
+        assert_eq!(result.terminal, TerminalState::Skipped);
+        assert_eq!(result.skip, Some(SkipReason::ToolVersionUnknown));
+        assert!(!npm_ran(&tooldir));
+    }
+
+    #[test]
+    fn tool_prune_report_only_cls_never_executes() {
+        let tooldir = tempfile::tempdir().unwrap();
+        let bindir = fake_npm(&tooldir, 0);
+        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        // "npm cache verify" is cls=report_only in the table → NoEffect,
+        // nothing spawned, reason recorded.
+        let op = prune_op(&["npm", "cache", "verify"], "9.9.9");
+        let (req, _rx) = req_for(op);
+        let result = engine.execute(&req);
+        assert_eq!(result.terminal, TerminalState::NoEffect);
+        assert!(result.detail.contains("cls_report_only"));
+        assert!(!npm_ran(&tooldir));
+    }
+
+    #[test]
+    fn tool_prune_failure_partial_and_breaker_counts() {
+        let tooldir = tempfile::tempdir().unwrap();
+        let bindir = fake_npm(&tooldir, 3);
+        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        for i in 0..3 {
+            // §52.1: Partial halts the volume until reconcile; clear the
+            // block to simulate the next-cycle retry path.
+            engine.clear_volume_block("kind:prune_tool_cache");
+            let op = prune_op(&["npm", "cache", "prune"], "9.9.9");
+            let (req, _rx) = req_for(op);
+            let result = engine.execute(&req);
+            eprintln!("iter {i}: {:?} {}", result.terminal, result.detail);
+            assert_eq!(result.terminal, TerminalState::Partial);
+            assert_eq!(result.failure, Some(FailureClass::ToolFailure));
+            assert!(result.detail.contains("fake-stderr"));
+        }
+        // 3 consecutive same-kind failures → E5.5 breaker open
+        assert_eq!(
+            engine.breaker().state("prune_tool_cache"),
+            crate::breaker::BreakerState::Open
+        );
+        engine.clear_volume_block("kind:prune_tool_cache");
+        let op = prune_op(&["npm", "cache", "prune"], "9.9.9");
+        let (req, _rx) = req_for(op);
+        let result = engine.execute(&req);
+        assert_eq!(result.terminal, TerminalState::Skipped);
+        assert_eq!(result.skip, Some(SkipReason::CircuitOpen));
+    }
+
+    #[test]
+    fn tool_prune_never_list_arg_rejected_at_dispatch() {
+        let tooldir = tempfile::tempdir().unwrap();
+        let bindir = fake_npm(&tooldir, 0);
+        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        // argv not in the fixed table → ToolNeverAllowed skip at L4,
+        // nothing spawned.
+        let op = prune_op(&["npm", "cache", "prune", "--force", "extra"], "9.9.9");
+        let (req, _rx) = req_for(op);
+        let result = engine.execute(&req);
+        assert_eq!(result.terminal, TerminalState::Skipped);
+        assert_eq!(result.skip, Some(SkipReason::ToolNeverAllowed));
+        assert!(!npm_ran(&tooldir));
+    }
+
 }

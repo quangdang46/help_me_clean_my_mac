@@ -181,13 +181,29 @@ pub trait L4Hooks: Send + Sync {
     }
 }
 
-/// Output of a tool-prune subprocess run.
+/// Output of a tool-prune subprocess run (bead wp8 — see `toolprune`).
 #[derive(Clone, Debug)]
 pub struct ToolRunOutput {
     pub exit_code: Option<i32>,
     /// bounded stderr tail for the ledger (S24.5)
     pub stderr_tail: String,
-    /// wall time of the subprocess
+    /// bounded stdout tail (wp8: §11 requires stdout/stderr tail recorded)
+    pub stdout_tail: String,
+    /// EXACT argv executed (fixed table row — audit/ledger).
+    pub argv: Vec<String>,
+    /// `tool_version_detected` supplied by the planner.
+    pub tool_version: String,
+    /// statfs f_bavail bracket around the subprocess (None if probe
+    /// unavailable — never fabricated).
+    pub avail_before_bytes: Option<u64>,
+    pub avail_after_bytes: Option<u64>,
+    /// 10-minute timeout fired → child SIGKILLed.
+    pub timed_out: bool,
+    /// REPORT_ONLY gate outcome (version gate / report_only cls): the
+    /// command was NOT executed; this carries the machine reason.
+    /// `None` ⇒ a real exec attempt happened.
+    pub report_only_reason: Option<String>,
+    /// wall time of the subprocess (0 for report-only)
     pub duration_ms: u64,
 }
 

@@ -154,7 +154,99 @@ pub enum ToolKind {
     Playwright,
 }
 
+/// §11/S21.5 NEVER-list — the exact set of prune targets that must NEVER
+/// execute as `PruneToolCache`, regardless of adapter config.
+///
+/// Two enforcement layers (spec: "compile-time AND runtime"):
+/// 1. **Compile-time**: none of these have a [`ToolKind`] variant, so a
+///    `CleanOp::PruneToolCache` carrying one cannot even be constructed.
+/// 2. **Runtime**: [`ToolKind::adapter_name_is_never`] checks adapter
+///    `tool = "..."` strings (TOML is data, not types) at adapter-load
+///    (hmcm-scan `adapter_toml`) AND again at dispatch (hmcm-exec
+///    `toolprune`).
+///
+/// Entries are stored NORMALIZED via [`normalize_tool_key`] (lowercase
+/// ASCII alphanumerics only) so "M2Repo(full)", "m2repo_full" and
+/// "M2RepoFull" all collide.
+pub const NEVER_TOOL_KEYS: &[&str] = &[
+    "m2repofull",            // M2Repo(full)
+    "rustup",                // Rustup
+    "cargobin",              // CargoBin (~/.cargo/bin installs)
+    "dockervolumes",         // DockerVolumes (--volumes / volume prune)
+    "xcodearchives",         // XcodeArchives
+    "simdevices",            // SimDevices (raw device dirs; simctl-only ok)
+    "avd",                   // Avd
+    "systemimages",          // SystemImages
+    "yarnberryprojectcache", // YarnBerryProjectCache (.yarn/cache zero-install)
+    "ollamablobsraw",        // OllamaBlobsRaw
+    "hfblobsraw",            // HfBlobsRaw
+    "brewautoremove",        // BrewAutoremove
+    "gemcleanup",            // GemCleanup (gem cleanup/bundle clean uninstall)
+    "bundlecleanforce",      // BundleCleanForce
+    "gradleprops",           // GradleProps
+    "playwrighthermetic",    // PlaywrightHermetic (PLAYWRIGHT_BROWSERS_PATH=0)
+];
+
+/// Canonical comparison key for tool names: lowercase ASCII
+/// alphanumerics only. "cargo-cache", "CargoCache" and "cargo_cache"
+/// all normalize to "cargocache".
+pub fn normalize_tool_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// True when `name` (an adapter `tool = "..."` string, an argv[0] basename,
+/// or any caller-supplied tool label) names a §11 NEVER-list target.
+pub fn is_never_tool_name(name: &str) -> bool {
+    NEVER_TOOL_KEYS.contains(&normalize_tool_key(name).as_str())
+}
+
 impl ToolKind {
+    /// Adapter `tool = "..."` names (§30 `[[tool_prune]]` / artifact
+    /// `tool=` hints) that may legitimately drive this kind. Comparison is
+    /// always via [`normalize_tool_key`]. A `[[tool_prune]]` table whose
+    /// tool name is NOT in the matching kind's list cannot produce ops of
+    /// that kind (dispatch rejects the pairing).
+    pub fn adapter_tool_names(&self) -> &'static [&'static str] {
+        match self {
+            ToolKind::Npm => &["npm"],
+            ToolKind::Pnpm => &["pnpm"],
+            ToolKind::YarnV1 => &["yarn"],
+            ToolKind::Bun => &["bun"],
+            ToolKind::Brew => &["brew"],
+            ToolKind::Go => &["go"],
+            ToolKind::CargoProject => &["cargo", "cargo-cache", "cargo_cache"],
+            ToolKind::Uv => &["uv"],
+            ToolKind::Pip => &["pip", "pip3"],
+            ToolKind::GemCache => &["gem"],
+            ToolKind::Composer => &["composer"],
+            ToolKind::GradleCache => &["gradle"],
+            ToolKind::DockerBuilder => &["docker"],
+            ToolKind::DockerImages => &["docker"],
+            ToolKind::XcodeDerived => &["xcode", "xcodebuild", "xcrun"],
+            ToolKind::XcodeSimCache => &["xcrun", "simctl", "xcode"],
+            ToolKind::HfCache => &["hf", "huggingface"],
+            ToolKind::Ollama => &["ollama"],
+            ToolKind::Playwright => &["playwright"],
+        }
+    }
+
+    /// §11/S21.5 runtime NEVER check for adapter tool names.
+    pub fn adapter_name_is_never(name: &str) -> bool {
+        is_never_tool_name(name)
+    }
+
+    /// True when adapter tool `name` (normalized) is one of this kind's
+    /// declared adapter names.
+    pub fn adapter_name_matches(&self, name: &str) -> bool {
+        let key = normalize_tool_key(name);
+        self.adapter_tool_names()
+            .iter()
+            .any(|n| normalize_tool_key(n) == key)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             ToolKind::Npm => "npm",
