@@ -2894,3 +2894,124 @@ Fixture gen: `fixtures/gen.sh` builds trees under tmpdir; git fixtures via scrip
 | VolumeKey | (uuid, role, firmlink_target) volume identity |
 | private_bytes_est | ATTR_CMNEXT_PRIVATESIZE sum — clone-aware estimate |
 | pids_denied | count of processes we couldn't inspect (coverage) |
+
+## 51. Diagrams
+
+### 51.1 Component diagram (runtime)
+
+```
+                        ┌──────────────────────────── hmcm daemon ────────────────────────────┐
+                        │                                                                     │
+  user / launchd ──────►│  ipc-server (hmcm.sock, 0600, getpeereid)                            │
+  agent hook shims ────►│       │                                                             │
+                        │       ▼                                                             │
+                        │  scheduler ──► scan-worker pool (≤3) ──► classifier ──► decide       │
+                        │       │                    │                │          │            │
+                        │       │              pressure-tick   adapters │     plans DB        │
+                        │       │              (15s, hysteresis)      │     (SQLite WAL)     │
+                        │       │                                     ▼                     │
+                        │       │                              evidence/coverage              │
+                        │       │                                     │                     │
+                        │       │              lease-sweeper ◄── agent registry pollers        │
+                        │       │              (devin/claude/codex)   (sessions.db,           │
+                        │       │                                     ~/.claude/sessions,     │
+                        │       │                                     codex rollouts)        │
+                        │       │                                     │                     │
+                        │       ▼                                     ▼                     │
+                        │  review-dispatch ──► claude / codex CLIs (advisory, quorum 2)       │
+                        │       │                                                             │
+                        │       ▼                                                             │
+                        │  exec-worker (SINGLE) ──► revalidate(L0-L4) ──► journal txn         │
+                        │       │                              │            │                 │
+                        │       │                              ▼            ▼                 │
+                        │       │                        fd-relative    store-worker           │
+                        │       │                        ops (hmcm-macos)  (single, ordered)   │
+                        │       │                              │            │                 │
+                        │       │                              ▼            ▼                 │
+                        │       │                        quarantine/    ledger+ops+leases       │
+                        │       │                        delete/fs     +heartbeats              │
+                        │       │                              │                               │
+                        │       ▼                              ▼                               │
+                        │  verify (statfs deltas) ◄── post-op remeasure                        │
+                        │       │                                                             │
+                        │       ▼                                                             │
+                        │  regret-sweeper / quarantine-maintainer / self-monitor / notify       │
+                        └─────────────────────────────────────────────────────────────────────┘
+                                          │
+              hmcm-core (types, fingerprint, verdict, floor, traits)
+              hmcm-store (SQLite+JSONL journal, recover)
+              hmcm-scan  (walker, classify, adapters, worktree, review, forecast)
+              hmcm-exec  (dispatch, fd ops, quarantine txn, tool-prune, breaker)
+              hmcm-macos (all unsafe FFI — only crate allowed)
+```
+
+Single-writer rule: only exec-worker mutates; only store-worker writes DB. Scan/classify are read-only and parallel.
+
+### 51.2 Worktree state machine
+
+```
+                    ┌──────────────┐
+                    │  DISCOVERED  │  git worktree list / stowaway .git FILE / hooks
+                    └──────┬───────┘
+                           ▼
+                    ┌──────────────┐   any veto (dirty/unpushed/locked/in-progress/
+                    │  COLLECTING  │   submodule/bare/nested-dir/same-uid-denied…)
+                    └──────┬───────┘──► terminal: PROTECTED | UNCERTAIN(veto_reason)
+                           ▼  all checks pass
+                    ┌──────────────┐
+                    │  EVIDENCE    │  two-sided snapshot intent: worktree dir +
+                    │  GATHERING   │  admin dir .git/worktrees/<id>; lease cross-check
+                    └──────┬───────┘
+              coverage OK? ├─no─► UNCERTAIN + report
+                           ▼ yes
+                    ┌──────────────┐
+                    │  CLASSIFIED  │  Reclaimable (stale, merged-or-abandoned,
+                    └──────┬───────┘   no lease, no veto) → SAFE|UNCERTAIN by tier
+                           ▼
+              UNCERTAIN?   │ dual review (quorum 2) may only downgrade→proceed-plan
+                           ▼ SAFE only
+                    ┌──────────────┐
+                    │   PLANNED    │  CleanOp kind=GitWorktreeRemove, fingerprint,
+                    └──────┬───────┘   expiry, policy_version stamped
+                           ▼ approved (SAFE: auto per mode; UNCERTAIN: review+user)
+                    ┌──────────────┐
+                    │  EXECUTING   │  git worktree lock --reason → revalidate git state
+                    └──────┬───────┘   → git worktree remove (NO --force) → verify
+                           ▼
+                    ┌──────────────┐
+              ┌────►│   COMMITTED  │   journal COMMIT + ledger + reclaimed verdict
+              │     └──────────────┘
+              │ failure at any exec step
+              ▼
+        ┌───────────┐   git worktree unlock + state restore → ABORTED
+        │  ABORTED  │   (never leaves locked/half-removed state)
+        └───────────┘
+
+Terminal non-clean states: UNKNOWN (evidence conflict) → preserve + alert.
+Worktrees NEVER enter generic QuarantineMove path (v2 §10).
+```
+
+### 51.3 Journal transaction state machine
+
+```
+   plan ──► INTENT ──(F_FULLFSYNC)──► MUTATE ──► VERIFY ──► COMMIT ──► DONE
+              │                        │          │           │
+              │ crash                  │ crash    │ crash     │ crash
+              ▼                        ▼          ▼           ▼
+        reconcile:               reconcile:  reconcile:  reconcile:
+        src exists,              ambiguous  verify or    commit record
+        dst absent →            → UNKNOWN  rerun        may be missing →
+        mark ABORTED            alert      verify       'unrecorded' →
+                                                   reconcile + HALT new ops
+```
+
+### 51.4 Mode state machine
+
+```
+ observe ──(min_shadow_days ∧ shadow clean)──► canary
+ canary  ──(min_canary_cycles ∧ regret<α ∧ 0 incidents)──► enforce
+ any     ──(guardrail/calibration breach | 3 exec fails | journal fault
+          | ledger_unhealthy | invalid policy)──► fallback_safe
+ fallback_safe ──(N clean windows; manual OR auto→observe)──► observe
+ enforce ──(manual)──► canary|observe     NEVER auto promote past canary→enforce gate
+```
