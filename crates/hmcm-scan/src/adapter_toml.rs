@@ -513,6 +513,12 @@ pub struct HookToml {
     /// Hook payload format; currently only "claude-hooks-v1" exists but we
     /// accept any non-empty string (new formats land via adapter updates).
     pub format: String,
+    /// STRICT event names this agent accepts (PascalCase, e.g.
+    /// "SessionStart"). The hook installer (bead k2f, §26.3) emits ONLY
+    /// these — Devin rejects the whole hooks file on an unknown event, so
+    /// the list is the compatibility contract, never guessed downstream.
+    #[serde(default)]
+    pub events: Vec<String>,
     #[serde(default)]
     pub project_dir_env: Option<String>,
     #[serde(default)]
@@ -528,6 +534,15 @@ impl HookToml {
         ] {
             if v.trim().is_empty() {
                 return Err(invalid(format!("[[hooks]]: empty `{k}`")));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for e in &self.events {
+            if e.trim().is_empty() {
+                return Err(invalid("[[hooks]]: empty event name"));
+            }
+            if !seen.insert(e.as_str()) {
+                return Err(invalid(format!("[[hooks]]: duplicate event '{e}'")));
             }
         }
         Ok(())

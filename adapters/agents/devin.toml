@@ -71,6 +71,12 @@ config_file = "{home}/.config/devin/config.json"
 project_file = ".devin/hooks.v1.json"
 format = "claude-hooks-v1"                 # same shape; strict event names
 project_dir_env = "DEVIN_PROJECT_DIR"
+# STRICT event names — devin rejects the WHOLE hooks file on an unknown
+# event (§26.3); exactly the 8 supported events, no forward-looking names.
+events = [
+  "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse",
+  "PostToolUse", "Stop", "PreCompact", "PostCompact",
+]
 
 [[processes]]
 names = ["devin", "devin-server"]

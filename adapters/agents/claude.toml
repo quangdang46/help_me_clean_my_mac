@@ -53,6 +53,12 @@ agent = "claude"
 config_file = "{home}/.claude/settings.json"
 format = "claude-hooks-v1"
 project_dir_env = "CLAUDE_PROJECT_DIR"
+# STRICT event names (§26.3) — installer emits ONLY these; the shim no-ops
+# anything else, so only events with a §26.3 action are declared.
+events = [
+  "SessionStart", "SessionEnd", "UserPromptSubmit", "PostToolUse",
+  "Stop", "PreCompact", "PostCompact", "WorktreeCreate", "WorktreeRemove",
+]
 
 [[processes]]
 names = ["claude", "claude-code"]

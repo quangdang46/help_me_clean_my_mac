@@ -12,8 +12,12 @@
 //!   sessions.db, claude sessions dir, codex rollouts, proc cwd sweep.
 //!   Emit `AgentSession` evidence records; never touch LeaseManager
 //!   internals (seam: `session_to_acquire` / `SessionSink`).
+//! - [`installer`]— agent hook installer (bead k2f, spec §26.3):
+//!   idempotent JSON merge into per-agent settings files driven by the
+//!   adapter TOML `[[hooks]]` `events` list; `--dry-run`/doctor.
 
 pub mod config;
+pub mod installer;
 pub mod manager;
 pub mod pollers;
 pub mod probe;

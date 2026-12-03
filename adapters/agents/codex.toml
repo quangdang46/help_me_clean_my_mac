@@ -34,6 +34,9 @@ project_file = ".codex/hooks.json"
 format = "claude-hooks-v1"
 alt_config_file = "{env:CODEX_HOME}/config.toml"
 note = "trust-gated: one-time user approval required before install"
+# STRICT event names (§14.1/§26.3) — codex hook surface is SessionStart/End,
+# Stop, Pre/PostToolUse only.
+events = ["SessionStart", "SessionEnd", "Stop", "PreToolUse", "PostToolUse"]
 
 [[processes]]
 names = ["codex"]

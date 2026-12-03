@@ -231,6 +231,20 @@ pub enum AgentCmd {
         #[arg(long)]
         agent: Option<String>,
     },
+    /// Install lifecycle hooks into the agent's settings file
+    /// (idempotent JSON merge; spec §26.3). Local agent-config mutation —
+    /// deliberately NOT routed through the daemon (it owns HMCM state,
+    /// not third-party settings files).
+    InstallHooks {
+        /// Agent: claude | codex | devin. Omit for all hook-enabled agents.
+        agent: Option<String>,
+        /// Diff-only: report what would change; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Verify installed hooks match expectation; report drift.
+        #[arg(long)]
+        doctor: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -489,6 +503,9 @@ pub async fn run(cli: &Cli) -> i32 {
                     Err(e) => err_exit(cli, &e),
                 }
             }
+            AgentCmd::InstallHooks { agent, dry_run, doctor } => {
+                run_install_hooks(cli, agent.as_deref(), *dry_run, *doctor)
+            }
         },
         Commands::Review { cmd } => match cmd {
             ReviewCmd::Request { candidate_ids } => {
@@ -535,6 +552,56 @@ pub async fn run(cli: &Cli) -> i32 {
         Commands::Completion { shell } => {
             print!("{}", completion_script(shell));
             EXIT_OK
+        }
+    }
+}
+
+/// `hmcm agent install-hooks` — local settings-file merge (spec §26.3).
+/// Synchronous, no daemon round-trip; reports JSON via the standard
+/// `--json`/pretty printer. `--doctor` exits non-zero on drift.
+fn run_install_hooks(cli: &Cli, agent: Option<&str>, dry_run: bool, doctor: bool) -> i32 {
+    use hmcm::agent::installer::{self, InstallOptions};
+    if doctor {
+        // Read-only drift check; non-zero exit if ANY agent reports drift.
+        let agents: Vec<String> = match agent {
+            Some(a) => vec![a.to_string()],
+            None => vec!["claude".into(), "codex".into(), "devin".into()],
+        };
+        let mut reports = Vec::new();
+        let mut all_ok = true;
+        for a in &agents {
+            match installer::doctor(a, None) {
+                Ok(r) => {
+                    all_ok &= r.ok;
+                    reports.push(r.to_json());
+                }
+                Err(e) => {
+                    if !cli.quiet {
+                        eprintln!("hmcm: {e}");
+                    }
+                    return EXIT_GENERIC;
+                }
+            }
+        }
+        print_value(cli, &Value::Array(reports));
+        return if all_ok { EXIT_OK } else { EXIT_GENERIC };
+    }
+    let opts = InstallOptions { dry_run, home: None };
+    let res = match agent {
+        Some(a) => installer::install(a, &opts).map(|r| vec![r]),
+        None => installer::install_all(&opts),
+    };
+    match res {
+        Ok(reports) => {
+            let v = Value::Array(reports.iter().map(|r| r.to_json()).collect());
+            print_value(cli, &v);
+            EXIT_OK
+        }
+        Err(e) => {
+            if !cli.quiet {
+                eprintln!("hmcm: {e}");
+            }
+            EXIT_GENERIC
         }
     }
 }
