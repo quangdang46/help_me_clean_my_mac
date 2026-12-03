@@ -156,7 +156,14 @@ pub enum Commands {
         cmd: LedgerCmd,
     },
     /// Agent hook shim: stdin JSON → lease IPC, ALWAYS exit 0.
-    Hook { agent: String, event: String },
+    /// `hmcm hook <agent> [event]` — event normally comes from the stdin
+    /// payload (`hook_event_name`); the positional arg is a fallback.
+    Hook {
+        /// Agent adapter: claude | codex | devin (generic map applies).
+        agent: String,
+        /// Optional event override (e.g. `hmcm hook claude SessionStart`).
+        event: Option<String>,
+    },
     /// Print shell completion script.
     Completion { shell: String },
 }
@@ -417,67 +424,8 @@ fn walk_observe(path: &PathBuf, depth: u32, rep: &mut ObserveOnlyReport) {
 }
 
 // ---------------------------------------------------------------------------
-// hook shim — stdin JSON → lease IPC, ALWAYS exit 0 (E10 contract)
+// hook shim — implemented in hook_shim.rs (bead 7uf, spec §26.2/§26.3)
 // ---------------------------------------------------------------------------
-
-/// Map a hook event name to a lease IPC command (§26.2 lease protocol).
-fn hook_cmd(event: &str) -> &'static str {
-    match event {
-        "SessionStart" | "WorktreeCreate" => "lease_acquire",
-        "SessionEnd" | "WorktreeRemove" | "Stop" => "lease_release",
-        // PostToolUse/PreToolUse/UserPromptSubmit/Notification/SubagentStop
-        // etc. → heartbeat (debounced server-side per §26.2 ≥60s/session).
-        _ => "lease_heartbeat",
-    }
-}
-
-/// Run the hook shim. Reads stdin JSON `{session_id,cwd|DEVIN_PROJECT_DIR,
-/// hook_event_name|event, source?}`, resolves cwd, fires the lease IPC.
-/// Returns the process exit code — ALWAYS 0 per the hook contract
-/// (a hook must never break the agent, even when the daemon is down).
-pub async fn run_hook(agent: &str, event: &str, cli: &Cli) -> i32 {
-    use std::io::Read;
-    let mut input = String::new();
-    let _ = std::io::stdin().read_to_string(&mut input);
-    let payload: Value = serde_json::from_str(&input).unwrap_or(json!({}));
-
-    let cwd = payload
-        .get("cwd")
-        .or_else(|| payload.get("DEVIN_PROJECT_DIR"))
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("/"));
-    let session_id = payload
-        .get("session_id")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
-
-    let cmd = hook_cmd(event);
-    let mut args = json!({
-        "path": cwd,
-        "owner": agent,
-        "session_id": session_id,
-        "agent": agent,
-        "event": event,
-    });
-    if cmd == "lease_acquire" {
-        args["ttl_secs"] = json!(900);
-    }
-
-    // Best-effort, bounded: hooks must not hang the agent. The IPC call
-    // itself has no internal timeout — wrap in one.
-    let client = IpcClient::new(socket_for(cli.data_root.as_ref()));
-    let res = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        client.call(cmd, args),
-    )
-    .await;
-    match res {
-        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => EXIT_OK, // ALWAYS 0 — contract
-    }
-}
 
 // ---------------------------------------------------------------------------
 // dispatch
@@ -580,7 +528,10 @@ pub async fn run(cli: &Cli) -> i32 {
         Commands::Config { cmd } => run_config(cli, cmd),
         Commands::Policy { cmd } => run_policy(cli, cmd).await,
         Commands::Ledger { cmd } => run_ledger(cli, cmd).await,
-        Commands::Hook { agent, event } => run_hook(agent, event, cli).await,
+        Commands::Hook { agent, event } => {
+            crate::hook_shim::run(Some(agent), event.as_deref(), &socket_for(cli.data_root.as_ref()))
+                .await
+        }
         Commands::Completion { shell } => {
             print!("{}", completion_script(shell));
             EXIT_OK

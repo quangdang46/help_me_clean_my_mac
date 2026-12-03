@@ -23,6 +23,7 @@
 
 mod cli;
 mod doctor;
+mod hook_shim;
 mod instance;
 mod ipc;
 mod launchd_svc;

@@ -61,8 +61,8 @@ pub mod codes {
     pub const HMCMM_4001: &str = "HMCMM-4001";
 }
 
-/// Full command surface — union of the §25.2 table and §39 examples
-/// (mirrors `schemas/ipc-message.json` `cmd` enum).
+/// Full command surface — union of the §25.2 table, §39 examples, and the
+/// §26.3 hook-shim commands (mirrors `schemas/ipc-message.json` `cmd` enum).
 pub const COMMANDS: &[&str] = &[
     "status",
     "scan_now",
@@ -77,6 +77,11 @@ pub const COMMANDS: &[&str] = &[
     "lease_acquire",
     "lease_release",
     "lease_heartbeat",
+    // §26.3 hook-shim commands (bead 7uf): lease_scan = inventory/scan
+    // hint under a root; lease_release_candidate = SessionEnd candidate —
+    // the daemon verifies against live registries before releasing.
+    "lease_scan",
+    "lease_release_candidate",
     "lease_list",
     "agent_sessions",
     "review_request",
