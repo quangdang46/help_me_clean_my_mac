@@ -1,0 +1,69 @@
+# adapters/agents/claude.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §26.3/§16 (Claude Code hooks + session
+# registry), §26.5 data classification incl. P1.9 downgrade (debug/
+# file-history/shell-snapshots/paste-cache/statsig/telemetry ->
+# PROTECTED/REPORT_ONLY), §25 leases policy TTL hints.
+
+id = "claude"
+kind = "agent"
+platforms = ["macos"]
+
+# §26.5: transcripts under projects/** are PROTECTED (user-data).
+[[paths]]
+path = "{home}/.claude/projects/**"
+class = "protected"
+note = "transcripts — user data, never touch"
+
+# §26.5 + P1.9: these subpaths MAY hold file versions, commands, clipboard
+# content, or session/path data -> PROTECTED/REPORT_ONLY. Only subpaths
+# verified disposable-by-schema may be re-classified regenerable later.
+[[paths]]
+path = "{home}/.claude/{debug,file-history,shell-snapshots,paste-cache,statsig,telemetry}"
+class = "protected"
+note = "P1.9 downgrade: protected/report_only — may contain user content"
+
+# §26.5: ~/.claude/sessions/*.json are ephemeral — report only.
+[[paths]]
+path = "{home}/.claude/sessions/*.json"
+class = "report_only"
+note = "ephemeral session files {pid,sessionId,cwd,status} — report only"
+
+# settings.json holds user hooks/config -> protected (NEVER-list: agent
+# settings, credentials).
+[[paths]]
+path = "{home}/.claude/settings.json"
+class = "protected"
+action = "preserve"
+note = "NEVER: user settings + hooks — credentials-adjacent"
+
+# Agent CLI binary/install dirs are PROTECTED per §26.5.
+[[paths]]
+path = "{home}/.claude/local"
+class = "protected"
+note = "CLI installs — never touch"
+
+# §16/§26.3: worktrees live at <repo>/.claude/worktrees/.
+[[worktree_roots]]
+path = "{repo}/.claude/worktrees/*"
+
+# §16: merge into ~/.claude/settings.json hooks (SessionStart/End,
+# WorktreeCreate/Remove, PostToolUse, ...; async ok). claude-hooks-v1 format.
+[[hooks]]
+agent = "claude"
+config_file = "{home}/.claude/settings.json"
+format = "claude-hooks-v1"
+project_dir_env = "CLAUDE_PROJECT_DIR"
+
+[[processes]]
+names = ["claude", "claude-code"]
+protect = true
+
+# §16/§26.3: no SQLite registry; live sessions are ~/.claude/sessions/<id>.json
+# files {pid,sessionId,cwd,status} plus `claude agents --json`. kind="json_dir"
+# extends the §30 sqlite example for file-based registries; fields map the
+# documented JSON keys. Poll fallback covers crashed/cloud sessions.
+[[session_registry]]
+kind = "json_dir"
+path = "{home}/.claude/sessions"
+cols = { id = "sessionId", dir = "cwd", pid = "pid", status = "status" }
+note = "ephemeral JSON per session; TTL hint = policy leases.default_ttl_secs=900"

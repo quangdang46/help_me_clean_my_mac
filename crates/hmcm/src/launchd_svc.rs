@@ -1,0 +1,424 @@
+//! launchd service management (bead 7ob, spec §13.4/§40).
+//!
+//! Two research-corrected gotchas baked in (v1 bugs):
+//!
+//! 1. `KeepAlive={SuccessfulExit:false}` does NOT mean "always run" —
+//!    the plist uses bare `<key>KeepAlive</key><true/>`. Because
+//!    KeepAlive=true respawns on ANY exit, the daemon's shutdown path
+//!    MUST `launchctl bootout gui/$(id -u)/ai.hmcm.daemon` itself —
+//!    plain `exit(0)` would trigger an immediate unwanted respawn.
+//! 2. launchd does NOT expand `~` in plist strings — every path written
+//!    here is ABSOLUTE, with `$HOME` substituted at install time by the
+//!    caller ([`PlistContext::from_env`]).
+//!
+//! Full plist key set per §40: Label=ai.hmcm.daemon (unified — one
+//! binary `hmcm`, S1 fix #12), ProgramArguments=[abs hmcm, "daemon"],
+//! RunAtLoad, KeepAlive=true, ThrottleInterval=10, ExitTimeOut=35
+//! (MUST exceed shutdown_timeout_secs=30 — edge #88), Nice=10,
+//! LowPriorityIO, ProcessType=Background,
+//! StandardOut/ErrPath → ~/Library/Logs/hmcm/ absolute,
+//! EnvironmentVariables.HMCM_DATA_ROOT absolute,
+//! SoftResourceLimits.NumberOfFiles=4096.
+
+use std::path::{Path, PathBuf};
+
+use hmcm_macos::launchd::{self, LaunchctlOutput};
+use serde_json::{json, Value};
+
+/// Daemon label (§13.4 unified naming).
+pub const LABEL: &str = launchd::DAEMON_LABEL; // "ai.hmcm.daemon"
+
+/// `ExitTimeOut` must exceed `shutdown_timeout_secs` (30) with margin —
+/// edge case #88: shorter ⇒ launchd SIGKILLs mid-drain.
+pub const EXIT_TIMEOUT_SECS: u32 = 35;
+pub const SHUTDOWN_TIMEOUT_SECS: u32 = 30;
+pub const THROTTLE_INTERVAL_SECS: u32 = 10;
+pub const NICE: i32 = 10;
+pub const NUMBER_OF_FILES: u32 = 4096;
+
+/// Everything needed to render the plist with absolute paths.
+#[derive(Clone, Debug)]
+pub struct PlistContext {
+    /// Absolute path to the `hmcm` binary.
+    pub program: PathBuf,
+    /// Absolute HMCM_DATA_ROOT.
+    pub data_root: PathBuf,
+    /// Absolute stdout log path.
+    pub stdout_log: PathBuf,
+    /// Absolute stderr log path.
+    pub stderr_log: PathBuf,
+}
+
+impl PlistContext {
+    /// Build from the environment: `HMCM_DATA_ROOT` (or default),
+    /// current exe as program, spec log paths. `$HOME` is already
+    /// absolute in `paths::*` — nothing here may contain `~`.
+    pub fn from_env() -> Self {
+        let program = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/hmcm"));
+        PlistContext {
+            program,
+            data_root: crate::paths::data_root(),
+            stdout_log: crate::paths::stdout_log(),
+            stderr_log: crate::paths::stderr_log(),
+        }
+    }
+}
+
+fn xesc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Render the §40 plist XML. Pure — unit-tested for key correctness.
+/// Every interpolated path MUST be absolute (asserted).
+pub fn plist_xml(ctx: &PlistContext) -> String {
+    for (name, p) in [
+        ("program", &ctx.program),
+        ("data_root", &ctx.data_root),
+        ("stdout_log", &ctx.stdout_log),
+        ("stderr_log", &ctx.stderr_log),
+    ] {
+        assert!(
+            p.is_absolute(),
+            "plist path {name} must be absolute (launchd does not expand ~): {}",
+            p.display()
+        );
+        let s = p.to_string_lossy();
+        assert!(
+            !s.contains('~'),
+            "plist path {name} must not contain '~': {}",
+            s
+        );
+    }
+    let prog = xesc(&ctx.program.to_string_lossy());
+    let data_root = xesc(&ctx.data_root.to_string_lossy());
+    let out = xesc(&ctx.stdout_log.to_string_lossy());
+    let err = xesc(&ctx.stderr_log.to_string_lossy());
+    format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{prog}</string>
+        <string>daemon</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>{THROTTLE_INTERVAL_SECS}</integer>
+    <key>ExitTimeOut</key>
+    <integer>{EXIT_TIMEOUT_SECS}</integer>
+    <key>Nice</key>
+    <integer>{NICE}</integer>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>{out}</string>
+    <key>StandardErrorPath</key>
+    <string>{err}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HMCM_DATA_ROOT</key>
+        <string>{data_root}</string>
+    </dict>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>{NUMBER_OF_FILES}</integer>
+    </dict>
+</dict>
+</plist>
+"##
+    )
+}
+
+/// Validate a rendered plist has the mandatory §40 keys (test + doctor aid).
+pub fn plist_has_required_keys(xml: &str) -> Vec<String> {
+    let mut missing = Vec::new();
+    for key in [
+        "Label",
+        "ProgramArguments",
+        "RunAtLoad",
+        "KeepAlive",
+        "ThrottleInterval",
+        "ExitTimeOut",
+        "Nice",
+        "LowPriorityIO",
+        "ProcessType",
+        "StandardOutPath",
+        "StandardErrorPath",
+        "EnvironmentVariables",
+        "SoftResourceLimits",
+    ] {
+        if !xml.contains(&format!("<key>{key}</key>")) {
+            missing.push(key.to_string());
+        }
+    }
+    // The two corrected gotchas, asserted structurally:
+    if !xml.contains("<key>KeepAlive</key>\n    <true/>")
+        && !xml.contains("<key>KeepAlive</key>\r\n    <true/>")
+        && !xml.contains("<key>KeepAlive</key><true/>")
+    {
+        missing.push("KeepAlive=true".into());
+    }
+    if xml.contains("SuccessfulExit") {
+        missing.push("FORBIDDEN: KeepAlive SuccessfulExit dict".into());
+    }
+    missing
+}
+
+// ---------------------------------------------------------------------------
+// install / uninstall / status
+// ---------------------------------------------------------------------------
+
+/// Write the plist to `~/Library/LaunchAgents/ai.hmcm.daemon.plist`
+/// (dir created 0700-ish; file 0644 — launchd reads it as the user).
+pub fn write_plist(ctx: &PlistContext, dest: &Path) -> std::io::Result<()> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let xml = plist_xml(ctx);
+    // Atomic-ish: tmp + rename so a crash can't leave a half plist that
+    // launchd might load.
+    let tmp = dest.with_extension("plist.tmp");
+    std::fs::write(&tmp, xml)?;
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+/// `hmcm service install` / `hmcm daemon install`:
+/// write plist → `launchctl bootstrap gui/<uid> plist` → verify via
+/// `launchctl print` (§40). Returns the verification output.
+///
+/// GAP(e4h/baz.2): the daemon itself is NOT started here beyond
+/// RunAtLoad — bootstrap loads+starts it. If the binary isn't yet the
+/// installed service path, callers should pass the real install path in
+/// `ctx.program`.
+pub fn install(ctx: &PlistContext) -> Result<LaunchctlOutput, String> {
+    let dest = crate::paths::plist_path();
+    write_plist(ctx, &dest).map_err(|e| format!("write plist: {e}"))?;
+    launchd::bootstrap(&dest).map_err(|e| format!("launchctl bootstrap: {e}"))?;
+    verify_installed()
+}
+
+/// `bootout` + remove the plist file. Idempotent: bootout failure with
+/// "service not found" is tolerated; plist rm failure surfaces.
+pub fn uninstall() -> Result<(), String> {
+    let target = launchd::daemon_target();
+    match launchd::bootout(&target) {
+        Ok(out) if out.success() => {}
+        Ok(out) => {
+            // Not loaded is fine for uninstall; surface only real errors.
+            let s = format!("{}{}", out.stdout, out.stderr).to_lowercase();
+            if !(s.contains("no such process")
+                || s.contains("could not find")
+                || s.contains("not found")
+                || s.contains("unknown service"))
+            {
+                return Err(format!("launchctl bootout: {}", out.stderr.trim()));
+            }
+        }
+        Err(e) => return Err(format!("launchctl bootout: {e}")),
+    }
+    let dest = crate::paths::plist_path();
+    match std::fs::remove_file(&dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("rm plist: {e}")),
+    }
+}
+
+/// Verify the job is loaded: `launchctl print` must succeed and mention
+/// the label. Returns parsed essentials for `status`.
+pub fn verify_installed() -> Result<LaunchctlOutput, String> {
+    let out = launchd::print(&launchd::daemon_target())
+        .map_err(|e| format!("launchctl print: {e}"))?;
+    if !out.success() {
+        return Err(format!(
+            "launchctl print failed (rc={:?}): {}",
+            out.code,
+            out.stderr.trim()
+        ));
+    }
+    if !out.stdout.contains(LABEL) {
+        return Err(format!("launchctl print output missing label {LABEL}"));
+    }
+    Ok(out)
+}
+
+/// Parse `launchctl print gui/<uid>/ai.hmcm.daemon` output into a status
+/// object. Pure — unit-tested against fixture text.
+///
+/// Extracts `state`, `pid`, and last exit code when present. launchctl
+/// print formats vary slightly across macOS versions; we scan for
+/// `key = value` lines and known keys, never assume positions.
+pub fn parse_print_status(stdout: &str) -> Value {
+    let mut state = Value::Null;
+    let mut pid = Value::Null;
+    let mut last_exit = Value::Null;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "state" => state = json!(v.trim_matches('"')),
+                "pid" => pid = v.parse::<u64>().map(|n| json!(n)).unwrap_or(Value::Null),
+                "last exit code" | "last exit status" => {
+                    last_exit = v.parse::<i64>().map(|n| json!(n)).unwrap_or(Value::Null)
+                }
+                _ => {}
+            }
+        }
+        // Some versions nest under "services" blocks; also catch bare
+        // "pid = N" style already handled above.
+    }
+    json!({
+        "label": LABEL,
+        "loaded": true,
+        "state": state,
+        "pid": pid,
+        "last_exit_code": last_exit,
+    })
+}
+
+/// Full `service status`: launchctl state + socket ping (§40: "don't
+/// just trust launchctl's reported state — confirm the daemon is
+/// actually answering IPC").
+///
+/// `ping` is injected so tests don't need a live daemon; production
+/// passes a closure doing `IpcClient::status()`.
+pub async fn status<F, Fut>(ping: F) -> Value
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, crate::ipc::IpcError>>,
+{
+    let launchd_state = match launchd::print(&launchd::daemon_target()) {
+        Ok(out) if out.success() => parse_print_status(&out.stdout),
+        Ok(out) => json!({
+            "label": LABEL,
+            "loaded": false,
+            "detail": format!("launchctl rc={:?}: {}", out.code, out.stderr.trim()),
+        }),
+        Err(e) => json!({
+            "label": LABEL,
+            "loaded": false,
+            "detail": format!("launchctl error: {e}"),
+        }),
+    };
+
+    let ipc = match ping().await {
+        Ok(v) => json!({"reachable": true, "status": v}),
+        Err(e) => json!({"reachable": false, "error": e.message()}),
+    };
+
+    let loaded = launchd_state.get("loaded").and_then(Value::as_bool).unwrap_or(false);
+    let reachable = ipc.get("reachable").and_then(Value::as_bool).unwrap_or(false);
+    json!({
+        "service": launchd_state,
+        "ipc": ipc,
+        // Healthy = launchd knows the job AND the socket answers.
+        "healthy": loaded && reachable,
+        "plist_path": crate::paths::plist_path(),
+        "socket_path": crate::paths::socket_path(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> PlistContext {
+        PlistContext {
+            program: PathBuf::from("/Users/test/.local/bin/hmcm"),
+            data_root: PathBuf::from("/Users/test/Library/Application Support/hmcm"),
+            stdout_log: PathBuf::from("/Users/test/Library/Logs/hmcm/stdout.log"),
+            stderr_log: PathBuf::from("/Users/test/Library/Logs/hmcm/stderr.log"),
+        }
+    }
+
+    #[test]
+    fn plist_contains_all_s40_keys_with_absolute_paths() {
+        let xml = plist_xml(&ctx());
+        assert!(plist_has_required_keys(&xml).is_empty(), "missing: {:?}", plist_has_required_keys(&xml));
+        assert!(xml.contains("<string>ai.hmcm.daemon</string>"));
+        assert!(xml.contains("<string>/Users/test/.local/bin/hmcm</string>"));
+        assert!(xml.contains("<string>daemon</string>"));
+        assert!(xml.contains("<key>HMCM_DATA_ROOT</key>"));
+        assert!(xml.contains("<integer>4096</integer>"));
+        // No tildes anywhere.
+        assert!(!xml.contains('~'));
+        // Corrected gotcha #1: bare KeepAlive true, NOT SuccessfulExit dict.
+        assert!(!xml.contains("SuccessfulExit"));
+        assert!(xml.contains("<key>KeepAlive</key>"));
+    }
+
+    #[test]
+    #[should_panic(expected = "must be absolute")]
+    fn plist_rejects_relative_program_path() {
+        let mut c = ctx();
+        c.program = PathBuf::from("hmcm");
+        let _ = plist_xml(&c);
+    }
+
+    #[test]
+    fn exit_timeout_exceeds_shutdown_timeout() {
+        // Edge #88 invariant.
+        assert!(EXIT_TIMEOUT_SECS > SHUTDOWN_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn parse_print_status_extracts_fields() {
+        let sample = r#"
+        gui/501/ai.hmcm.daemon = {
+            active count = 1
+            path = /Users/x/Library/LaunchAgents/ai.hmcm.daemon.plist
+            state = running
+            pid = 4242
+            last exit code = 0
+        }
+        "#;
+        let v = parse_print_status(sample);
+        assert_eq!(v["loaded"], true);
+        assert_eq!(v["state"], "running");
+        assert_eq!(v["pid"], 4242);
+        assert_eq!(v["last_exit_code"], 0);
+    }
+
+    #[test]
+    fn parse_print_status_handles_missing_fields() {
+        let v = parse_print_status("garbage\nno equals signs");
+        assert_eq!(v["loaded"], true);
+        assert!(v["pid"].is_null());
+    }
+
+    #[tokio::test]
+    async fn status_healthy_requires_launchd_and_ipc() {
+        // We can't fake launchctl here; on a dev machine without the
+        // service loaded this still exercises the merge logic — healthy
+        // must be false when IPC is unreachable.
+        let v = status(|| async {
+            Err(crate::ipc::IpcError::Transport(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "no daemon",
+            )))
+        })
+        .await;
+        assert_eq!(v["healthy"], false);
+        assert_eq!(v["ipc"]["reachable"], false);
+    }
+}

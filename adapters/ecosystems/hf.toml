@@ -1,0 +1,37 @@
+# adapters/ecosystems/hf.toml  (Hugging Face hub cache)
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §42 catalog ("hf/ollama blobs ->
+# tool-only or report"), §11 HF hub row (`hf cache rm/prune` POLICY-SCOPED,
+# CLI only — raw blob deletion breaks snapshot symlinks; NEVER manual),
+# §3.2 SAFE allowlist.
+
+id = "hf"
+kind = "ecosystem"
+
+# Hub cache: blobs/ + snapshots/ + refs/. Snapshots are symlinks into blobs —
+# deleting blobs manually corrupts the cache. Model weights are class "model"
+# (large, re-downloadable but expensive); NEVER manual blob ops.
+[[artifact]]
+name = "hub"
+under = ["{home}/.cache/huggingface"]
+markers = ["hub", "xet"]
+required_markers = 1
+class = "model"
+deterministic = false
+action = "report_only"
+note = "§11: report-only leaning scoped; size accounting only in v1"
+
+[[artifact]]
+name = "datasets"
+under = ["{home}/.cache/huggingface"]
+class = "model"
+action = "report_only"
+
+# Only tool-native prune is permitted, and only POLICY-SCOPED.
+[[tool_prune]]
+tool = "hf"
+commands = [
+  { args = ["hf","cache","prune"], cls = "policy_scoped" },
+  { args = ["hf","cache","list"],  cls = "report_only" },
+]
+never = ["rm -rf blobs", "find -delete", "manual snapshot/blob unlink"]
+note = "§11: CLI only — raw blob deletion breaks snapshot symlinks; NEVER manual. `hf cache rm` requires explicit repo/revision args supplied by policy, never globbed."

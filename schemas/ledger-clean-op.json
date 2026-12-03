@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hmcm.dev/schemas/ledger-clean-op.json",
+  "title": "HMCM clean_ops ledger record",
+  "description": "One row per CleanOp; JSON in ops/ + index in SQLite. Spec: COMPREHENSIVEPLANFORHMCMM.md §38.1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "op_id", "kind", "tier", "mode_at_decide", "policy_version",
+    "fingerprint_version", "path", "canon_path", "volume_key",
+    "size_bytes", "files_count", "dirs_count", "confidence",
+    "evidence_json", "state", "created_at", "decided_at", "journal_seq"
+  ],
+  "properties": {
+    "op_id": { "type": "string", "description": "e.g. op_01J..." },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "delete_tree", "quarantine_move", "tool_prune", "truncate_log",
+        "git_worktree_remove", "purge_quarantine_entry", "delete_empty_dirs"
+      ]
+    },
+    "tier": { "type": "string", "enum": ["SAFE", "UNCERTAIN", "PROTECTED"] },
+    "mode_at_decide": {
+      "type": "string",
+      "enum": ["observe", "canary", "enforce", "fallback_safe"]
+    },
+    "policy_version": { "type": "string", "description": "e.g. sha256:..." },
+    "fingerprint_version": { "type": "string", "description": "e.g. fpv3" },
+    "path": { "type": "string", "description": "absolute path, pre-canonicalization" },
+    "canon_path": { "type": "string", "description": "canonical path" },
+    "volume_key": { "type": "string", "description": "e.g. vol:..." },
+    "size_bytes": { "type": "integer", "minimum": 0 },
+    "files_count": { "type": "integer", "minimum": 0 },
+    "dirs_count": { "type": "integer", "minimum": 0 },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "evidence_json": { "type": "string", "description": "serialized evidence bundle" },
+    "skip_reason_if_any": {
+      "type": ["string", "null"],
+      "description": "SkipReason when op was not executed"
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "planned", "approved", "executing", "verify_pending", "committed",
+        "aborted", "compensated", "unrecorded", "reverted_by_restore"
+      ]
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "decided_at": { "type": "string", "format": "date-time" },
+    "approved_at": { "type": ["string", "null"], "format": "date-time" },
+    "executed_at": { "type": ["string", "null"], "format": "date-time" },
+    "verified_at": { "type": ["string", "null"], "format": "date-time" },
+    "committed_at": { "type": ["string", "null"], "format": "date-time" },
+    "parent_op_id": { "type": ["string", "null"] },
+    "review_id": { "type": ["string", "null"] },
+    "reclaimed_bytes_observed": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "spec shows '...|null'; modeled as integer bytes"
+    },
+    "revert_of": { "type": ["string", "null"] },
+    "reverted_by": { "type": ["string", "null"] },
+    "error": { "type": ["string", "null"] },
+    "journal_seq": { "type": "integer", "minimum": 0, "description": "journal sequence of commit" }
+  }
+}

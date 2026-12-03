@@ -1,0 +1,53 @@
+# adapters/ecosystems/rust.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §30 rust.toml worked example verbatim,
+# §11 cargo row (target/ via DeleteTree; NEVER ~/.cargo/bin, ~/.rustup;
+# cargo-cache tool optional v2), §3.2 SAFE allowlist.
+
+id = "rust"
+kind = "ecosystem"
+
+[[artifact]]
+name = "target"
+markers = ["Cargo.toml", "Cargo.lock", "CACHEDIR.TAG", ".rustc_info.json"]
+required_markers = 1
+class = "regenerable"
+deterministic = true          # REQUIRED for SAFE eligibility
+action = "delete_tree"        # §11: DeleteTree per-project, never cargo clean -p sweep
+certainty = "definite_if"     # definite when CACHEDIR.TAG or >=2 markers
+subdirs_prefer_tool = true
+active_process_names = ["cargo","rustc","cargo-watch","clippy-driver",
+                        "rust-analyzer","rust-analyzer-proc-macro-srv"]
+notes = "shared CARGO_TARGET_DIR: parse .cargo/config.toml; per-project target preferred"
+
+[[artifact]]
+name = ".cargo/registry/{cache,src}"
+under = ["{home}"]
+class = "regenerable"
+deterministic = true
+action = "report_only"         # v1: registry prune deferred (cargo-cache tool optional)
+note = "§11: `cargo cache` tool optional v2; manual prune NOT SAFE"
+
+# NEVER-list (§11): ~/.cargo/bin binaries and ~/.rustup toolchains are installs.
+[[artifact]]
+name = ".cargo/bin"
+under = ["{home}"]
+class = "protected"
+action = "preserve"
+note = "NEVER: installed toolchain binaries"
+
+[[artifact]]
+name = ".rustup/toolchains"
+under = ["{home}"]
+class = "policy_scoped"        # only via `rustup toolchain uninstall <name>`
+deterministic = false
+action = "preserve"
+note = "NEVER manual delete; tool-native uninstall only"
+
+# Optional v2 tool-prune, disabled in v1 (reported only).
+[[tool_prune]]
+tool = "cargo-cache"
+optional = true
+commands = [
+  { args = ["cargo-cache","--autoclean","once"], cls = "policy_scoped" },
+]
+note = "v2 only; §11 marks cargo-cache tool optional — not installed by default"

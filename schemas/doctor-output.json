@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hmcm.dev/schemas/doctor-output.json",
+  "title": "hmcm doctor output",
+  "description": "Spec: COMPREHENSIVEPLANFORHMCMM.md §41. --deep adds per-root TCC probe, fd-op microbenchmark, journal fsync latency, reviewer dry-run prompt.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["checks", "verdict", "blocking", "warnings"],
+  "properties": {
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string" },
+          "ok": { "type": "boolean" },
+          "warn": { "type": "boolean" },
+          "detail": {
+            "description": "string or structured object depending on check (e.g. reviewers, adapters)"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "verdict": { "type": "string", "enum": ["ok", "degraded", "blocked"] },
+    "blocking": { "type": "array", "items": { "type": "string" } },
+    "warnings": { "type": "array", "items": { "type": "string" } }
+  }
+}

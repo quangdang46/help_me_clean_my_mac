@@ -1,0 +1,82 @@
+# adapters/ecosystems/node.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §42 node.toml sketch, §11 tool-prune
+# table (npm/pnpm/yarn/bun rows), §3.2 SAFE allowlist.
+# v1 note (§19 narrowing): artifact dirs like node_modules are UNCERTAIN
+# (quarantine-or-preserve) until descendant audit is proven — adapter declares
+# capability; policy mode decides whether delete_tree is actually scheduled.
+
+id = "node"
+kind = "ecosystem"
+
+[[artifact]]
+name = "node_modules"
+markers = ["package.json", "package-lock.json|pnpm-lock.yaml|yarn.lock"]
+required_markers = 2
+class = "regenerable"
+deterministic = true
+action = "delete_tree"          # §11: rm -rf last resort; prefer package-manager clean
+active_process_names = ["node","npm","pnpm","yarn","bun","vite","next","webpack"]
+subdirs_prefer_tool = true
+notes = "v1: not auto-delete eligible — descendant audit required; policy may downgrade to preserve/report"
+
+# npm cache — AUTO-SAFE via `npm cache clean --force` (§11); prefer `cache
+# verify` monthly. Cacache is content-addressed; regenerate via install.
+[[artifact]]
+name = ".npm/_cacache"
+under = ["{home}"]
+class = "regenerable"
+deterministic = true
+action = "tool_prune"
+tool = "npm"
+argv_template = ["npm","cache","clean","--force"]
+cls = "auto_safe"
+note = "§11: no npm procs; prefer `npm cache verify` monthly over clean"
+
+# pnpm global store — AUTO-SAFE via `pnpm store prune` (unreferenced only,
+# hardlink-safe; §11).
+[[artifact]]
+name = ".pnpm-store"
+under = ["{home}"]
+class = "regenerable"
+deterministic = true
+action = "tool_prune"
+tool = "pnpm"
+argv_template = ["pnpm","store","prune"]
+cls = "auto_safe"
+
+# yarn v1 global cache — AUTO-SAFE `yarn cache clean`; yarn >=2 mirror only
+# (POLICY-SCOPED, §11) because .yarn/cache may be committed zero-install.
+[[artifact]]
+name = ".yarn/cache"
+under = ["{home}"]
+class = "regenerable"
+deterministic = false
+action = "tool_prune"
+tool = "yarn"
+argv_template = ["yarn","cache","clean"]
+cls = "auto_safe"
+note = "v1 yarn only; verify major version at runtime"
+
+# Project-local zero-install cache: may be committed source — NEVER.
+[[artifact]]
+name = ".yarn/{cache,berry/cache}"
+markers = [".yarnrc.yml", "package.json"]
+required_markers = 1
+class = "protected"
+action = "preserve"
+project_only = true
+note = "NEVER: zero-install installs commit .yarn/cache — deleting breaks offline builds"
+
+# bun global cache — AUTO-SAFE via `bun pm cache prune`; NEVER `cache rm`
+# (breaks globalStore symlinks; §11).
+[[artifact]]
+name = ".bun/install/cache"
+under = ["{home}"]
+class = "regenerable"
+deterministic = true
+action = "tool_prune"
+tool = "bun"
+argv_template = ["bun","pm","cache","prune"]
+cls = "auto_safe"
+never = ["bun cache rm"]
+note = "§11: prune only — `cache rm` breaks globalStore symlinks"

@@ -1,0 +1,70 @@
+# adapters/ecosystems/android.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §42 catalog (".gradle/caches
+# regenerable, .gradle/wrapper dist cache"), §11 android row (IDE caches
+# AUTO-SAFE; AVDs/system-images REPORT-ONLY — use avdmanager/sdkmanager),
+# §11 gradle row (~/.gradle/caches + wrapper/dists POLICY-SCOPED; keep
+# properties/init.d/jdks), §3.2 SAFE allowlist.
+
+id = "android"
+kind = "ecosystem"
+
+# Gradle caches — regenerable but POLICY-SCOPED per §11 (no daemons/IDE sync;
+# keep properties/init.d/jdks — those are separate artifacts below).
+[[artifact]]
+name = "caches"
+under = ["{home}/.gradle"]
+markers = ["gradle.properties", "wrapper"]
+required_markers = 1
+class = "regenerable"
+deterministic = false
+action = "tool_prune"
+tool = "gradle"
+argv_template = ["gradle","--stop"]
+cls = "policy_scoped"
+active_process_names = ["java","gradle","GradleDaemon","studio","studio64"]
+note = "§11: POLICY-SCOPED — delete caches/* subdirs only after `gradle --stop`; NEVER touch properties/init.d/jdks/notifications"
+
+# Wrapper dist cache — downloaded Gradle distributions; regenerable via re-download.
+[[artifact]]
+name = "wrapper/dists"
+under = ["{home}/.gradle"]
+class = "regenerable"
+deterministic = false
+action = "report_only"
+note = "§42: wrapper dist cache regenerable; v1 report-only pending age-based subdir pruning"
+
+# NEVER-list for gradle home (§11): properties, init.d scripts, jdks,
+# notifications are config/user state.
+[[artifact]]
+name = "{gradle.properties,init.d,jdks,notifications}"
+under = ["{home}/.gradle"]
+class = "protected"
+action = "preserve"
+note = "NEVER: gradle.properties may hold credentials (signing keys); init.d = user scripts"
+
+# AVDs + system images — REPORT-ONLY (§11); manage via avdmanager/sdkmanager.
+[[artifact]]
+name = "avd"
+under = ["{home}/.android"]
+class = "user_data"
+action = "report_only"
+note = "§11: AVDs REPORT-ONLY — use avdmanager; emulator state is user work"
+
+[[artifact]]
+name = "system-images"
+under = ["{env:ANDROID_HOME}/system-images", "{env:ANDROID_SDK_ROOT}/system-images", "{home}/Library/Android/sdk/system-images"]
+class = "download"
+action = "report_only"
+note = "§11: system-images REPORT-ONLY — use sdkmanager; re-downloadable but large"
+
+# IDE project caches (Android Studio .idea/caches, build dirs) — AUTO-SAFE
+# per §11 android row is IDE caches generally; project build/ dirs covered
+# by build-system adapters. Keep this artifact for Studio-level caches.
+[[artifact]]
+name = "caches"
+under = ["{home}/Library/Caches/Google/AndroidStudio*"]
+class = "regenerable"
+deterministic = false
+action = "delete_tree"
+active_process_names = ["studio","studio64","java"]
+note = "§11: IDE caches AUTO-SAFE; gate on no studio/java procs"

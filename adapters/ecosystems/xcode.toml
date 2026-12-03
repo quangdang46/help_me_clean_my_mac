@@ -1,0 +1,68 @@
+# adapters/ecosystems/xcode.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §42 catalog ("DerivedData regenerable |
+# Archives NEVER | CoreSimulator simctl-only"), §11 xcode row (DerivedData,
+# DeviceSupport-old, CoreSimulator/Caches AUTO-SAFE w/ gate: no xcodebuild/
+# swift-frontend/indexbuild/Simulator procs; Archives, iOS DeviceSupport-
+# current, Devices NEVER), §3.2 SAFE allowlist.
+
+id = "xcode"
+kind = "ecosystem"
+
+[[artifact]]
+name = "DerivedData"
+under = ["{home}/Library/Developer/Xcode"]
+markers = ["Xcode", "UserData"]
+required_markers = 1
+class = "regenerable"
+deterministic = true
+action = "delete_tree"
+active_process_names = ["xcodebuild","swift-frontend","indexbuild",
+                        "Simulator","simctl","Xcode"]
+notes = "§11: AUTO-SAFE w/ gate — rebuildable index/module caches; per-project subdirs preferred"
+
+# Old device support symbols are AUTO-SAFE; CURRENT version is NEVER (§11).
+# Age split is runtime policy — adapter marks the dir mixed/report-leaning.
+[[artifact]]
+name = "iOS DeviceSupport"
+under = ["{home}/Library/Developer/Xcode"]
+class = "mixed"
+action = "report_only"
+note = "§11: old versions AUTO-SAFE gated; iOS DeviceSupport-current NEVER — age check at scan"
+
+# Archives = user deliverables — NEVER.
+[[artifact]]
+name = "Archives"
+under = ["{home}/Library/Developer/Xcode"]
+class = "protected"
+action = "preserve"
+note = "NEVER: app archives/signing assets — user work"
+
+# Devices/ (paired device data) NEVER per §11.
+[[artifact]]
+name = "Devices"
+under = ["{home}/Library/Developer/Xcode"]
+class = "protected"
+action = "preserve"
+note = "NEVER: paired-device data"
+
+# CoreSimulator — only via simctl (§42 "simctl-only"); raw dir deletion unsafe
+# while Simulator/CoreSimulatorService runs.
+[[artifact]]
+name = "CoreSimulator/Caches"
+under = ["{home}/Library/Developer/CoreSimulator"]
+class = "regenerable"
+deterministic = false
+action = "tool_prune"
+tool = "xcrun"
+argv_template = ["xcrun","simctl","delete","unavailable"]
+cls = "auto_safe"
+active_process_names = ["Simulator","CoreSimulatorService","simctl"]
+note = "§11: AUTO-SAFE w/ gate; §42: simctl-only — never raw rm of device dirs"
+
+# watchOS/tvOS DeviceSupport follow same rule as iOS (old safe, current never).
+[[artifact]]
+name = "{watchOS,tvOS,visionOS} DeviceSupport"
+under = ["{home}/Library/Developer/Xcode"]
+class = "mixed"
+action = "report_only"
+note = "same age-split rule as iOS DeviceSupport"

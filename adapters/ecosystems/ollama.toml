@@ -1,0 +1,38 @@
+# adapters/ecosystems/ollama.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §42 catalog ("ollama blobs -> tool-only
+# or report"), §11 ollama row (`ollama rm <model>` POLICY-SCOPED, explicit
+# list only; orphan-blob audit REPORT-ONLY; raw blobs NEVER), §3.2.
+
+id = "ollama"
+kind = "ecosystem"
+
+# Model blob store — class "model". Raw blobs are NEVER touched; deletion only
+# via `ollama rm <model>` with an explicit model list (policy-scoped).
+[[artifact]]
+name = "models"
+under = ["{home}/.ollama"]
+markers = ["models", "manifests"]
+required_markers = 1
+class = "model"
+deterministic = false
+action = "report_only"
+note = "§11: orphan-blob audit REPORT-ONLY; raw blobs NEVER"
+
+# manifests/refs are tiny metadata — report only, never prune manually.
+[[artifact]]
+name = "manifests"
+under = ["{home}/.ollama/models"]
+class = "model"
+action = "report_only"
+
+# Tool-native removal — POLICY-SCOPED, explicit model list only; argv_template
+# requires {model} substituted by policy from a user-approved list.
+[[tool_prune]]
+tool = "ollama"
+commands = [
+  { args = ["ollama","rm","{model}"], cls = "policy_scoped" },
+  { args = ["ollama","list"],          cls = "report_only" },
+]
+requires = "explicit_model_list"
+never = ["rm blobs/*", "find -delete", "rm manifests/*"]
+note = "§11: `ollama rm <model>` explicit list only — never glob/blob-level ops"

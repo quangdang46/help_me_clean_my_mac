@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hmcm.dev/schemas/ledger-journal.json",
+  "title": "HMCM journal record (append-only, seq-ordered)",
+  "description": "Union of the 7 journal record kinds (INTENT, MOVE, FSYNC, COMMIT, ABORT, REVERT, NOTE). Each record: crc32c over canonical bytes; header {magic,len,seq}; torn tail truncated on open. Spec: COMPREHENSIVEPLANFORHMCMM.md §38.2.",
+  "oneOf": [
+    {
+      "title": "INTENT",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "ts", "op_id", "kind", "path", "canon", "fingerprint", "prev_crc"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "string", "format": "date-time" },
+        "op_id": { "type": "string" },
+        "kind": { "type": "string", "description": "op kind, e.g. delete_tree" },
+        "path": { "type": "string" },
+        "canon": { "type": "string" },
+        "dst": { "type": "string", "description": "quarantine destination when applicable" },
+        "size": { "type": "integer", "minimum": 0 },
+        "fingerprint": { "type": "string" },
+        "prev_crc": { "type": "string", "description": "crc32c of previous record (chain)" }
+      }
+    },
+    {
+      "title": "MOVE",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "ts", "op_id", "src", "dst", "rename_rc"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "string", "format": "date-time" },
+        "op_id": { "type": "string" },
+        "src": { "type": "string" },
+        "dst": { "type": "string" },
+        "rename_rc": { "type": "integer" },
+        "errno": { "type": "integer" }
+      }
+    },
+    {
+      "title": "FSYNC",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "ts", "op_id", "dir_fds", "result"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "string", "format": "date-time" },
+        "op_id": { "type": "string" },
+        "dir_fds": { "type": "array", "items": { "type": "integer" } },
+        "result": { "type": "string" }
+      }
+    },
+    {
+      "title": "COMMIT",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "ts", "op_id", "reclaimed_est", "verdict_pending"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "string", "format": "date-time" },
+        "op_id": { "type": "string" },
+        "reclaimed_est": { "type": "integer", "minimum": 0 },
+        "verdict_pending": { "type": "boolean" }
+      }
+    },
+    {
+      "title": "ABORT",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "ts", "op_id", "phase", "reason", "src_state", "dst_state"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "string", "format": "date-time" },
+        "op_id": { "type": "string" },
+        "phase": { "type": "string" },
+        "reason": { "type": "string" },
+        "src_state": { "type": "string" },
+        "dst_state": { "type": "string" }
+      }
+    },
+    {
+      "title": "REVERT",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "ts", "op_id", "action", "result"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "string", "format": "date-time" },
+        "op_id": { "type": "string" },
+        "action": { "type": "string", "enum": ["restore", "compensate"] },
+        "result": { "type": "string" }
+      }
+    },
+    {
+      "title": "NOTE",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seq", "ts", "free_text"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "string", "format": "date-time" },
+        "op_id": { "type": "string" },
+        "free_text": { "type": "string", "maxLength": 4096, "description": "<=4KB" }
+      }
+    }
+  ]
+}

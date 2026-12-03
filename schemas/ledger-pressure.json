@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hmcm.dev/schemas/ledger-pressure.json",
+  "title": "HMCM pressure_samples ledger record (15s ring, 7d)",
+  "description": "Spec: COMPREHENSIVEPLANFORHMCMM.md §38.7.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ts_mono", "ts_wall", "boot_uuid", "free_bytes", "pressure_level"],
+  "properties": {
+    "ts_mono": { "type": "number", "description": "monotonic timestamp" },
+    "ts_wall": { "type": "string", "format": "date-time" },
+    "boot_uuid": { "type": "string" },
+    "free_bytes": { "type": "integer", "minimum": 0 },
+    "purgeable_est": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "purgeable unknown → NULL allowed (§38.7)"
+    },
+    "pressure_level": {
+      "type": "string",
+      "enum": ["green", "yellow", "orange", "red", "critical"]
+    }
+  }
+}

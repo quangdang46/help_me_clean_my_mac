@@ -1,0 +1,40 @@
+# adapters/ecosystems/go.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §42 go.toml sketch, §11 go row
+# (`go clean -cache -testcache` POLICY-SCOPED; -modcache stricter, default OFF),
+# §3.2 SAFE allowlist.
+
+id = "go"
+kind = "ecosystem"
+
+# Module download cache — regenerable but only via tool-native clean.
+# §11: POLICY-SCOPED (no active go build/test); -modcache is stricter and
+# OFF by default because it breaks offline builds — report only in v1.
+[[artifact]]
+name = "pkg/mod/cache"
+under = ["{home}/go", "{env:GOPATH}"]
+class = "regenerable"
+deterministic = false
+action = "tool_prune"
+tool = "go"
+argv_template = ["go","clean","-cache","-testcache"]
+cls = "policy_scoped"
+active_process_names = ["go","compile","link","go-build"]
+note = "§11: no active go build/test; -modcache OFF by default (offline builds)"
+
+# Module cache itself (downloaded sources) — kept for offline builds; only
+# `go clean -modcache` may touch it, and that is stricter POLICY-SCOPED.
+[[artifact]]
+name = "pkg/mod"
+under = ["{home}/go", "{env:GOPATH}"]
+class = "regenerable"
+deterministic = false
+action = "report_only"
+note = "NEVER `go clean -modcache` by default — offline builds break; report only v1"
+
+# Compiled binaries in GOPATH/bin are user work — NEVER.
+[[artifact]]
+name = "bin"
+under = ["{home}/go", "{env:GOPATH}"]
+class = "user_data"
+action = "preserve"
+note = "§42: compiled binaries = user work — NEVER"

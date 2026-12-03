@@ -1,0 +1,55 @@
+# adapters/agents/devin.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §30 (worked devin.toml example),
+# §26.3/§16 agent table (hooks + session registry), §26.5 data classification,
+# §25 leases policy (TTL hints: default_ttl_secs=900, max_ttl_secs=86400,
+# sweep 30s — enforced by policy, not duplicated here).
+
+id = "devin"
+kind = "agent"
+platforms = ["macos"]
+
+# §26.5: ~/.config/devin and ~/Library/Application Support/devin are PROTECTED
+# except logs/tmp regenerable subpaths. CLI binaries are PROTECTED (never touch
+# installs) — covered by the processes/`protect` entries and floor policy.
+[[paths]]
+path = "{home}/.config/devin"
+class = "mixed"
+note = "config protected; logs/tmp regenerable subpaths"
+
+[[paths]]
+path = "{home}/Library/Application Support/devin/cli/{logs,session_locks}"
+class = "regenerable"
+min_idle_days = 7
+
+[[paths]]
+path = "{home}/Library/Application Support/devin/cli/{transcripts,summaries,sessions.db}"
+class = "protected"
+note = "session data — never touch"
+
+# Desktop-created worktrees (Devin CLI itself creates none; §26.3).
+[[worktree_roots]]
+path = "{home}/.windsurf/worktrees/*"
+
+# §16: hooks key in config.json or project .devin/hooks.v1.json — 8 events
+# incl. SessionStart/End; strict event names; format is claude-hooks-v1 shape.
+[[hooks]]
+agent = "devin"
+config_file = "{home}/.config/devin/config.json"
+project_file = ".devin/hooks.v1.json"
+format = "claude-hooks-v1"                 # same shape; strict event names
+project_dir_env = "DEVIN_PROJECT_DIR"
+
+[[processes]]
+names = ["devin", "devin-server"]
+protect = true
+
+# §26.3/§16: sessions.db is SQLite WAL; stable columns per spec:
+# working_directory, last_activity_at, hidden. session_locks/<slug>.lock ->
+# PID liveness. Lease TTL hint: policy leases.default_ttl_secs=900 covers
+# crashed-session expiry (S: hooks absent -> TTL -> SUSPECTED_IDLE grace).
+[[session_registry]]
+kind = "sqlite"
+path = "{home}/Library/Application Support/devin/cli/sessions.db"
+table = "sessions"
+cols = { id = "id", dir = "working_directory", activity = "last_activity_at", hidden = "hidden" }
+lock_dir = "{home}/Library/Application Support/devin/cli/session_locks"

@@ -1,0 +1,27 @@
+# adapters/ecosystems/docker.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §30 docker.toml worked example verbatim
+# (v2.1 downgrades per §11 docker row: all prunes POLICY-SCOPED;
+# --volumes/volume prune NEVER), §11 tool-prune table.
+
+id = "docker"
+kind = "ecosystem"
+
+[[artifact]]
+name = "Docker.raw"
+under = ["{home}/Library/Containers/com.docker.docker"]
+class = "report_only"          # VM disk image — never delete/truncate
+
+# §11 v2.1: builder/image/system prune all POLICY-SCOPED — dangling images may
+# still be useful for offline/build workflows; build-cache loss raises rebuild
+# cost. Opt-in only. NEVER --volumes / volume prune (data loss).
+[[tool_prune]]
+tool = "docker"
+min_version = "23.0"
+commands = [
+  { args = ["docker","builder","prune","-f"], cls = "policy_scoped" },
+  { args = ["docker","image","prune","-f"],     cls = "policy_scoped" },
+  { args = ["docker","image","prune","-a","-f"],cls = "policy_scoped" },
+  { args = ["docker","system","prune","-f"],   cls = "policy_scoped" },
+]
+never = ["--volumes", "volume prune", "system prune --volumes"]
+requires = "no_active_containers_for_scoped"

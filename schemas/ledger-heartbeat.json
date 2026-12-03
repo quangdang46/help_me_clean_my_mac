@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hmcm.dev/schemas/ledger-heartbeat.json",
+  "title": "HMCM heartbeats ledger record (every cycle, compact)",
+  "description": "Spec: COMPREHENSIVEPLANFORHMCMM.md §38.6.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ts", "mode", "pressure", "free_bytes", "reclaimable_est",
+    "ops_planned", "ops_executed", "ops_aborted", "skipped_by_reason",
+    "coverage", "errors", "rss_bytes", "uptime_secs"
+  ],
+  "properties": {
+    "ts": { "type": "string", "format": "date-time" },
+    "mode": {
+      "type": "string",
+      "enum": ["observe", "canary", "enforce", "fallback_safe"]
+    },
+    "pressure": {
+      "type": "string",
+      "enum": ["green", "yellow", "orange", "red", "critical"],
+      "description": "pressure level names inferred from pressure.levels keys (§28)"
+    },
+    "free_bytes": { "type": "integer", "minimum": 0 },
+    "reclaimable_est": { "type": "integer", "minimum": 0 },
+    "ops_planned": { "type": "integer", "minimum": 0 },
+    "ops_executed": { "type": "integer", "minimum": 0 },
+    "ops_aborted": { "type": "integer", "minimum": 0 },
+    "skipped_by_reason": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 0 },
+      "description": "map SkipReason -> count"
+    },
+    "coverage": {
+      "type": "object",
+      "description": "coverage metrics object; spec does not fix inner keys"
+    },
+    "errors": { "type": "array", "items": { "type": "string" } },
+    "rss_bytes": { "type": "integer", "minimum": 0 },
+    "uptime_secs": { "type": "number", "minimum": 0 }
+  }
+}

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hmcm.dev/schemas/ipc-message.json",
+  "title": "HMCM IPC message envelope",
+  "description": "Length-prefixed JSON frames over unix socket: u32_be length (1..=1_048_576) + UTF-8 JSON. Canonical framing spec §25.2; examples §39. Daemon accepts v in {1,2}, replies in min(client_v,2).",
+  "oneOf": [
+    {
+      "title": "request",
+      "type": "object",
+      "required": ["v", "cmd"],
+      "properties": {
+        "v": { "type": "integer", "enum": [1, 2] },
+        "id": { "type": "string", "description": "e.g. req-7; echoed in reply" },
+        "cmd": {
+          "type": "string",
+          "enum": [
+            "status", "scan_now", "plan", "approve", "reject", "cancel",
+            "verify", "quarantine_list", "quarantine_restore",
+            "quarantine_purge_now", "lease_acquire", "lease_release",
+            "lease_heartbeat", "lease_list", "agent_sessions",
+            "review_request", "review_status", "policy_get", "policy_set_mode",
+            "doctor", "regret_report", "ledger_tail", "ledger_stats",
+            "replay", "shutdown",
+            "list", "show", "restore", "pause", "resume", "mode", "leases",
+            "journal_tail", "config_get"
+          ],
+          "description": "union of §25.2 command table and §39 example commands"
+        },
+        "args": { "type": "object" }
+      }
+    },
+    {
+      "title": "reply-ok",
+      "type": "object",
+      "required": ["v", "id", "ok"],
+      "properties": {
+        "v": { "type": "integer", "enum": [1, 2] },
+        "id": { "type": "string" },
+        "ok": { "const": true },
+        "data": {}
+      }
+    },
+    {
+      "title": "reply-error",
+      "type": "object",
+      "required": ["v", "id", "ok", "error"],
+      "properties": {
+        "v": { "type": "integer", "enum": [1, 2] },
+        "id": { "type": "string" },
+        "ok": { "const": false },
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^(E_[A-Z]+|HMCMM-[0-9]{4})$",
+              "description": "E_AUTH,E_BUSY,E_MODE,E_NOTFOUND,E_STALE,E_JOURNAL,E_FLOOR,E_CAP,E_ARG (§39) or HMCMM-NNNN (§25.2)"
+            },
+            "message": { "type": "string" },
+            "msg": { "type": "string", "description": "§39 alias for message" },
+            "hint": { "type": "string" }
+          }
+        }
+      }
+    },
+    {
+      "title": "event",
+      "type": "object",
+      "required": ["v", "ev"],
+      "properties": {
+        "v": { "type": "integer", "enum": [1, 2] },
+        "ev": { "type": "string", "description": "async event name; no id" }
+      }
+    }
+  ]
+}

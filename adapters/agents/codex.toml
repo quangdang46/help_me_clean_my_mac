@@ -1,0 +1,49 @@
+# adapters/agents/codex.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §26.3/§16 (Codex hooks + rollout
+# sessions), §26.5 data classification, §25 leases policy TTL hints.
+# NOTE: $CODEX_HOME is expressed as {env:CODEX_HOME} path template
+# (defaults to ~/.codex when unset — resolved by loader).
+
+id = "codex"
+kind = "agent"
+platforms = ["macos"]
+
+# §26.5: ~/.codex/sessions/** rollouts are PROTECTED (user data).
+[[paths]]
+path = "{env:CODEX_HOME}/sessions/**"
+class = "protected"
+note = "rollout-*.jsonl transcripts — never touch"
+
+# Auth/config are NEVER (credentials + settings.toml).
+[[paths]]
+path = "{env:CODEX_HOME}/{auth.json,config.toml,history.jsonl}"
+class = "protected"
+action = "preserve"
+note = "NEVER: credentials + user config"
+
+# Worktrees created under $CODEX_HOME/worktrees follow the worktree protocol.
+[[worktree_roots]]
+path = "{env:CODEX_HOME}/worktrees/*"
+
+# §16/§26.3: hooks via ~/.codex/hooks.json OR [[hooks.Event]] in config.toml —
+# SessionStart/End, Stop, Pre/PostToolUse (NEW: needs one-time trust review).
+[[hooks]]
+agent = "codex"
+config_file = "{env:CODEX_HOME}/hooks.json"
+project_file = ".codex/hooks.json"
+format = "claude-hooks-v1"
+alt_config_file = "{env:CODEX_HOME}/config.toml"
+note = "trust-gated: one-time user approval required before install"
+
+[[processes]]
+names = ["codex"]
+protect = true
+
+# §16/§26.3: no live registry — sessions discovered by rollout-*.jsonl mtimes
+# under sessions/YYYY/MM/DD/. kind="jsonl_mtime" extends the §30 registry for
+# mtime-scanned transcript dirs; TTL hint = policy leases.default_ttl_secs=900.
+[[session_registry]]
+kind = "jsonl_mtime"
+path = "{env:CODEX_HOME}/sessions"
+cols = { id = "file_stem", dir = "cwd_from_first_line", activity = "mtime" }
+note = "rollout-*.jsonl; mtime = last activity; no lock files — PID via proc cwd scan"

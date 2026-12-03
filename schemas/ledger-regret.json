@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hmcm.dev/schemas/ledger-regret.json",
+  "title": "HMCM regret_events ledger record",
+  "description": "Spec: COMPREHENSIVEPLANFORHMCMM.md §38.5.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id", "op_id", "detected_at", "kind", "path", "detected_via", "window_secs"
+  ],
+  "properties": {
+    "event_id": { "type": "string" },
+    "op_id": { "type": "string" },
+    "detected_at": { "type": "string", "format": "date-time" },
+    "kind": { "type": "string", "enum": ["restore", "reopen", "report"] },
+    "path": { "type": "string" },
+    "detected_via": {
+      "type": "string",
+      "enum": ["lease", "proc", "fsevents", "manual"]
+    },
+    "window_secs": { "type": "integer", "minimum": 0, "description": "e.g. 1800" }
+  }
+}

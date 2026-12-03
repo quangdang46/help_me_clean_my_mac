@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hmcm.dev/schemas/ledger-lease.json",
+  "title": "HMCM leases ledger record",
+  "description": "Spec: COMPREHENSIVEPLANFORHMCMM.md §38.3.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "lease_id", "path", "canon", "owner_agent", "session_id", "kind",
+    "acquired_at", "heartbeat_at", "expires_at", "state"
+  ],
+  "properties": {
+    "lease_id": { "type": "string" },
+    "path": { "type": "string" },
+    "canon": { "type": "string", "description": "canonical path" },
+    "owner_agent": { "type": "string", "description": "e.g. devin|claude|codex|user" },
+    "session_id": { "type": "string" },
+    "kind": { "type": "string" },
+    "agent_meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pid": { "type": "integer" },
+        "status": { "type": "string", "description": "e.g. busy" },
+        "registry": { "type": "string", "description": "e.g. sessions.db" }
+      }
+    },
+    "acquired_at": { "type": "string", "format": "date-time" },
+    "heartbeat_at": { "type": "string", "format": "date-time" },
+    "expires_at": { "type": "string", "format": "date-time" },
+    "state": {
+      "type": "string",
+      "enum": ["active", "suspected_idle", "stale_candidate", "released", "expired"]
+    }
+  }
+}

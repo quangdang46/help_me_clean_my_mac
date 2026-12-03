@@ -1,0 +1,47 @@
+# adapters/ecosystems/jvm.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §42 catalog (".m2 NEVER full
+# (settings.xml creds)"), §11 maven row (~/.m2/repository REPORT-ONLY leaning
+# scoped; `mvn install`ed artifacts + private repos lost; age-based subdir
+# pruning only), §3.2 SAFE allowlist.
+
+id = "jvm"
+kind = "ecosystem"
+
+# ~/.m2/settings.xml + settings-security.xml hold server credentials and
+# mirrors — explicit NEVER-list entries.
+[[artifact]]
+name = "settings.xml"
+under = ["{home}/.m2"]
+class = "protected"
+action = "preserve"
+note = "NEVER: credentials, mirrors, servers config"
+
+[[artifact]]
+name = "settings-security.xml"
+under = ["{home}/.m2"]
+class = "protected"
+action = "preserve"
+note = "NEVER: encrypted credentials store"
+
+# ~/.m2/repository — REPORT-ONLY leaning scoped (§11): contains `mvn install`ed
+# artifacts and private-repo downloads that re-resolution may not restore.
+# Only age-based subdirectory pruning is ever permitted; v1 = report only.
+[[artifact]]
+name = "repository"
+under = ["{home}/.m2"]
+markers = ["repository"]
+required_markers = 1
+class = "download"
+deterministic = false
+action = "report_only"
+note = "§11: report-only leaning scoped; age-based subdir pruning only, never whole-tree"
+
+# Other JVM tool caches — regenerable, report-only in v1 pending per-tool
+# adapters (sbt/ivy/coursier have their own prune semantics).
+[[artifact]]
+name = "{.ivy2/cache,.sbt/boot,.cache/coursier}"
+under = ["{home}"]
+class = "regenerable"
+deterministic = false
+action = "report_only"
+note = "v1 report-only; promote per-tool after §11-style verification"
