@@ -1,4 +1,6 @@
-# hmcm
+# hmcm — Help Me Clean My Mac
+
+A background storage guardian for developer Macs: it watches disk pressure from coding agents, safely reclaims regenerable junk (`target/`, `node_modules`, caches, temp files), and never touches your real data.
 
 <div align="center">
   <img src="docs/assets/hmcm_illustration.webp" alt="hmcm keeping regenerable developer files separate from protected work" width="800">
@@ -12,9 +14,17 @@
 
 </div>
 
-**Help Me Clean My Mac is a planned background storage guardian for developer Macs.** It is intended to watch disk pressure, find build output and other cleanup candidates created by coding agents, and act without a cleanup conversation when the evidence meets strict safety rules.
+**macOS disk cleaner for agent-driven development.** Rust workspace, launchd daemon, deterministic safety tiers — cleans only what it can prove is regenerable.
 
 > This repository is under active development. The daemon, CLI, cleanup engine, agent hooks, and installer are not ready to use. The README describes the intended product, not shipped behavior.
+
+## TL;DR
+
+| | |
+|---|---|
+| **Problem** | Many coding agents working in parallel leave tmp files, SQLite DBs, Git worktrees, Rust `target/` dirs, and caches piling up. When the disk fills, the fix today is: open Claude Code, run `/clean-storage`, wait for the scan, answer `AskUserQuestion` prompts, wait for the clean — every single time. |
+| **Solution** | HMCM runs as a background macOS service. It watches APFS disk pressure, inventories cleanup candidates, and automatically removes only items that pass strict deterministic safety checks — no agent session, no prompts, no waiting. |
+| **Why not just `/clean-storage`?** | That skill is interactive and on-demand: you must notice the disk is full, start a session, and babysit every decision. HMCM is continuous, autonomous, and conservative — anything it cannot prove safe is preserved and reported, never deleted. |
 
 ## The problem
 
