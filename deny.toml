@@ -1,0 +1,89 @@
+# cargo-deny configuration (bead baz.2, spec §37).
+#
+# CI invocation (see .github/workflows/ci.yml):
+#   cargo deny check          # advisories + bans + licenses + sources
+#   cargo audit               # vulnerability DB audit (warnings = deny)
+#
+# Policy mirrors spec §37: crates.io only, permissive OSS licenses,
+# no duplicate-version sprawl beyond warnings, yanked crates denied.
+
+[graph]
+# Don't fail the build on targets/features we don't ship; still check
+# everything reachable for the host + both macOS release arches.
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+# Vulnerabilities are hard failures — spec: "warnings=deny for
+# vulnerabilities". `cargo audit` in CI is the primary gate; this keeps
+# deny.toml consistent if advisories are checked through cargo-deny too.
+yanked = "deny"
+# No ignores: every advisory must be resolved or explicitly waived in a
+# reviewed PR that updates this list with a justification comment.
+ignore = []
+
+[bans]
+# S37 supply-chain hygiene: multiple semver-incompatible copies of the
+# same crate are a warning (review), not a hard fail — the workspace is
+# still consolidating (see docs/supply-chain-deps-audit.md).
+multiple-versions = "warn"
+# crates in the graph that must never appear (spec-forbidden deps).
+wildcards = "warn"
+deny = [
+    { name = "walkdir" },   # spec: custom fd-relative walker instead
+    { name = "ignore" },    # spec: custom pattern engine instead
+    { name = "nix" },       # spec: raw libc FFI only, no nix wrapper
+    { name = "chrono" },    # spec: std::time + boot_uuid only, no wall-clock deps
+    { name = "time" },      # spec: no wall-clock deps in core
+]
+# NOTE: `anyhow` is allowed but BIN-ONLY (hmcm crate). cargo-deny cannot
+# scope a ban to a single workspace member, so it is intentionally NOT in
+# this list — the bin-only rule is enforced by review +
+# docs/supply-chain-deps-audit.md.
+allow = []
+skip = []
+
+[licenses]
+version = 2
+# Permissive set covering the S37 dep tree (serde/tokio/rusqlite/libc/
+# clap/tracing ecosystem + dev-deps). copyleft licenses are denied.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+    "0BSD",
+    "MPL-2.0",
+]
+deny = [
+    "GPL-2.0-only",
+    "GPL-2.0-or-later",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "LGPL-2.0-only",
+    "LGPL-2.0-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "AGPL-3.0-only",
+    "AGPL-3.0-or-later",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[sources]
+# crates.io is the only allowed registry. Git/path deps outside the
+# workspace are denied — supply chain stays vendored-through-crates.io.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

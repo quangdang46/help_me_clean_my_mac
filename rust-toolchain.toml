@@ -1,0 +1,7 @@
+# HMCM MSRV/toolchain pin (bead baz.2, spec S37).
+# rust-version in Cargo.toml is the hard floor; this file keeps local
+# `cargo` invocations on a known-good channel for contributors/CI.
+[toolchain]
+channel = "1.85.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
