@@ -146,6 +146,9 @@ pub struct DaemonShared {
     /// TCC probe outcome for this boot (quiet probes; refreshed per scan).
     pub tcc_fda: Option<bool>,
     pub tcc_folders_denied: Vec<PathBuf>,
+    /// Adaptive telemetry retention for ledger archival (kx5):
+    /// 30d default per spec §47, degraded to 7d when ledger >512MB.
+    pub telemetry_retention_ms: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +712,7 @@ impl Daemon {
             manual_scan_roots: VecDeque::new(),
             tcc_fda,
             tcc_folders_denied,
+            telemetry_retention_ms: 30 * 24 * 3600 * 1000,
         }));
 
         // 10. Lease manager — persisted via StoreLeaseStore.
@@ -1161,13 +1165,17 @@ impl Daemon {
                         &format!("action={a:?} level={}", level.as_str()),
                     );
                 }
+                monitor::MonitorAction::TriggerDbGc => {
+                    self.run_ledger_maintenance(false);
+                }
+                monitor::MonitorAction::DegradeTelemetryRetention => {
+                    self.run_ledger_maintenance(true);
+                }
                 monitor::MonitorAction::Warn
                 | monitor::MonitorAction::ThrottleScan
                 | monitor::MonitorAction::ReduceParallelism
                 | monitor::MonitorAction::HalveWalkerConcurrency
                 | monitor::MonitorAction::SkipStowawayWalk
-                | monitor::MonitorAction::TriggerDbGc
-                | monitor::MonitorAction::DegradeTelemetryRetention
                 | monitor::MonitorAction::BatchNoteRecords => {
                     self.notify.dispatch(
                         Category::Degraded,
@@ -1209,6 +1217,54 @@ impl Daemon {
         );
         self.notify
             .dispatch(Category::ModeChange, "hmcm: mode → fallback_safe", note);
+    }
+
+    /// kx5 db_gc (§47): `TriggerDbGc` (>400MB) runs SQLite VACUUM +
+    /// archives ledger segments older than the adaptive telemetry
+    /// retention; `DegradeTelemetryRetention` (>512MB) first drops the
+    /// retention to 7d then archives. Audit data is MOVED to
+    /// `ledger.archive/`, never deleted (spec §22.1).
+    fn run_ledger_maintenance(&self, degrade_retention: bool) {
+        let now_ms = self.clock.wall().as_millis() as i64;
+        let before_ms = {
+            let mut s = self.shared.lock().unwrap();
+            if degrade_retention {
+                s.telemetry_retention_ms = 7 * 24 * 3600 * 1000;
+            }
+            now_ms - s.telemetry_retention_ms
+        };
+        let db = self.store.db_gc();
+        let arc = self.store.ledger_archive(before_ms);
+        let errors: Vec<String> = [db.as_ref().err(), arc.as_ref().err()]
+            .into_iter()
+            .flatten()
+            .map(|e| e.to_string())
+            .collect();
+        let payload = json!({
+            "degrade_retention": degrade_retention,
+            "retention_ms": before_ms.abs_diff(now_ms),
+            "db_gc": db.as_ref().ok().map(|r| json!({
+                "freelist_before": r.freelist_before,
+                "freelist_after": r.freelist_after,
+                "bytes_reclaimed": r.bytes_reclaimed,
+            })),
+            "ledger_archive": arc.as_ref().ok().map(|r| json!({
+                "segments_scanned": r.segments_scanned,
+                "segments_archived": r.segments_archived,
+                "bytes_freed": r.bytes_freed,
+            })),
+            "errors": errors,
+        });
+        let _ = self
+            .store
+            .ledger_append("db_gc", payload.as_object().unwrap().clone(), false);
+        if degrade_retention {
+            self.notify.dispatch(
+                Category::Degraded,
+                "hmcm self-monitor",
+                "telemetry retention degraded to 7d; ledger maintenance ran",
+            );
+        }
     }
 
     // -- scan pipeline -------------------------------------------------------

@@ -9,10 +9,10 @@ publish = false
 
 [dependencies]
 hmcm-core.workspace = true
+hmcm-macos.workspace = true
 hmcm-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
-libc.workspace = true

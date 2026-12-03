@@ -4,6 +4,7 @@
 //! index rebuildability, and journal/fs reconciliation.
 
 use hmcm_core::clock::SystemClock;
+use hmcm_core::Clock;
 use hmcm_store::fsync::{fullfsync, fullfsync_file, DurableKind, FsError};
 use hmcm_store::journal::{self, Journal, JournalSeq};
 use hmcm_store::ledger::{kinds, Ledger, LedgerHealth};
@@ -651,5 +652,70 @@ fn store_clone_drop_does_not_kill_shared_worker() {
         Some("y")
     );
     assert_eq!(store.meta_get("clone.key").unwrap().as_deref(), Some("x"));
+    store.shutdown();
+}
+
+#[test]
+fn ledger_archive_moves_only_old_closed_segments() {
+    // kx5: archive_older_than moves CLOSED segments whose newest record
+    // predates the cutoff into ledger.archive/ — open segment untouched,
+    // nothing deleted.
+    let d = tmpdir();
+    let ledger_dir = d.path().join("ledger");
+    fs::create_dir_all(&ledger_dir).unwrap();
+
+    // ledger.0000: old telemetry (ts=1000) — should archive
+    // ledger.0001: recent (ts=now) — stays
+    // ledger.0002: becomes the OPEN segment via Ledger::open — never archives
+    let now_ms = SystemClock::new().wall().as_millis();
+    let seg = |name: &str, ts: i64| {
+        let mut line = json!({"v":2,"kind":"candidate","seq":1,"ts_ms":ts,"mono_ms":1,"payload":{}});
+        // minimal valid-ish record; crc not verified by segment_last_ts
+        fs::write(ledger_dir.join(name), format!("{}\n", serde_json::to_string(&line).unwrap())).unwrap();
+    };
+    seg("ledger.0000.jsonl", 1_000);
+    seg("ledger.0001.jsonl", now_ms);
+    seg("ledger.0002.jsonl", now_ms);
+
+    let ledger = Ledger::open(&ledger_dir).unwrap(); // opens 0002 as current
+    let report = ledger.archive_older_than(now_ms - 1000).unwrap();
+
+    assert_eq!(report.segments_archived, 1, "only the old segment archives");
+    assert!(report.bytes_freed > 0);
+    assert!(d.path().join("ledger.archive/ledger.0000.jsonl").exists());
+    assert!(ledger_dir.join("ledger.0001.jsonl").exists(), "recent stays");
+    assert!(ledger_dir.join("ledger.0002.jsonl").exists(), "open stays");
+
+    // idempotent: second run archives nothing new
+    let report2 = ledger.archive_older_than(now_ms - 1000).unwrap();
+    assert_eq!(report2.segments_archived, 0);
+
+    // stats reflect the move
+    let st = ledger.stats().unwrap();
+    assert!(st.archived_bytes > 0);
+    assert!(st.active_bytes > 0);
+}
+
+#[test]
+fn store_db_gc_and_ledger_stats_roundtrip() {
+    let d = tmpdir();
+    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+
+    // seed some ledger + sqlite rows
+    store
+        .ledger_append("candidate", payload(&[("p", json!("/x"))]), false)
+        .unwrap();
+
+    let report = store.db_gc().unwrap();
+    assert!(report.freelist_before >= 0 && report.freelist_after >= 0);
+
+    let st = store.ledger_stats().unwrap();
+    assert_eq!(st.segments, 1);
+    assert!(st.active_bytes > 0);
+    assert_eq!(st.archived_bytes, 0);
+
+    // archive with far-future cutoff → nothing (segment is open/current)
+    let rep = store.ledger_archive(i64::MAX).unwrap();
+    assert_eq!(rep.segments_archived, 0, "open segment never archives");
     store.shutdown();
 }

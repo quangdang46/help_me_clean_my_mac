@@ -245,6 +245,95 @@ impl Ledger {
         }
         Ok(out)
     }
+
+    /// Archive closed segments whose newest record is older than
+    /// `before_ms` — spec §22.1 "compressed-archived, never deleted".
+    /// Moves `ledger.NNNN.jsonl` → sibling `ledger.archive/` (same
+    /// volume, rename). The OPEN segment is never touched; segments are
+    /// append-only so the last record's `ts_ms` bounds the whole file.
+    /// Audit data is preserved on disk — only the active dir shrinks.
+    pub fn archive_older_than(&self, before_ms: i64) -> Result<GcReport, HmcmError> {
+        let archive_dir = self
+            .dir
+            .parent()
+            .map(|p| p.join("ledger.archive"))
+            .unwrap_or_else(|| self.dir.join("ledger.archive"));
+        let mut report = GcReport {
+            archive_dir: archive_dir.clone(),
+            ..GcReport::default()
+        };
+        let mut idx = 0u32;
+        loop {
+            let path = self.dir.join(format!("ledger.{:04}.jsonl", idx));
+            if !path.exists() {
+                if idx == 0 {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            report.segments_scanned += 1;
+            if idx < self.current_index {
+                if let Ok((_, last_ts)) = segment_last_ts(&path) {
+                    if last_ts < before_ms {
+                        std::fs::create_dir_all(&archive_dir)?;
+                        let dst = archive_dir.join(format!("ledger.{:04}.jsonl", idx));
+                        let bytes = std::fs::metadata(&path)?.len();
+                        std::fs::rename(&path, &dst)?;
+                        report.segments_archived += 1;
+                        report.bytes_freed += bytes;
+                    }
+                }
+            }
+            idx += 1;
+            if idx > 10_000 {
+                break;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Ledger dir stats for status/soak reports: active segment count,
+    /// active bytes, archived bytes.
+    pub fn stats(&self) -> Result<LedgerStats, HmcmError> {
+        let mut st = LedgerStats::default();
+        for e in std::fs::read_dir(&self.dir)? {
+            let e = e?;
+            if e.file_name().to_string_lossy().starts_with("ledger.") {
+                st.segments += 1;
+                st.active_bytes += e.metadata()?.len();
+            }
+        }
+        let archive_dir = self
+            .dir
+            .parent()
+            .map(|p| p.join("ledger.archive"))
+            .unwrap_or_else(|| self.dir.join("ledger.archive"));
+        if archive_dir.is_dir() {
+            for e in std::fs::read_dir(&archive_dir)? {
+                let e = e?;
+                st.archived_bytes += e.metadata()?.len();
+            }
+        }
+        Ok(st)
+    }
+}
+
+/// Result of [`Ledger::archive_older_than`].
+#[derive(Clone, Debug, Default)]
+pub struct GcReport {
+    pub segments_scanned: u32,
+    pub segments_archived: u32,
+    pub bytes_freed: u64,
+    pub archive_dir: PathBuf,
+}
+
+/// Ledger dir stats.
+#[derive(Clone, Debug, Default)]
+pub struct LedgerStats {
+    pub segments: u64,
+    pub active_bytes: u64,
+    pub archived_bytes: u64,
 }
 
 fn compute_pub_hash_ledger(rec: &LedgerRecord) -> String {
@@ -261,6 +350,30 @@ fn compute_pub_hash_ledger(rec: &LedgerRecord) -> String {
         h.update(s.as_bytes());
     }
     hex::encode(&h.finalize()[..16])
+}
+
+/// Last record's `ts_ms` in a segment — append-only files are
+/// time-ordered, so the tail bounds the whole segment's age.
+fn segment_last_ts(path: &Path) -> Result<(Option<u64>, i64), HmcmError> {
+    let mut f = File::open(path)?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    let mut last_seq = None;
+    let mut last_ts = i64::MIN;
+    for line in buf.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(line) {
+            if let Some(seq) = v.get("seq").and_then(|s| s.as_u64()) {
+                last_seq = Some(seq);
+            }
+            if let Some(ts) = v.get("ts_ms").and_then(|s| s.as_i64()) {
+                last_ts = last_ts.max(ts);
+            }
+        }
+    }
+    Ok((last_seq.map(|s| s + 1), last_ts))
 }
 
 fn scan_last_record(path: &Path) -> Result<(Option<u64>, Option<String>), HmcmError> {

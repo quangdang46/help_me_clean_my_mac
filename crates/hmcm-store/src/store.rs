@@ -116,8 +116,32 @@ pub enum StoreCmd {
         value: String,
         reply: Sender<Result<(), HmcmError>>,
     },
+    /// Archive ledger segments whose newest record is older than
+    /// `before_ms` into `ledger.archive/` — kx5 db_gc (spec §22.1:
+    /// archive, never delete; audit chain preserved on disk).
+    LedgerArchive {
+        before_ms: i64,
+        reply: Sender<Result<crate::ledger::GcReport, HmcmError>>,
+    },
+    /// Ledger dir stats (active vs archived bytes) — status/soak reports.
+    LedgerStats {
+        reply: Sender<Result<crate::ledger::LedgerStats, HmcmError>>,
+    },
+    /// SQLite index GC — WAL checkpoint + VACUUM; returns bytes reclaimed.
+    DbGc {
+        reply: Sender<Result<DbGcReport, HmcmError>>,
+    },
     /// Graceful shutdown.
     Shutdown,
+}
+
+/// Result of [`StoreCmd::DbGc`].
+pub struct DbGcReport {
+    /// freelist pages before/after VACUUM.
+    pub freelist_before: i64,
+    pub freelist_after: i64,
+    /// page_size * (freelist_before - freelist_after) ≈ bytes reclaimed.
+    pub bytes_reclaimed: i64,
 }
 
 /// Public handle — all mutations funnel through the worker thread.
@@ -309,6 +333,18 @@ impl Store {
                                 )
                                 .map(|_| ())
                                 .map_err(|e| HmcmError::Internal(format!("meta set: {e}")));
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::LedgerArchive { before_ms, reply } => {
+                            let r = ledger.archive_older_than(before_ms);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::LedgerStats { reply } => {
+                            let r = ledger.stats();
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::DbGc { reply } => {
+                            let r = db_gc(db.conn_mut());
                             let _ = reply.send(r);
                         }
                         StoreCmd::Shutdown => break,
@@ -595,6 +631,37 @@ impl Store {
         *self.health.lock().unwrap()
     }
 
+    /// Archive ledger segments older than `before_ms` into
+    /// `ledger.archive/` — kx5 db_gc trigger path.
+    pub fn ledger_archive(&self, before_ms: i64) -> Result<crate::ledger::GcReport, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::LedgerArchive { before_ms, reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Ledger dir stats — active vs archived bytes (soak/status reports).
+    pub fn ledger_stats(&self) -> Result<crate::ledger::LedgerStats, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::LedgerStats { reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// SQLite index GC — WAL checkpoint + VACUUM (kx5 db_gc).
+    pub fn db_gc(&self) -> Result<DbGcReport, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::DbGc { reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
     /// Graceful shutdown — flush + join worker.
     pub fn shutdown(&self) {
         let _ = self.tx.send(StoreCmd::Shutdown);
@@ -863,4 +930,28 @@ fn review_verdicts_for_request(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// kx5 db_gc: WAL checkpoint + freelist report + VACUUM on the
+/// REBUILDABLE index (spec §22.1 — hmcm.db is derived state, never
+/// authoritative). Returns reclaimed-bytes estimate.
+fn db_gc(conn: &mut rusqlite::Connection) -> Result<DbGcReport, HmcmError> {
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .map_err(|e| HmcmError::Internal(format!("db_gc page_size: {e}")))?;
+    let freelist_before: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .map_err(|e| HmcmError::Internal(format!("db_gc freelist: {e}")))?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|e| HmcmError::Internal(format!("db_gc checkpoint: {e}")))?;
+    conn.execute_batch("VACUUM;")
+        .map_err(|e| HmcmError::Internal(format!("db_gc vacuum: {e}")))?;
+    let freelist_after: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    Ok(DbGcReport {
+        freelist_before,
+        freelist_after,
+        bytes_reclaimed: page_size * (freelist_before - freelist_after).max(0),
+    })
 }
