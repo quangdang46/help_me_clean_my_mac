@@ -39,6 +39,35 @@ impl GitFixture {
         git(&self.repo, &["commit", "-m", msg])
     }
 
+    /// `commit_file` against an arbitrary worktree/dir inside the fixture
+    /// (linked worktrees share the object store — commits land on that
+    /// worktree's checked-out branch).
+    pub fn commit_file_in(
+        &self,
+        dir: &Path,
+        rel: &str,
+        content: &str,
+        msg: &str,
+    ) -> Result<(), HmcmError> {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&p, content)?;
+        git(dir, &["add", "-A"])?;
+        git(dir, &["commit", "-m", msg])
+    }
+
+    /// Bare-repo fixture: tempdir + `git init --bare bare.git`. `repo`
+    /// points at the bare dir; `root` is the tempdir parent.
+    pub fn bare() -> Result<Self, HmcmError> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&repo)?;
+        git(tmp.path(), &["init", "--bare", "bare.git"])?;
+        Ok(GitFixture { root: tmp.path().to_path_buf(), repo, _tmp: tmp })
+    }
+
     /// `git worktree add <path> [-b <branch>]` — real worktree for E7 tests.
     pub fn add_worktree(&self, name: &str, branch: Option<&str>) -> Result<PathBuf, HmcmError> {
         let wt = self.root.join(name);
@@ -50,6 +79,86 @@ impl GitFixture {
         let argrefs: Vec<&str> = args.iter().map(String::as_str).collect();
         git(&self.repo, &argrefs)?;
         Ok(wt)
+    }
+
+    /// `git init --bare <root>/<name>` — bare remote/repo fixture.
+    /// Returns the bare repo path.
+    pub fn init_bare(&self, name: &str) -> Result<PathBuf, HmcmError> {
+        let bare = self.root.join(name);
+        git(&self.root, &["init", "--bare", name])?;
+        Ok(bare)
+    }
+
+    /// `git remote add <name> <url>` in the main repo.
+    pub fn add_remote(&self, name: &str, url: &Path) -> Result<(), HmcmError> {
+        let u = url.to_string_lossy().into_owned();
+        git(&self.repo, &["remote", "add", name, &u])
+    }
+
+    /// `git -C <dir> push -u origin <branch>` — establishes upstream so
+    /// `@{u}`/`cherry` probes resolve (needed by unpushed/squash fixtures).
+    pub fn push_upstream(&self, dir: &Path, branch: &str) -> Result<(), HmcmError> {
+        git(dir, &["push", "-u", "origin", branch])
+    }
+
+    /// Generic `git -C <dir> <args>` — escape hatch for fixture steps the
+    /// named helpers don't cover (merge --squash, submodule add, config…).
+    /// Args are passed verbatim, so `-c k=v` flags work when placed before
+    /// the subcommand.
+    pub fn git_in(&self, dir: &Path, args: &[&str]) -> Result<(), HmcmError> {
+        git(dir, args)
+    }
+
+    /// `git -C <dir> <args>` returning trimmed stdout; `Err` on nonzero
+    /// exit (unlike `git_in`, which callers use for expected-failure ops).
+    pub fn git_out(&self, dir: &Path, args: &[&str]) -> Result<String, HmcmError> {
+        let out = Command::new("git").args(args).current_dir(dir).output()?;
+        if !out.status.success() {
+            return Err(HmcmError::Internal(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// `git worktree lock [--reason <r>] <worktree>` — USER-side lock;
+    /// hmcm must treat it as absolute (never remove, never unlock).
+    pub fn worktree_lock(&self, worktree: &Path, reason: Option<&str>) -> Result<(), HmcmError> {
+        let mut args: Vec<String> = vec!["worktree".into(), "lock".into()];
+        if let Some(r) = reason {
+            args.push("--reason".into());
+            args.push(r.to_string());
+        }
+        args.push(worktree.to_string_lossy().into_owned());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        git(&self.repo, &refs)
+    }
+
+    /// `git worktree unlock <worktree>` — test cleanup counterpart.
+    pub fn worktree_unlock(&self, worktree: &Path) -> Result<(), HmcmError> {
+        let p = worktree.to_string_lossy().into_owned();
+        git(&self.repo, &["worktree", "unlock", &p])
+    }
+
+    /// `git worktree remove <worktree>` — plain, never --force. Exposed
+    /// for fixture teardown/assertions; production code paths go through
+    /// `hmcm_scan::worktree::worktree_remove`.
+    pub fn worktree_remove(&self, worktree: &Path) -> Result<(), HmcmError> {
+        let p = worktree.to_string_lossy().into_owned();
+        git(&self.repo, &["worktree", "remove", &p])
+    }
+
+    /// Delete `<root>/<rel>` recursively — simulates an externally
+    /// deleted/orphaned worktree dir (stale_prunable fixture) or general
+    /// fixture teardown.
+    pub fn remove_dir(&self, rel: &str) -> Result<(), HmcmError> {
+        let p = self.root.join(rel);
+        if p.exists() {
+            std::fs::remove_dir_all(&p)?;
+        }
+        Ok(())
     }
 
     /// `git worktree list --porcelain` output for assertions.
