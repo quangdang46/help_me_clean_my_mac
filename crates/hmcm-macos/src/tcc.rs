@@ -172,3 +172,51 @@ pub fn tcc_probe_many_quiet(roots: &[PathBuf]) -> Vec<(PathBuf, TccStatus)> {
 pub fn tcc_probe_many(roots: &[PathBuf]) -> Vec<(PathBuf, TccStatus)> {
     roots.iter().map(|r| (r.clone(), tcc_status(r))).collect()
 }
+
+/// Full Disk Access probe — binary-level capability, NOT per-root TCC.
+///
+/// FDA is granted to the *responsible binary*, not per folder, so there is
+/// no status API: we attempt a data read on locations that require FDA
+/// (`~/Library/Mail`, `~/Library/Safari`, `~/Library/Messages`).
+///
+/// Returns:
+/// - `Some(true)`  — a protected root was readable (FDA proven).
+/// - `Some(false)` — every existing candidate was denied (FDA missing).
+/// - `None`        — inconclusive (no candidate exists, or only
+///   `NotDetermined`/`Unknown` results). Callers MUST treat `None` as
+///   unproven — `Coverage::clean_for_safe` fails closed on it.
+///
+/// Uses the FULL probe semantics (may surface the TCC prompt once) —
+/// call at daemon startup / doctor, never per-scan.
+pub fn fda_probe(home: &Path) -> Option<bool> {
+    const CANDIDATES: &[&str] = &[
+        "Library/Mail",
+        "Library/Safari",
+        "Library/Messages",
+        "Library/Application Support/com.apple.TCC",
+    ];
+    let mut saw_root = false;
+    let mut all_denied = true;
+    for rel in CANDIDATES {
+        let p = home.join(rel);
+        if !p.is_dir() {
+            continue;
+        }
+        saw_root = true;
+        match tcc_status(&p) {
+            TccStatus::Authorized => return Some(true),
+            TccStatus::Denied => {}
+            // NotDetermined (quiet-only path can't happen here) / Unknown
+            // → inconclusive for this root; keep probing others.
+            _ => all_denied = false,
+        }
+    }
+    if !saw_root {
+        return None;
+    }
+    if all_denied {
+        Some(false)
+    } else {
+        None
+    }
+}

@@ -167,3 +167,15 @@ fn vol_attrs_hexdump() {
         println!("|");
     }
 }
+
+#[test]
+fn fda_probe_smoke() {
+    if !live() {
+        return;
+    }
+    let home = std::env::var("HOME").expect("HOME");
+    let r = hmcm_macos::tcc::fda_probe(std::path::Path::new(&home));
+    println!("fda_probe -> {r:?}");
+    // Whatever the result, it must be a definite tri-state (no panic).
+    assert!(matches!(r, Some(true) | Some(false) | None));
+}
