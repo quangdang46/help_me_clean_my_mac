@@ -231,7 +231,10 @@ fn open_files_index_vs_linear_scaling() {
         speedup,
     );
 
-    assert!(idx_s + build_s < lin_extrap_s, "index path not faster than linear");
+    assert!(
+        idx_s + build_s < lin_extrap_s,
+        "index path not faster than linear"
+    );
     assert!(
         speedup >= min_speedup as f64,
         "speedup {speedup:.1}x below floor {min_speedup}x"
