@@ -52,7 +52,9 @@ pub struct PersistedLease {
 /// the manager serializes access itself (single-threaded core, sync API).
 pub trait LeaseStore: Send + Sync {
     /// All persisted lease records (any state). Used at manager startup.
-    fn load_all(&self) -> Vec<PersistedLease>;
+    /// FAIL-CLOSED: an error must propagate — silently returning empty
+    /// would present "no active leases" while agent dirs lose protection.
+    fn load_all(&self) -> Result<Vec<PersistedLease>, String>;
     /// Insert or replace by `lease_id`.
     fn upsert(&self, rec: &PersistedLease) -> Result<(), String>;
     /// Drop a record by `lease_id` (rare; Released records are normally kept
@@ -78,8 +80,8 @@ impl MemoryLeaseStore {
 }
 
 impl LeaseStore for MemoryLeaseStore {
-    fn load_all(&self) -> Vec<PersistedLease> {
-        self.map.lock().unwrap().values().cloned().collect()
+    fn load_all(&self) -> Result<Vec<PersistedLease>, String> {
+        Ok(self.map.lock().unwrap().values().cloned().collect())
     }
     fn upsert(&self, rec: &PersistedLease) -> Result<(), String> {
         self.map
@@ -108,12 +110,18 @@ impl StoreLeaseStore {
 }
 
 impl LeaseStore for StoreLeaseStore {
-    fn load_all(&self) -> Vec<PersistedLease> {
+    fn load_all(&self) -> Result<Vec<PersistedLease>, String> {
         self.store
             .lease_load_all()
-            .unwrap_or_default()
+            .map_err(|e| e.to_string())?
             .iter()
-            .filter_map(|row| serde_json::from_str::<PersistedLease>(&row.payload).ok())
+            .filter_map(|row| match serde_json::from_str::<PersistedLease>(&row.payload) {
+                Ok(rec) => Some(Ok(rec)),
+                Err(e) => {
+                    tracing::error!(lease_id = %row.lease_id, "corrupt lease payload: {e}");
+                    None
+                }
+            })
             .collect()
     }
 
@@ -168,12 +176,12 @@ mod tests {
         let s = MemoryLeaseStore::new();
         let r = sample();
         s.upsert(&r).unwrap();
-        let loaded = s.load_all();
+        let loaded = s.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].lease_id, r.lease_id);
         assert_eq!(loaded[0].state, r.state);
         s.remove(&r.lease_id).unwrap();
-        assert!(s.load_all().is_empty());
+        assert!(s.load_all().unwrap().is_empty());
     }
 
     #[test]
@@ -185,7 +193,7 @@ mod tests {
 
         let r = sample();
         ls.upsert(&r).unwrap();
-        let loaded = ls.load_all();
+        let loaded = ls.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].lease_id, r.lease_id);
         assert_eq!(loaded[0].state, r.state);
@@ -196,9 +204,9 @@ mod tests {
         let clock2 = hmcm_testkit::manual_clock();
         let (store2, _) = hmcm_store::Store::open(&dir.path().to_path_buf(), clock2).unwrap();
         let ls2 = StoreLeaseStore::new(store2);
-        assert_eq!(ls2.load_all().len(), 1);
+        assert_eq!(ls2.load_all().unwrap().len(), 1);
 
         ls2.remove(&r.lease_id).unwrap();
-        assert!(ls2.load_all().is_empty());
+        assert!(ls2.load_all().unwrap().is_empty());
     }
 }

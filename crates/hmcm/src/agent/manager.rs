@@ -210,6 +210,9 @@ pub struct LeaseManager {
     cleanup_locks: HashSet<String>,
     /// Rotation audit trail (continuity evidence, spec §14.2).
     rotations: Vec<LeaseRotation>,
+    /// Set when the lease store failed to load — sweeper/coverage must
+    /// treat lease evidence as degraded (fail-closed, never silent-empty).
+    store_degraded: bool,
 }
 
 impl LeaseManager {
@@ -231,6 +234,7 @@ impl LeaseManager {
             sessions: HashMap::new(),
             cleanup_locks: HashSet::new(),
             rotations: Vec::new(),
+            store_degraded: false,
         };
         mgr.load_persisted();
         mgr
@@ -275,8 +279,19 @@ impl LeaseManager {
         let max_ms = self.config.max_ttl.as_millis() as u64;
 
         let mut by_key: HashMap<LeaseKey, Vec<PersistedLease>> = HashMap::new();
-        for rec in self.store.load_all() {
-            by_key.entry(rec.key.clone()).or_default().push(rec);
+        match self.store.load_all() {
+            Ok(recs) => {
+                for rec in recs {
+                    by_key.entry(rec.key.clone()).or_default().push(rec);
+                }
+            }
+            Err(e) => {
+                // FAIL-CLOSED: an unreadable lease store means we cannot
+                // prove which agent dirs are protected — mark degraded so
+                // coverage consumers downgrade instead of seeing "no leases".
+                self.store_degraded = true;
+                warn!("lease store load failed; lease evidence degraded: {e}");
+            }
         }
         for (_key, mut recs) in by_key {
             recs.sort_by_key(|r| r.generation);
@@ -725,6 +740,12 @@ impl LeaseManager {
             .collect();
         out.sort_by(|a, b| a.lease.path.cmp(&b.lease.path));
         out
+    }
+
+    /// True when the lease store failed to load — lease-derived evidence
+    /// is degraded and coverage consumers should downgrade (fail-closed).
+    pub fn store_degraded(&self) -> bool {
+        self.store_degraded
     }
 
     /// All leases in Active state (the "active lease listing").
