@@ -81,11 +81,15 @@ pub fn lock_path() -> PathBuf {
     data_root().join("daemon.lock")
 }
 
-/// Policy/config file: `<data_root>/guardian.yaml`.
-/// GAP(uh1): final schema owned by the policy bead; we treat it as opaque
-/// YAML here and only hash/parse it for `config`/`doctor` surfaces.
+/// Policy/config file: `~/.config/hmcm/guardian.yaml` — spec §27.1/S27
+/// single user-editable policy file. NOT under data_root: the daemon's
+/// policy loader (`policy::loader::default_search_paths`) reads this same
+/// path, so CLI/doctor surfaces must agree or config silently won't load.
 pub fn config_path() -> PathBuf {
-    data_root().join("guardian.yaml")
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(".config/hmcm/guardian.yaml")
 }
 
 /// Persisted notify-throttle state (see notify_dispatch.rs GAP note).

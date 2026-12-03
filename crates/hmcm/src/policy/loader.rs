@@ -917,10 +917,7 @@ pub fn load_file(path: &Path) -> Result<LoadedConfig, LoadError> {
 /// default — GAP: spec does not define a system-wide path; if product
 /// wants one it must be added to `policy.extra_files` explicitly.
 pub fn default_search_paths() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"));
-    vec![home.join(".config/hmcm/guardian.yaml")]
+    vec![crate::paths::config_path()]
 }
 
 /// Load from the first existing default location. `Ok(None)` = no config
