@@ -19,6 +19,7 @@
 pub mod loader;
 pub mod mode;
 pub mod regret;
+pub mod rollout;
 pub mod schema;
 
 use std::collections::HashSet;
@@ -36,11 +37,15 @@ pub use mode::{
 pub use regret::{
     betainc, CellKey, NoSuspend, PosteriorParams, RegretTracker, Suspension, WatchOutcome,
 };
+pub use rollout::{
+    canary_scope_allows, ledger_records, phase2_exit_report, soak_report, GateCheck,
+    Phase2Criteria, Phase2Report, SoakReport, SOAK_REQUIRED_DAYS,
+};
 pub use schema::{
-    parse_byte_size, AgentConfig, ClassesConfig, ClassifyConfig, ExecConfig, ForecastConfig,
-    GuardianConfig, HysteresisConfig, LeaseConfig, ModeConfig, NotifyConfig, PolicyMetaConfig,
-    PressureConfig, PressureLevels, QuarantineConfig, RegretConfig, ReviewConfig, ScanConfig,
-    SelfMonitorConfig, WorktreeConfig,
+    parse_byte_size, AgentConfig, CanaryConfig, ClassesConfig, ClassifyConfig, ExecConfig,
+    ForecastConfig, GuardianConfig, HysteresisConfig, LeaseConfig, ModeConfig, NotifyConfig,
+    PolicyMetaConfig, PressureConfig, PressureLevels, QuarantineConfig, RegretConfig, ReviewConfig,
+    ScanConfig, SelfMonitorConfig, WorktreeConfig,
 };
 
 // ---------------------------------------------------------------------------
