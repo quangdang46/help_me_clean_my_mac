@@ -703,38 +703,51 @@ fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(
     Ok(())
 }
 
+/// Rows per insert transaction. The store worker serializes commands,
+/// so chunked commits are invisible to `SweepSnapshot` readers — but
+/// each tx's WAL must fit in memory/disk budget (sak: a single-tx
+/// rewrite of ~/Projects' ~1.1M rows produced a ~360MB WAL spike).
+const SWEEP_INSERT_CHUNK: usize = 20_000;
+
 fn sweep_replace(
     conn: &mut rusqlite::Connection,
     root: &std::path::Path,
     rows: &[SweepIndexRow],
 ) -> Result<(), HmcmError> {
-    let tx = conn.transaction()?;
-    tx.execute(
-        "DELETE FROM sweep_index WHERE root=?1",
-        [root.to_string_lossy().as_ref()],
-    )?;
     {
-        let mut st = tx.prepare(
-            "INSERT INTO sweep_index (root, dev, ino, file_id, path, kind,
-                                      size_bytes, mtime_ns, nlink, fs_flags)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM sweep_index WHERE root=?1",
+            [root.to_string_lossy().as_ref()],
         )?;
-        for r in rows {
-            st.execute(rusqlite::params![
-                root.to_string_lossy().as_ref(),
-                r.dev as i64,
-                r.ino as i64,
-                r.file_id as i64,
-                r.path.to_string_lossy().as_ref(),
-                r.kind,
-                r.size_bytes as i64,
-                r.mtime_ns,
-                r.nlink as i64,
-                r.fs_flags as i64,
-            ])?;
-        }
+        tx.commit()?;
     }
-    tx.commit()?;
+    let root_s = root.to_string_lossy().into_owned();
+    for chunk in rows.chunks(SWEEP_INSERT_CHUNK) {
+        let tx = conn.transaction()?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO sweep_index (root, dev, ino, file_id, path, kind,
+                                          size_bytes, mtime_ns, nlink, fs_flags)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            )?;
+            for r in chunk {
+                st.execute(rusqlite::params![
+                    root_s.as_str(),
+                    r.dev as i64,
+                    r.ino as i64,
+                    r.file_id as i64,
+                    r.path.to_string_lossy().as_ref(),
+                    r.kind,
+                    r.size_bytes as i64,
+                    r.mtime_ns,
+                    r.nlink as i64,
+                    r.fs_flags as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 

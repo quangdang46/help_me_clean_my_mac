@@ -434,6 +434,27 @@ fn sweep_index_replace_snapshot_and_root_isolation() {
 }
 
 #[test]
+fn sweep_replace_crosses_chunk_boundary() {
+    let d = tmpdir();
+    let c = clock();
+    let (store, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let root = Path::new("/root/big");
+    // > SWEEP_INSERT_CHUNK (20k) forces multiple insert transactions.
+    let rows: Vec<_> = (0..20_500u64)
+        .map(|i| sweep_row(root, 7, 1000 + i, &format!("/root/big/f{i}")))
+        .collect();
+    store.sweep_replace(root, rows).unwrap();
+    let snap = store.sweep_snapshot(root).unwrap();
+    assert_eq!(snap.len(), 20_500);
+    // second replace shrinks back across the boundary cleanly
+    store
+        .sweep_replace(root, vec![sweep_row(root, 7, 1000, "/root/big/f0")])
+        .unwrap();
+    assert_eq!(store.sweep_snapshot(root).unwrap().len(), 1);
+    store.shutdown();
+}
+
+#[test]
 fn lease_records_upsert_delete_load_expiring() {
     let d = tmpdir();
     let c = clock();
