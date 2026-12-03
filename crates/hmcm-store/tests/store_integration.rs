@@ -408,3 +408,94 @@ fn lease_records_upsert_delete_load_expiring() {
     assert_eq!(store2.lease_load_all().unwrap().len(), 2);
     store2.shutdown();
 }
+
+// ---------- review_requests / review_verdicts store API ----------
+
+use hmcm_store::rows::{ReviewRequestRow, ReviewVerdictRow};
+
+fn req_row(id: &str, exp_ms: i64, status: &str) -> ReviewRequestRow {
+    ReviewRequestRow {
+        id: id.into(),
+        ts: Timestamp(1_000),
+        evidence_hash: format!("hash-{id}"),
+        candidate_ids: vec!["cand-1".into(), "cand-2".into()],
+        bundle_json: "{\"bundle\":true}".into(),
+        status: status.into(),
+        quorum_needed: 2,
+        expires_at: Timestamp(exp_ms),
+    }
+}
+
+fn verdict_row(req: &str, reviewer: &str, decision: &str, ts_ms: i64) -> ReviewVerdictRow {
+    ReviewVerdictRow {
+        request_id: req.into(),
+        reviewer: reviewer.into(),
+        session_id: Some("sess-1".into()),
+        model_label: Some("test-model".into()),
+        decision: decision.into(),
+        confidence: Some(0.9),
+        reasons: Some("looks regenerable".into()),
+        missing_evidence: None,
+        latency_ms: Some(42),
+        ts: Timestamp(ts_ms),
+    }
+}
+
+#[test]
+fn review_request_verdict_lifecycle() {
+    let d = tmpdir();
+    let c = clock();
+    let (store, _) = Store::open(&d.path().to_path_buf(), c.clone()).unwrap();
+    let now = c.wall().as_millis();
+
+    // absent → None
+    assert!(store.review_request_get("R1").unwrap().is_none());
+
+    store.review_request_upsert(req_row("R1", now + 60_000, "pending")).unwrap();
+    store.review_request_upsert(req_row("R2", now - 1, "pending")).unwrap(); // expired
+    store.review_request_upsert(req_row("R3", now + 3_600_000, "pending")).unwrap();
+
+    // upsert replaces in place
+    let mut r1 = req_row("R1", now + 60_000, "pending");
+    r1.quorum_needed = 3;
+    store.review_request_upsert(r1).unwrap();
+    assert_eq!(store.review_request_get("R1").unwrap().unwrap().quorum_needed, 3);
+
+    // candidate_ids round-trips as JSON vec
+    let got = store.review_request_get("R1").unwrap().unwrap();
+    assert_eq!(got.candidate_ids, vec!["cand-1".to_string(), "cand-2".to_string()]);
+    assert_eq!(got.evidence_hash, "hash-R1");
+
+    // expiring sweep
+    let exp = store.review_requests_expiring(now).unwrap();
+    assert_eq!(exp.len(), 1);
+    assert_eq!(exp[0].id, "R2");
+
+    // status transition
+    store.review_request_set_status("R1", "completed").unwrap();
+    assert_eq!(store.review_request_get("R1").unwrap().unwrap().status, "completed");
+
+    // verdicts: two reviewers, then same-reviewer replace
+    store.review_verdict_upsert(verdict_row("R1", "devin", "approve", 10)).unwrap();
+    store.review_verdict_upsert(verdict_row("R1", "claude", "reject", 20)).unwrap();
+    store.review_verdict_upsert(verdict_row("R1", "devin", "abstain", 30)).unwrap();
+
+    let vs = store.review_verdicts_for_request("R1").unwrap();
+    assert_eq!(vs.len(), 2); // devin replaced, not duplicated
+    let devin = vs.iter().find(|v| v.reviewer == "devin").unwrap();
+    assert_eq!(devin.decision, "abstain");
+    assert_eq!(devin.ts, Timestamp(30));
+    assert_eq!(devin.session_id.as_deref(), Some("sess-1"));
+    assert_eq!(devin.latency_ms, Some(42));
+
+    // verdicts isolated per request
+    assert!(store.review_verdicts_for_request("R2").unwrap().is_empty());
+
+    store.shutdown();
+
+    // durability across reopen
+    let (store2, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    assert_eq!(store2.review_request_get("R1").unwrap().unwrap().status, "completed");
+    assert_eq!(store2.review_verdicts_for_request("R1").unwrap().len(), 2);
+    store2.shutdown();
+}

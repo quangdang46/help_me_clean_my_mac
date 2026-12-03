@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use crate::db::Db;
 use crate::journal::{Journal, JournalSeq};
 use crate::ledger::{Ledger, LedgerHealth};
-use crate::rows::{DecisionRow, LeaseRecordRow, SweepIndexRow};
+use crate::rows::{DecisionRow, LeaseRecordRow, ReviewRequestRow, ReviewVerdictRow, SweepIndexRow};
 
 /// Command sent to the store-worker thread.
 pub enum StoreCmd {
@@ -71,6 +71,37 @@ pub enum StoreCmd {
     LeaseExpiring {
         before_ms: i64,
         reply: Sender<Result<Vec<LeaseRecordRow>, HmcmError>>,
+    },
+    /// Review request upsert by id (review dispatcher persistence).
+    ReviewRequestUpsert {
+        row: ReviewRequestRow,
+        reply: Sender<Result<(), HmcmError>>,
+    },
+    /// Review request status transition (pending → completed/expired/…).
+    ReviewRequestSetStatus {
+        id: String,
+        status: String,
+        reply: Sender<Result<(), HmcmError>>,
+    },
+    /// Fetch one review request by id.
+    ReviewRequestGet {
+        id: String,
+        reply: Sender<Result<Option<ReviewRequestRow>, HmcmError>>,
+    },
+    /// Review requests with expires_at <= `before_ms` (timeout sweeps).
+    ReviewRequestsExpiring {
+        before_ms: i64,
+        reply: Sender<Result<Vec<ReviewRequestRow>, HmcmError>>,
+    },
+    /// Reviewer verdict upsert — UNIQUE(request_id, reviewer) replaces.
+    ReviewVerdictUpsert {
+        row: ReviewVerdictRow,
+        reply: Sender<Result<(), HmcmError>>,
+    },
+    /// All verdicts collected for one request (quorum aggregation).
+    ReviewVerdictsForRequest {
+        request_id: String,
+        reply: Sender<Result<Vec<ReviewVerdictRow>, HmcmError>>,
     },
     /// Graceful shutdown.
     Shutdown,
@@ -196,6 +227,37 @@ impl Store {
                         }
                         StoreCmd::LeaseExpiring { before_ms, reply } => {
                             let r = lease_query(db.conn(), Some(before_ms));
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::ReviewRequestUpsert { row, reply } => {
+                            let r = review_request_upsert(db.conn_mut(), &row);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::ReviewRequestSetStatus { id, status, reply } => {
+                            let r = db
+                                .conn_mut()
+                                .execute(
+                                    "UPDATE review_requests SET status=?2 WHERE id=?1",
+                                    rusqlite::params![id, status],
+                                )
+                                .map(|_| ())
+                                .map_err(|e| HmcmError::Internal(format!("review status: {e}")));
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::ReviewRequestGet { id, reply } => {
+                            let r = review_request_get(db.conn(), &id);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::ReviewRequestsExpiring { before_ms, reply } => {
+                            let r = review_requests_expiring(db.conn(), before_ms);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::ReviewVerdictUpsert { row, reply } => {
+                            let r = review_verdict_upsert(db.conn_mut(), &row);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::ReviewVerdictsForRequest { request_id, reply } => {
+                            let r = review_verdicts_for_request(db.conn(), &request_id);
                             let _ = reply.send(r);
                         }
                         StoreCmd::Shutdown => break,
@@ -348,6 +410,67 @@ impl Store {
         rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
+    /// Insert or replace a review request by id.
+    pub fn review_request_upsert(&self, row: ReviewRequestRow) -> Result<(), HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::ReviewRequestUpsert { row, reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Transition a review request's status.
+    pub fn review_request_set_status(&self, id: &str, status: &str) -> Result<(), HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::ReviewRequestSetStatus {
+                id: id.to_string(),
+                status: status.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Fetch one review request (None if absent).
+    pub fn review_request_get(&self, id: &str) -> Result<Option<ReviewRequestRow>, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::ReviewRequestGet { id: id.to_string(), reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Review requests with expires_at <= `before_ms`.
+    pub fn review_requests_expiring(&self, before_ms: i64) -> Result<Vec<ReviewRequestRow>, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::ReviewRequestsExpiring { before_ms, reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Insert or replace a reviewer verdict (UNIQUE request_id+reviewer).
+    pub fn review_verdict_upsert(&self, row: ReviewVerdictRow) -> Result<(), HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::ReviewVerdictUpsert { row, reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// All verdicts for one review request.
+    pub fn review_verdicts_for_request(&self, request_id: &str) -> Result<Vec<ReviewVerdictRow>, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::ReviewVerdictsForRequest {
+                request_id: request_id.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
     /// Current ledger health (read-side; may lag one record).
     pub fn health(&self) -> LedgerHealth {
         *self.health.lock().unwrap()
@@ -471,6 +594,138 @@ fn lease_query(
                 lease_id: r.get(0)?,
                 payload: r.get(1)?,
                 expires_at: hmcm_core::clock::Timestamp(r.get::<_, i64>(2)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn review_request_upsert(
+    conn: &mut rusqlite::Connection,
+    r: &ReviewRequestRow,
+) -> Result<(), HmcmError> {
+    let candidate_ids = serde_json::to_string(&r.candidate_ids)?;
+    conn.execute(
+        "INSERT INTO review_requests (id, ts, evidence_hash, candidate_ids,
+                                      bundle_json, status, quorum_needed, expires_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(id) DO UPDATE SET
+           ts=excluded.ts, evidence_hash=excluded.evidence_hash,
+           candidate_ids=excluded.candidate_ids, bundle_json=excluded.bundle_json,
+           status=excluded.status, quorum_needed=excluded.quorum_needed,
+           expires_at=excluded.expires_at",
+        rusqlite::params![
+            r.id,
+            r.ts.as_millis(),
+            r.evidence_hash,
+            candidate_ids,
+            r.bundle_json,
+            r.status,
+            r.quorum_needed as i64,
+            r.expires_at.as_millis(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn review_request_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRequestRow> {
+    let ids_json: String = r.get(3)?;
+    Ok(ReviewRequestRow {
+        id: r.get(0)?,
+        ts: hmcm_core::clock::Timestamp(r.get(1)?),
+        evidence_hash: r.get(2)?,
+        candidate_ids: serde_json::from_str(&ids_json).unwrap_or_default(),
+        bundle_json: r.get(4)?,
+        status: r.get(5)?,
+        quorum_needed: r.get::<_, i64>(6)? as u32,
+        expires_at: hmcm_core::clock::Timestamp(r.get(7)?),
+    })
+}
+
+const REVIEW_REQUEST_COLS: &str =
+    "id, ts, evidence_hash, candidate_ids, bundle_json, status, quorum_needed, expires_at";
+
+fn review_request_get(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<ReviewRequestRow>, HmcmError> {
+    use rusqlite::OptionalExtension;
+    let row = conn
+        .query_row(
+            &format!("SELECT {REVIEW_REQUEST_COLS} FROM review_requests WHERE id=?1"),
+            [id],
+            review_request_row,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn review_requests_expiring(
+    conn: &rusqlite::Connection,
+    before_ms: i64,
+) -> Result<Vec<ReviewRequestRow>, HmcmError> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {REVIEW_REQUEST_COLS} FROM review_requests
+         WHERE expires_at <= ?1 ORDER BY expires_at"
+    ))?;
+    let rows = st
+        .query_map([before_ms], review_request_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn review_verdict_upsert(
+    conn: &mut rusqlite::Connection,
+    r: &ReviewVerdictRow,
+) -> Result<(), HmcmError> {
+    conn.execute(
+        "INSERT INTO review_verdicts (request_id, reviewer, session_id, model_label,
+                                      decision, confidence, reasons, missing_evidence,
+                                      latency_ms, ts)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(request_id, reviewer) DO UPDATE SET
+           session_id=excluded.session_id, model_label=excluded.model_label,
+           decision=excluded.decision, confidence=excluded.confidence,
+           reasons=excluded.reasons, missing_evidence=excluded.missing_evidence,
+           latency_ms=excluded.latency_ms, ts=excluded.ts",
+        rusqlite::params![
+            r.request_id,
+            r.reviewer,
+            r.session_id,
+            r.model_label,
+            r.decision,
+            r.confidence,
+            r.reasons,
+            r.missing_evidence,
+            r.latency_ms.map(|v| v as i64),
+            r.ts.as_millis(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn review_verdicts_for_request(
+    conn: &rusqlite::Connection,
+    request_id: &str,
+) -> Result<Vec<ReviewVerdictRow>, HmcmError> {
+    let mut st = conn.prepare(
+        "SELECT request_id, reviewer, session_id, model_label, decision,
+                confidence, reasons, missing_evidence, latency_ms, ts
+         FROM review_verdicts WHERE request_id=?1 ORDER BY ts",
+    )?;
+    let rows = st
+        .query_map([request_id], |r| {
+            Ok(ReviewVerdictRow {
+                request_id: r.get(0)?,
+                reviewer: r.get(1)?,
+                session_id: r.get(2)?,
+                model_label: r.get(3)?,
+                decision: r.get(4)?,
+                confidence: r.get(5)?,
+                reasons: r.get(6)?,
+                missing_evidence: r.get(7)?,
+                latency_ms: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+                ts: hmcm_core::clock::Timestamp(r.get(9)?),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
