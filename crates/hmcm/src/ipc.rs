@@ -633,7 +633,7 @@ async fn handle_conn(
 
     let mut reader = rd;
     let mut ev_rx = events.subscribe();
-    let result = conn_loop(&mut reader, &handler, &out_tx, &mut ev_rx).await;
+    let result = conn_loop(&mut reader, &handler, &out_tx, &mut ev_rx, &cred).await;
     drop(out_tx); // close writer after queue drains
     let _ = writer.await;
     result
@@ -644,6 +644,7 @@ async fn conn_loop(
     handler: &Arc<dyn CommandHandler>,
     out_tx: &mpsc::Sender<Vec<u8>>,
     ev_rx: &mut broadcast::Receiver<Value>,
+    cred: &PeerCred,
 ) -> Result<(), IpcError> {
     loop {
         tokio::select! {
@@ -654,6 +655,17 @@ async fn conn_loop(
                     // Malformed request / event-from-client: drop conn.
                     Err(_) => return Ok(()),
                 };
+                // 6qw: lifecycle commands get an explicit sender audit
+                // line — the accept-time "client authenticated" log is
+                // ambiguous when several clients connect.
+                if req.cmd == "shutdown" {
+                    tracing::info!(
+                        peer_pid = cred.pid,
+                        peer_uid = cred.uid,
+                        peer_gid = cred.gid,
+                        "ipc shutdown requested"
+                    );
+                }
                 if !COMMANDS.contains(&req.cmd.as_str()) {
                     let err = IpcError::protocol(
                         codes::HMCMM_4001,
