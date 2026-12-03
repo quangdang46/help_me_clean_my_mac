@@ -107,6 +107,25 @@ pub struct VerificationRecord {
     /// confounded flag — delta attribution is unreliable this window.
     pub confounded: bool,
     pub confounders: Confounders,
+    // ---- regret-cell attribution (bead 4m5, §23.9) --------------------
+    // Captured at commit time so the verify-resolution pass can feed the
+    // outcome into RegretTracker without re-deriving plan metadata.
+    /// originating candidate id (None for ops with no candidate link).
+    #[serde(default)]
+    pub candidate_id: Option<String>,
+    /// verdict tier at plan time ("safe"|"uncertain"|...).
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// §23.9 cell artifact_class (ArtifactCategory::as_str()).
+    #[serde(default)]
+    pub artifact_class: Option<String>,
+    /// §23.9 cell skip_reason-class (SkipReason::regret_class()).
+    #[serde(default)]
+    pub skip_class: Option<String>,
+    /// fs path the post-commit avail samples are taken on (the op's
+    /// primary path; "/" fallback when absent).
+    #[serde(default)]
+    pub target_path: Option<String>,
 }
 
 /// Noise floor for "≈0" deltas: filesystem allocation granularity +

@@ -289,6 +289,8 @@ pub struct Phase2Report {
     pub confirmed_reclaimed: u64,
     /// quarantine_restore records with result=="restored".
     pub restore_roundtrips: u64,
+    /// Regret-INDICATING `regret_event` records — kind != clean|unknown
+    /// (§22.3 vocab); missing/unrecognized kinds count (fail-safe).
     pub regret_events: u64,
     /// Ops whose last clean_op status ∈ {unknown,partial,unrecorded} AND
     /// no verification record references the op_id. Conservative
@@ -347,7 +349,24 @@ pub fn phase2_exit_report(
                     restore_roundtrips += 1;
                 }
             }
-            kinds::REGRET_EVENT => regret_events += 1,
+            kinds::REGRET_EVENT => {
+                // §22.3/§23.9 outcome vocab is recreated_in_use|clean|
+                // unknown — only actual regret signals count against
+                // `regret_zero`; clean/unknown watch outcomes are audit
+                // records. The field is `outcome` (a payload `kind` key
+                // would collide with the envelope kind). A MISSING/
+                // unrecognized outcome still counts (fail-safe: an
+                // unattributable regret record can never prove regret=0).
+                let k = r
+                    .payload
+                    .get("outcome")
+                    .or_else(|| r.payload.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !matches!(k, "clean" | "unknown") {
+                    regret_events += 1;
+                }
+            }
             _ => {}
         }
     }

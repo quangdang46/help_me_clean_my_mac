@@ -9,4 +9,5 @@ pub mod ipc;
 pub mod paths;
 pub mod policy;
 pub mod scheduler;
+pub mod verify_pass;
 pub mod worktree_ops;

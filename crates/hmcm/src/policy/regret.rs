@@ -178,6 +178,23 @@ pub enum WatchOutcome {
     Unknown,
 }
 
+impl WatchOutcome {
+    /// §22.3 `regret_event.kind` vocabulary.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WatchOutcome::RecreatedInUse => "recreated_in_use",
+            WatchOutcome::Clean => "clean",
+            WatchOutcome::Unknown => "unknown",
+        }
+    }
+
+    /// True ONLY for the regret signal. `clean`/`unknown` outcomes are
+    /// audit records, never regrets (phase2 `regret_zero` semantics).
+    pub fn is_regret(&self) -> bool {
+        matches!(self, WatchOutcome::RecreatedInUse)
+    }
+}
+
 /// One timestamped outcome inside a cell (for the trailing window).
 #[derive(Clone, Debug)]
 struct CellEvent {
@@ -270,6 +287,14 @@ impl RegretTracker {
                 outcome,
                 op_id: op_id.into(),
             });
+    }
+
+    /// Trailing-window (cleans, regrets) for `cell` at `now` — the
+    /// counts folded into a persisted `regret_event.posterior` (§22.3).
+    /// `Unknown` outcomes are excluded by `window_counts` itself.
+    pub fn cell_counts(&self, cell: &CellKey, now: Timestamp) -> (u64, u64) {
+        let (cleans, regrets, _) = self.window_counts(cell, now);
+        (cleans, regrets)
     }
 
     /// Trailing-window counts for a cell at `now`.

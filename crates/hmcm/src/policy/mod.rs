@@ -19,6 +19,7 @@
 pub mod loader;
 pub mod mode;
 pub mod regret;
+pub mod regret_events;
 pub mod rollout;
 pub mod schema;
 
@@ -37,6 +38,7 @@ pub use mode::{
 pub use regret::{
     betainc, CellKey, NoSuspend, PosteriorParams, RegretTracker, Suspension, WatchOutcome,
 };
+pub use regret_events::{cell_for, record_outcome as record_regret_outcome, RegretSignal};
 pub use rollout::{
     canary_scope_allows, ledger_records, phase2_exit_report, soak_report, GateCheck,
     Phase2Criteria, Phase2Report, SoakReport, SOAK_REQUIRED_DAYS,

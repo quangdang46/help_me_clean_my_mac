@@ -72,6 +72,13 @@ pub struct OpExecContext {
     /// Estimated reclaim bytes (PlanItem.size_bytes) — feeds ratelimit
     /// budgets and the verify expected-range. ESTIMATE, never truth.
     pub est_bytes: u64,
+    /// §23.9 regret-cell artifact_class (candidate's ArtifactCategory).
+    /// None ⇒ verify pass attributes the outcome to "unknown".
+    pub artifact_class: Option<String>,
+    /// §23.9 regret-cell skip_reason-class (SkipReason::regret_class of
+    /// the candidate's dominant veto). None ⇒ "executed" — the op ran
+    /// without a skip (SAFE-tier plan items carry no veto).
+    pub skip_class: Option<String>,
 }
 
 impl Default for OpExecContext {
@@ -85,6 +92,8 @@ impl Default for OpExecContext {
             admitted_roots: Vec::new(),
             expected_volume: None,
             est_bytes: 0,
+            artifact_class: None,
+            skip_class: None,
         }
     }
 }
@@ -490,6 +499,14 @@ impl ExecEngine {
             // single-threaded worker ⇒ no concurrent hmcm ops; external
             // confounders are filled by the verify pass (hyb/GAP).
             confounders: Confounders::default(),
+            // §23.9 regret-cell attribution (bead 4m5) — the verify
+            // resolution pass feeds the final verdict into RegretTracker.
+            candidate_id: (!req.ctx.candidate_id.is_empty())
+                .then(|| req.ctx.candidate_id.clone()),
+            tier: Some(req.ctx.tier.as_str().to_string()),
+            artifact_class: req.ctx.artifact_class.clone(),
+            skip_class: req.ctx.skip_class.clone(),
+            target_path: op.primary_path().map(|p| p.display().to_string()),
         };
         let _ = self.store.ledger_append(
             "verification",

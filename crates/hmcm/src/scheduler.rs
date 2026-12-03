@@ -60,6 +60,10 @@ pub struct SchedulerConfig {
     pub plan_history: usize,
     /// Max retained per-candidate evidence JSON blobs for `show`.
     pub evidence_history: usize,
+    /// Post-op verification resolution cadence (bead 4m5). Points fire
+    /// at +30s/+60s/+5m; a 30s sweep resolves them promptly. GAP: no
+    /// guardian.yaml knob yet — fixed default.
+    pub verify_interval: Duration,
     /// Minimum gap between pressure-triggered scans. Without this a
     /// sustained non-Clear trigger re-fires a full scan on EVERY tick
     /// after the previous one finishes (scan storm — the trigger stays
@@ -80,6 +84,7 @@ impl SchedulerConfig {
             plan_history: 16,
             evidence_history: 4_096,
             pressure_scan_interval: Duration::from_secs(30 * 60),
+            verify_interval: Duration::from_secs(30),
         }
     }
 }
@@ -134,6 +139,10 @@ pub enum TickAction {
     QuarantinePurge,
     /// Self-monitor sample (RSS/CPU/FD/ledger → degrade/fallback_safe).
     MonitorSample,
+    /// Resolve due post-op verification points (+30s/+60s/+5m) and feed
+    /// outcomes into RegretTracker + `regret_event` records (bead 4m5).
+    /// Read-only measurement + ledger append — runs in every mode.
+    VerifySweep,
 }
 
 /// Inputs to one tick — all gathered by the daemon shell.
@@ -186,6 +195,9 @@ pub struct SchedulerState {
     pub last_sweep_mono_ms: u64,
     /// Mono-ms of the last purge-maintenance pass.
     pub last_purge_mono_ms: u64,
+    /// Mono-ms of the last verify-resolution sweep (0 = never → the
+    /// first tick resolves anything left over from a previous run).
+    pub last_verify_mono_ms: u64,
     /// Boot mono-ms — the first sweep is due immediately after boot
     /// (spec §46: "runs at boot").
     pub boot_mono_ms: u64,
@@ -207,6 +219,7 @@ impl SchedulerState {
             last_scan_mono_ms: 0,
             last_sweep_mono_ms: 0,
             last_purge_mono_ms: 0,
+            last_verify_mono_ms: 0,
             boot_mono_ms,
             pending_manual_scans: VecDeque::new(),
             scan_in_flight: false,
@@ -278,6 +291,17 @@ impl SchedulerState {
         {
             self.last_purge_mono_ms = input.now_mono_ms;
             out.push(TickAction::QuarantinePurge);
+        }
+
+        // ---- post-op verification resolution (bead 4m5) ------------------
+        // Measurement + ledger append only — NOT a mutation, so it runs
+        // in every mode including observe/fallback_safe (a restored op's
+        // regret signal must land regardless of current mode).
+        if elapsed_ms(input.now_mono_ms, self.last_verify_mono_ms)
+            >= cfg.verify_interval.as_millis() as u64
+        {
+            self.last_verify_mono_ms = input.now_mono_ms;
+            out.push(TickAction::VerifySweep);
         }
 
         // ---- self-monitor ------------------------------------------------
@@ -633,6 +657,7 @@ mod tests {
             plan_history: 4,
             evidence_history: 64,
             pressure_scan_interval: Duration::from_secs(1800),
+            verify_interval: Duration::from_secs(30),
         }
     }
 

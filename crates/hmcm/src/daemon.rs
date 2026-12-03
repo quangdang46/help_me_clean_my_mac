@@ -89,8 +89,9 @@ use hmcm::agent::store::StoreLeaseStore;
 use hmcm::agent::{
     LeaseConfig as AgentLeaseConfig, LeaseIpcHandlers, LeaseManager, ScanHint, ScanHintSink,
 };
+use hmcm::policy::regret_events::{self, RegretSignal};
 use hmcm::policy::schema::GuardianConfig;
-use hmcm::policy::{self, Policy};
+use hmcm::policy::{self, CellKey, Policy, WatchOutcome};
 use hmcm::scheduler::{
     self, Capability, CycleTracker, DirtyRoots, PauseScope, PauseSet, ScanKind, SchedulerConfig,
     SchedulerState, TickAction, TickInput,
@@ -1004,6 +1005,9 @@ impl Daemon {
                 TickAction::QuarantinePurge => {
                     self.run_purge_pass().await;
                 }
+                TickAction::VerifySweep => {
+                    self.run_verify_pass().await;
+                }
                 TickAction::MonitorSample => {
                     // Already sampled above every tick.
                 }
@@ -1455,6 +1459,39 @@ impl Daemon {
         .await;
     }
 
+    // -- post-op verification + regret (bead 4m5) -----------------------------
+
+    /// Resolve due verification points (+30s/+60s/+5m), append resolved
+    /// `verification` records, and feed outcomes into RegretTracker +
+    /// `regret_event` ledger records. Blocking ledger/fs work runs on a
+    /// blocking thread; the shared mutex is held only for the tracker
+    /// fold-in (short).
+    async fn run_verify_pass(&self) -> hmcm::verify_pass::VerifyPassReport {
+        let fs = self.pal.fs.clone();
+        let store = self.store.clone();
+        let clock = self.clock.clone();
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || {
+            // Ledger scan + statfs sampling happen lock-free; only the
+            // tracker mutation needs the shared lock.
+            let report = {
+                // verify_pass needs &mut RegretTracker — take the lock for
+                // the whole pass (it's short: one ledger scan + ≤3
+                // statfs per pending op; the tracker ops are in-memory).
+                let mut s = shared.lock().unwrap();
+                hmcm::verify_pass::run_verify_pass(
+                    &fs,
+                    &store,
+                    clock.as_ref(),
+                    &mut s.policy.regret,
+                )
+            };
+            report
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     // -- shutdown ------------------------------------------------------------
 
     /// SHUTDOWN_ORDER: stop_accept (serve returned) → drain_exec →
@@ -1646,6 +1683,11 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             })
             .cloned()
             .collect();
+        // lzw: build the open-file ancestor index ONCE per worktree root —
+        // evaluate_vetoes then answers intersects in O(1) per candidate
+        // instead of scanning every open file (was ~54% of scan CPU).
+        let open_files_index =
+            Arc::new(hmcm_scan::veto::OpenFilesIndex::from_refs(&decision_open_files));
         // Scoped ProcSweep for refs_touching: `refs_touching` linearly
         // scans `refs` for the path-prefix fallback, so feeding it the
         // system-wide index makes evidence assembly O(candidates ×
@@ -1794,6 +1836,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 suspended_categories: suspended.clone(),
                 tcc_gated_roots: Vec::new(), // GAP: gated-root list not assembled
                 open_files: decision_open_files.clone(),
+                open_files_index: Some(open_files_index.clone()),
                 lease_index: lease_index.clone(),
                 stowaway,
                 worktree_state: None, // GAP: worktree collector (E7)
@@ -2450,10 +2493,7 @@ impl CommandHandler for DaemonDispatcher {
             "resume" => self.resume(req),
             "mode" => self.mode(req),
             "restore" => self.quarantine_restore(req),
-            "verify" => Err(IpcError::protocol(
-                codes::E_CAP,
-                "verify scheduler not wired (post-op verification bead pending)",
-            )),
+            "verify" => self.verify_cmd(req),
             "quarantine_list" => self.quarantine_list(req),
             "quarantine_restore" => self.quarantine_restore(req),
             "quarantine_purge_now" => self.quarantine_purge_now(req),
@@ -2634,6 +2674,17 @@ impl DaemonDispatcher {
         let mut submitted = 0usize;
         for item in &admitted_ops {
             let cancel = never_cancel();
+            // §23.9 cell attribution (bead 4m5): artifact class comes
+            // from the stored evidence bundle; skip_class stays None ⇒
+            // "executed" (SAFE plan items carry no veto).
+            let artifact_class = {
+                let s = d.shared.lock().unwrap();
+                s.evidence
+                    .get(&item.candidate_id)
+                    .and_then(|v| v.get("category"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
             let ctx = OpExecContext {
                 cycle_id: 0, // GAP: plan doesn't carry cycle_id
                 candidate_id: item.candidate_id.clone(),
@@ -2643,6 +2694,8 @@ impl DaemonDispatcher {
                 admitted_roots: admitted_roots.clone(),
                 expected_volume: None, // GAP: volume not on PlanItem
                 est_bytes: item.size_bytes,
+                artifact_class,
+                skip_class: None,
             };
             let (req, _reply_rx) = ExecRequest::new(item.op.clone(), ctx, cancel.clone());
             match worker.submit(req) {
@@ -3057,7 +3110,60 @@ impl DaemonDispatcher {
         // Blocking fs op — rare + user-initiated; runs inline (handler
         // contract prefers cheap handlers; restore latency is bounded by
         // entry size — GAP if large restores need a worker queue).
-        self.daemon.qsvc.restore(id)
+        // Snapshot the entry FIRST — a successful restore of something
+        // hmcm cleaned IS the §23.9 regret signal (RecreatedInUse).
+        let pre_entry = self.daemon.qsvc.get_entry(id).ok();
+        let out = self.daemon.qsvc.restore(id)?;
+        if let Some(entry) = pre_entry {
+            let sig = RegretSignal {
+                // GAP: QuarantineEntry doesn't persist artifact category
+                // or the originating candidate — the cell degrades to
+                // (tier_at_scan × "quarantine" × "unknown") until the
+                // index schema carries them.
+                cell: CellKey::new(entry.tier_at_scan.as_str(), "quarantine", "unknown"),
+                outcome: WatchOutcome::RecreatedInUse,
+                op_id: format!("qrestore:{}", entry.id),
+                candidate_id: None,
+                detected_via: "restore",
+                detail: format!(
+                    "entry {} restored to {}",
+                    entry.id,
+                    out.get("restored_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                ),
+            };
+            if let Ok(mut s) = self.daemon.shared.lock() {
+                let _ = regret_events::record_outcome(
+                    &mut s.policy.regret,
+                    &self.daemon.store,
+                    self.daemon.clock.as_ref(),
+                    &sig,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// `verify` IPC — run one post-op verification-resolution sweep
+    /// on demand (same pass the scheduler's VerifySweep tick runs).
+    fn verify_cmd(&self, _req: &Request) -> Result<Value, IpcError> {
+        let d = &self.daemon;
+        let fs = d.pal.fs.clone();
+        let store = d.store.clone();
+        let clock = d.clock.clone();
+        let mut s = d.shared.lock().unwrap();
+        let rep = hmcm::verify_pass::run_verify_pass(
+            &fs,
+            &store,
+            clock.as_ref(),
+            &mut s.policy.regret,
+        );
+        Ok(json!({
+            "progressed": rep.progressed,
+            "completed": rep.completed,
+            "malformed": rep.malformed,
+        }))
     }
 
     fn quarantine_purge_now(&self, req: &Request) -> Result<Value, IpcError> {
