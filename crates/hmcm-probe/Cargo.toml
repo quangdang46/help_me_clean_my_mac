@@ -1,0 +1,15 @@
+[package]
+name = "hmcm-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Empty workspace table: this crate is STANDALONE and must not be absorbed
+# into the parent workspace (root Cargo.toml is owned by another agent).
+[workspace]
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["v7"] }
