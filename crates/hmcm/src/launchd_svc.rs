@@ -205,10 +205,41 @@ pub fn write_plist(ctx: &PlistContext, dest: &Path) -> std::io::Result<()> {
 /// installed service path, callers should pass the real install path in
 /// `ctx.program`.
 pub fn install(ctx: &PlistContext) -> Result<LaunchctlOutput, String> {
+    // ubk: a previous daemon holds daemon.lock through its ENTIRE §40
+    // shutdown — exec drain, store flush, and its own final
+    // `launchctl bootout`. If we bootstrap while it is still draining,
+    // that late bootout kills the fresh job. Wait for process exit
+    // (lock release) before touching launchd state.
+    let lock_path = crate::paths::lock_path();
+    if crate::instance::InstanceLock::is_held(&lock_path) {
+        // Nudge launchd to start the shutdown if the job is still loaded;
+        // failure is fine — the lock probe below is the real gate.
+        let _ = launchd::bootout(&launchd::daemon_target());
+        if !wait_instance_release(&lock_path, std::time::Duration::from_secs(45)) {
+            return Err(
+                "timed out waiting for previous hmcm daemon to exit \
+                 (daemon.lock still held after 45s)"
+                    .to_string(),
+            );
+        }
+    }
     let dest = crate::paths::plist_path();
     write_plist(ctx, &dest).map_err(|e| format!("write plist: {e}"))?;
     launchd::bootstrap(&dest).map_err(|e| format!("launchctl bootstrap: {e}"))?;
     verify_installed()
+}
+
+/// Poll the instance flock until released or `timeout` elapses.
+/// `true` = released (or never held); `false` = still held at deadline.
+fn wait_instance_release(lock_path: &Path, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while crate::instance::InstanceLock::is_held(lock_path) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    true
 }
 
 /// `bootout` + remove the plist file. Idempotent: bootout failure with
@@ -355,6 +386,37 @@ mod tests {
             stdout_log: PathBuf::from("/Users/test/Library/Logs/hmcm/stdout.log"),
             stderr_log: PathBuf::from("/Users/test/Library/Logs/hmcm/stderr.log"),
         }
+    }
+
+    #[test]
+    fn wait_instance_release_free_lock_returns_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("daemon.lock");
+        assert!(wait_instance_release(&lock, std::time::Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn wait_instance_release_held_lock_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("daemon.lock");
+        let held = crate::instance::InstanceLock::acquire(&lock).unwrap();
+        let start = std::time::Instant::now();
+        assert!(!wait_instance_release(&lock, std::time::Duration::from_millis(600)));
+        assert!(start.elapsed() >= std::time::Duration::from_millis(500));
+        drop(held);
+    }
+
+    #[test]
+    fn wait_instance_release_sees_release_mid_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("daemon.lock");
+        let held = crate::instance::InstanceLock::acquire(&lock).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(held);
+        });
+        assert!(wait_instance_release(&lock, std::time::Duration::from_secs(5)));
+        let _ = releaser.join();
     }
 
     #[test]
