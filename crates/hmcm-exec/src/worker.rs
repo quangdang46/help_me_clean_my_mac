@@ -1215,6 +1215,12 @@ mod tests {
         assert_eq!(result.terminal, TerminalState::Committed);
         assert!(result.bytes_freed_measured.is_some()); // FakeFs statfs is constant → delta 0, still measured
         assert!(fs.stat_path(Path::new("/root")).unwrap().is_none()); // root removed too
+        // bead ian: the CleanOpRecord is ledger-ready with final stats
+        assert_eq!(result.record.status, "committed");
+        assert_eq!(result.record.op_kind, "delete_tree");
+        assert!(result.record.bytes_freed_measured.is_some());
+        assert!(result.record.duration_ms.is_some());
+        assert!(result.detail.contains("seen="));
     }
 
     #[test]

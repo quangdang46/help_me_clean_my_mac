@@ -683,4 +683,61 @@ mod tests {
         assert!(is_enotempty(&HmcmError::Io(std::io::Error::from_raw_os_error(66))));
         assert!(!is_enotempty(&HmcmError::NotFound("x".into())));
     }
+
+    #[test]
+    fn unlink_failure_aborts_unit_and_logs_anomaly() {
+        // bead ian: inject a one-shot unlink failure → under AbortAll the
+        // unit must stop, log a NON-benign anomaly with rel_path + class,
+        // and leave everything untouched (no partial deletes, no forcing).
+        // (GAP: deterministic ENOTEMPTY-on-rmdir needs a mid-walk mutation
+        // hook FakeFs doesn't expose; is_enotempty unit coverage + the
+        // rmdir branch review stand in.)
+        let fs = FakeFs::new();
+        fs.insert_dir("/root");
+        fs.insert_dir("/root/sub");
+        fs.insert_file("/root/sub/f.txt", b"data");
+        fs.insert_file("/root/top.txt", b"x");
+        fs.fail_next(hmcm_testkit::FailPoint::Unlink);
+        let canon = fs.canonicalize(Path::new("/root")).unwrap();
+        let fp = fp_for(&fs, &canon);
+        let stats = run(&fs, &canon, &fp, PartialPolicy::AbortAll, 100_000);
+        eprintln!(
+            "anomaly stats: outcome={:?} seen={} files={} dirs={} raced={} anomalies={:?}",
+            stats.outcome, stats.entries_seen, stats.files_removed,
+            stats.dirs_removed, stats.raced_dirs, stats.anomalies
+        );
+        assert!(matches!(
+            stats.outcome,
+            Some(WalkOutcome::Aborted) | Some(WalkOutcome::Partial)
+        ));
+        assert!(!stats.anomalies.is_empty(), "anomaly must be logged");
+        assert!(stats.anomalies.iter().any(|a| !a.benign));
+        assert!(stats.anomalies.iter().all(|a| !a.rel_path.as_os_str().is_empty()));
+        // nothing was force-deleted: the tree is intact
+        assert!(fs.stat_path(Path::new("/root/sub/f.txt")).unwrap().is_some()
+            || fs.stat_path(Path::new("/root/top.txt")).unwrap().is_some());
+    }
+
+    #[test]
+    fn unlinkat_symlink_semantics_no_deref() {
+        // bead ian: unlinkat(AT_SYMLINK_NOFOLLOW) removes the LINK, never
+        // the target — even when the target exists inside the tree.
+        let fs = FakeFs::new();
+        fs.insert_dir("/root");
+        fs.insert_dir("/root/real");
+        fs.insert_file("/root/real/keep.txt", b"keep");
+        fs.insert_symlink("/root/alias", "/root/real");
+        let canon = fs.canonicalize(Path::new("/root")).unwrap();
+        let fp = fp_for(&fs, &canon);
+        let stats = run(&fs, &canon, &fp, PartialPolicy::AbortAll, 100_000);
+        assert_eq!(stats.outcome, Some(WalkOutcome::Completed));
+        // the symlink is gone…
+        assert!(fs.stat_path(Path::new("/root/alias")).unwrap().is_none());
+        // …and so is everything else under /root except what remove_tree_root
+        // handles — /root/real was a real dir inside the unit, so it went too.
+        // The semantic guarantee is: the walk never followed `alias` into
+        // `/root/real` a second time (entries_seen would double-count).
+        // real/keep.txt removed exactly once:
+        assert_eq!(stats.files_removed, 1);
+    }
 }

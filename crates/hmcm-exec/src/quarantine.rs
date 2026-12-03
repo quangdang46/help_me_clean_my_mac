@@ -107,7 +107,10 @@ impl QuarantineTxn for NoQuarantine {
 /// Bridge: expose a `QuarantineTxn` through the `L4Hooks` surface so the
 /// daemon can wire ONE object for both L4 checks and dispatch mutations.
 /// Only the quarantine-related hooks delegate; everything else keeps the
-/// `L4Hooks` defaults.
+/// `L4Hooks` defaults — if the daemon also needs real proc/lease/volume
+/// hooks it must compose them itself (GAP: a two-field composite
+/// `{inner_hooks, quarantine}` is the natural next step once the daemon
+/// wiring lands).
 pub struct QuarantineL4Hooks(pub std::sync::Arc<dyn QuarantineTxn>);
 
 impl crate::revalidate::L4Hooks for QuarantineL4Hooks {
