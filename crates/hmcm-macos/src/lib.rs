@@ -36,6 +36,7 @@ pub mod proc;
 pub mod sys;
 pub mod tcc;
 pub mod timeout_fs;
+pub mod timeout_proc;
 pub mod vol;
 
 pub use error::{MacOsError, Result};

@@ -1303,7 +1303,14 @@ impl Daemon {
                 Duration::from_secs(10),
             )),
             vol: self.pal.vol.clone(),
-            proc: self.pal.proc.clone(),
+            // TimeoutProcOps: proc_pidinfo/proc_pidfdinfo resolve vnode
+            // paths through the kernel and can pend forever on
+            // TCC-protected paths or dead mounts — same stall class as
+            // the fs openat hang, but OUTSIDE TimeoutFsOps coverage.
+            proc: Arc::new(hmcm_macos::timeout_proc::TimeoutProcOps::new(
+                self.pal.proc.clone(),
+                Duration::from_secs(10),
+            )),
             leases: self.leases.clone(),
             adapters: self.adapters.clone(),
             guardian: self.guardian.clone(),
