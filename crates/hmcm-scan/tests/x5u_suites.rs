@@ -903,3 +903,164 @@ fn builtin_catalog_classifies_real_artifacts() {
     trace("builtin-cargo-bin", &c);
     assert_eq!(c.outcome, ClassOutcome::Protected);
 }
+
+// ---------------------------------------------------------------------------
+// Walker model-equivalence property test (x5u acceptance): the fd-relative
+// walk (walkfd engine behind scan_root) must enumerate EXACTLY the same
+// entry set as a naive path-based model walk over the same tree.
+// ---------------------------------------------------------------------------
+
+mod walk_model {
+    use super::*;
+    use hmcm_core::traits::FsOps;
+    use std::path::Path;
+    use hmcm_scan::walker::scan_root;
+    use hmcm_scan::walkfd::WalkConfig;
+    use hmcm_testkit::fakefs::FakeFs;
+    use std::collections::BTreeMap;
+
+    /// xorshift64* — deterministic per-seed tree generation, no external deps.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    const NAMES: &[&str] = &[
+        "src", "target", "node_modules", "my proj", "café",
+        "a.b.c", "x", "build", "dist", ".hidden", "file.txt",
+        "Cargo.toml", "Makefile", "data.bin", "z",
+    ];
+
+    /// Build a random tree under /root on a fresh FakeFs.
+    /// Returns (fs, set of dir paths created — symlink targets).
+    fn gen_tree(seed: u64) -> (FakeFs, Vec<PathBuf>) {
+        let fs = FakeFs::new();
+        fs.insert_dir("/root");
+        let mut rng = Rng(seed.max(1));
+        let mut dirs = vec![PathBuf::from("/root")];
+        let mut files = 0u32;
+        // ~120 entries total
+        for _ in 0..120 {
+            let parent = dirs[rng.below(dirs.len() as u64) as usize].clone();
+            let name = NAMES[rng.below(NAMES.len() as u64) as usize];
+            let p = parent.join(name);
+            // uniqueness: suffix on collision
+            let mut p = p;
+            let mut n = 0u32;
+            while fs.stat_path(&p).unwrap().is_some() {
+                n += 1;
+                p = parent.join(format!("{name}_{n}"));
+            }
+            match rng.below(10) {
+                // ~45% file
+                0..=4 => {
+                    let size = rng.below(4096) as usize;
+                    let data = vec![(seed & 0xff) as u8; size];
+                    fs.insert_file(&p, &data);
+                    files += 1;
+                }
+                // ~35% dir (cap depth at 6)
+                5..=8 if parent.components().count() < 7 => {
+                    fs.insert_dir(&p);
+                    dirs.push(p);
+                }
+                // ~10% symlink → existing dir or file
+                9 => {
+                    let target = if !dirs.is_empty() && rng.below(2) == 0 {
+                        dirs[rng.below(dirs.len() as u64) as usize].clone()
+                    } else if files > 0 {
+                        // point at root (always exists)
+                        PathBuf::from("/root")
+                    } else {
+                        PathBuf::from("/root")
+                    };
+                    fs.insert_symlink(&p, &target);
+                }
+                // overflow → file
+                _ => {
+                    fs.insert_file(&p, b"x");
+                    files += 1;
+                }
+            }
+        }
+        (fs, dirs)
+    }
+
+    /// Naive model: path-based recursion — open each dir, bulk_entries,
+    /// recurse into real dirs only (never symlinks). No fd-relative escape
+    /// logic, no budgets, no dedup — the independent oracle.
+    fn naive_walk(fs: &FakeFs, root: &Path) -> BTreeMap<PathBuf, hmcm_core::types::EntryKind> {
+        let mut out = BTreeMap::new();
+        let canon_root = fs.canonicalize(root).unwrap();
+        let root_meta = fs.stat_path(&canon_root).unwrap().unwrap();
+        out.insert(canon_root.clone(), root_meta.kind);
+        let mut stack = vec![canon_root];
+        while let Some(dir) = stack.pop() {
+            let fd = fs.open_dir_pinned(&dir).unwrap();
+            let entries = fs.bulk_entries(fd.as_ref(), usize::MAX).unwrap();
+            for e in entries {
+                let p = dir.join(&e.name);
+                // stat for authoritative kind (kind_hint is a hint only)
+                let kind = match fs.stat_path(&p).unwrap() {
+                    Some(m) => m.kind,
+                    None => continue, // vanished — walker records event, model skips
+                };
+                out.insert(p.clone(), kind);
+                if kind == hmcm_core::types::EntryKind::Dir {
+                    stack.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn fd_walk_matches_naive_model_across_random_trees() {
+        for seed in 1..=40u64 {
+            let (fs, _dirs) = gen_tree(seed);
+            let cfg = WalkConfig::default();
+            let res = scan_root(
+                &fs,
+                None, // no VolumeOps — exercises dev+mount fallback keys
+                None, // no ProcOps — fd_sweep incomplete, candidates unaffected
+                Path::new("/root"),
+                &cfg,
+                &hmcm_testkit::fakeclock::ManualClock::default(),
+            )
+            .unwrap_or_else(|e| panic!("seed {seed}: scan_root failed: {e}"));
+
+            let model = naive_walk(&fs, Path::new("/root"));
+            let actual: BTreeMap<PathBuf, hmcm_core::types::EntryKind> = res
+                .candidates
+                .iter()
+                .map(|c| (c.walk.canonical.clone(), c.walk.kind))
+                .collect();
+
+            assert_eq!(
+                actual.len(),
+                model.len(),
+                "seed {seed}: candidate count mismatch\nactual-only: {:?}\nmodel-only: {:?}",
+                actual.keys().filter(|k| !model.contains_key(*k)).collect::<Vec<_>>(),
+                model.keys().filter(|k| !actual.contains_key(*k)).collect::<Vec<_>>(),
+            );
+            for (p, kind) in &model {
+                assert_eq!(
+                    actual.get(p),
+                    Some(kind),
+                    "seed {seed}: kind mismatch at {}",
+                    p.display()
+                );
+            }
+        }
+    }
+}
