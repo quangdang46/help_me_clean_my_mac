@@ -33,6 +33,7 @@ pub mod lsof;
 pub mod notify;
 pub mod pal;
 pub mod proc;
+pub mod sys;
 pub mod tcc;
 pub mod vol;
 

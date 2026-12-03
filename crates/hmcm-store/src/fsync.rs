@@ -45,21 +45,20 @@ impl From<io::Error> for FsError {
     }
 }
 
-const F_FULLFSYNC: libc::c_int = 51;
-
 /// `fcntl(fd, F_FULLFSYNC)` on any fd (file or directory).
 /// ENOTSUP/EINVAL/ENOTTY → `FsError::Unsupported`.
-pub fn fullfsync(fd: libc::c_int) -> Result<(), FsError> {
-    let rc = unsafe { libc::fcntl(fd, F_FULLFSYNC) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let errno = unsafe { *libc::__error() };
-    match errno {
-        libc::ENOTSUP | libc::EINVAL | libc::ENOTTY => {
-            Err(FsError::Unsupported(format!("F_FULLFSYNC errno {errno}")))
-        }
-        _ => Err(FsError::Io(io::Error::from_raw_os_error(errno))),
+pub fn fullfsync(fd: std::os::fd::RawFd) -> Result<(), FsError> {
+    match hmcm_macos::sys::fullfsync(fd) {
+        Ok(()) => Ok(()),
+        Err(e) => match e.raw_os_error() {
+            Some(hmcm_macos::sys::errno::ENOTSUP)
+            | Some(hmcm_macos::sys::errno::EINVAL)
+            | Some(hmcm_macos::sys::errno::ENOTTY) => Err(FsError::Unsupported(format!(
+                "F_FULLFSYNC errno {:?}",
+                e.raw_os_error()
+            ))),
+            _ => Err(FsError::Io(e)),
+        },
     }
 }
 
@@ -75,7 +74,7 @@ pub fn fullfsync_dir(path: &Path) -> Result<(), FsError> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .custom_flags(hmcm_macos::sys::O_DIRECTORY | hmcm_macos::sys::O_CLOEXEC)
         .open(path)?;
     fullfsync(f.as_raw_fd())
 }

@@ -272,7 +272,7 @@ impl QuarantineRootResolver {
         }
 
         // -- owner == euid AND mode EXACTLY 0700 (P0.6) --
-        let euid = unsafe { libc::geteuid() } as u32;
+        let euid = hmcm_macos::sys::euid();
         if md.uid() != euid {
             return Err(RejectReason::WrongOwner(md.uid()));
         }
@@ -282,12 +282,7 @@ impl QuarantineRootResolver {
         }
 
         // -- access(W_OK) as euid --
-        let c_path = match std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
-            Ok(c) => c,
-            Err(_) => return Err(RejectReason::Missing),
-        };
-        // SAFETY: c_path NUL-terminated; access(2) is read-only probe.
-        if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } != 0 {
+        if !hmcm_macos::sys::access_w_ok(path) {
             return Err(RejectReason::NotWritable);
         }
 

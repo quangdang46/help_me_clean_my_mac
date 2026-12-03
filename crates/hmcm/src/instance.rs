@@ -87,21 +87,18 @@ impl InstanceLock {
         // O_CLOEXEC: Rust's OpenOptions sets FD_CLOEXEC by default on
         // every fd it creates, so forked children never inherit the
         // lock. Assert it defensively — this is the edge-#89 guard.
-        ensure_cloexec(file.as_raw_fd());
+        hmcm_macos::sys::ensure_cloexec(file.as_raw_fd());
 
         // SAFETY: file.as_raw_fd() is a valid open fd for 'file' which
         // outlives this call; flock does not retain the fd.
-        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if ret != 0 {
-            let e = io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(libc::EWOULDBLOCK) => {
-                    return Err(InstanceError::AlreadyRunning {
-                        pid: read_recorded_pid(path),
-                    })
-                }
-                _ => return Err(InstanceError::Io(e)),
+        match hmcm_macos::sys::flock_exclusive_nb(file.as_raw_fd()) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(hmcm_macos::sys::errno::EWOULDBLOCK) => {
+                return Err(InstanceError::AlreadyRunning {
+                    pid: read_recorded_pid(path),
+                })
             }
+            Err(e) => return Err(InstanceError::Io(e)),
         }
 
         // Diagnostic pid write (truncate+write, then flush). Failure is
@@ -121,14 +118,13 @@ impl InstanceLock {
         let Ok(f) = OpenOptions::new().read(true).write(true).open(path) else {
             return false; // no lock file ⇒ no instance
         };
-        // SAFETY: valid fd, lock probe only.
-        let ret = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if ret == 0 {
-            // We acquired it — release immediately so we don't hold it.
-            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
-            false
-        } else {
-            true
+        match hmcm_macos::sys::flock_exclusive_nb(f.as_raw_fd()) {
+            Ok(()) => {
+                // We acquired it — release immediately so we don't hold it.
+                hmcm_macos::sys::flock_unlock(f.as_raw_fd());
+                false
+            }
+            Err(_) => true,
         }
     }
 
@@ -146,20 +142,7 @@ impl Drop for InstanceLock {
     fn drop(&mut self) {
         // Explicit unlock for clarity; kernel release on close/death is
         // the authoritative mechanism either way.
-        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-/// Belt-and-braces CLOEXEC check: `fcntl(F_SETFD, FD_CLOEXEC)` is
-/// idempotent. Rust already sets it; we set it again so a future refactor
-/// that swaps in a raw `libc::open` cannot silently regress edge #89.
-fn ensure_cloexec(fd: i32) {
-    // SAFETY: fd valid; F_SETFD only touches the descriptor flags.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
-            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-        }
+        hmcm_macos::sys::flock_unlock(self.file.as_raw_fd());
     }
 }
 

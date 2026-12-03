@@ -515,19 +515,28 @@ fn sqlite_probe(data_root: &Path) -> Check {
     // Prefer the real index; create a temp probe db when absent so
     // doctor works on a fresh install.
     let real = data_root.join("index.sqlite");
-    let (path, _tmp): (PathBuf, Option<tempfile::TempDir>) = if real.exists() {
-        (real, None)
-    } else {
-        match tempfile::tempdir() {
-            Ok(t) => (t.path().join("probe.sqlite"), Some(t)),
-            Err(_) => (
-                std::env::temp_dir()
-                    .join(format!("hmcm-doctor-probe-{}.sqlite", std::process::id())),
-                None,
-            ),
+    // Fresh-install probe db lives in a unique temp file (no tempfile dep
+    // in prod code); WAL sidecars are removed best-effort afterwards.
+    let tmp_path = (!real.exists()).then(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "hmcm-doctor-probe-{}-{nanos}.sqlite",
+            std::process::id()
+        ))
+    });
+    let path = tmp_path.clone().unwrap_or(real);
+    let result = hmcm_store::Db::open(&path);
+    if let Some(p) = &tmp_path {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut s = p.as_os_str().to_owned();
+            s.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(s));
         }
-    };
-    match hmcm_store::Db::open(&path) {
+    }
+    match result {
         Ok((_db, rebuilt)) => sqlite_check(true, rebuilt, None),
         Err(e) => sqlite_check(false, false, Some(e.to_string())),
     }
@@ -940,33 +949,21 @@ fn codesign_probe() -> Check {
 }
 
 fn disk_probe(data_root: &Path) -> Check {
-    // statfs via libc for the data root's volume.
-    let c = match std::ffi::CString::new(data_root.as_os_str().as_encoded_bytes()) {
-        Ok(c) => c,
-        Err(_) => return Check::fail("disk", json!({"error": "path not representable"})),
-    };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: c valid cstring; st zeroed statfs out-param.
-    let rc = unsafe { libc::statfs(c.as_ptr(), &mut st) };
-    if rc != 0 {
-        return Check::fail("disk", json!({"error": io_err()}));
+    // statfs via the PAL (FFI lives in hmcm-macos per S37).
+    let pal = hmcm_macos::pal::MacOsPal::new();
+    match pal.fs.statfs(data_root) {
+        Ok(st) => {
+            let total = st.total_bytes();
+            let avail = st.avail_bytes();
+            let free_pct = if total > 0 {
+                (avail as f64 / total as f64) * 100.0
+            } else {
+                0.0
+            };
+            disk_check(free_pct, &format!("{} ({})", data_root.display(), st.fstypename))
+        }
+        Err(e) => Check::fail("disk", json!({"error": e.to_string()})),
     }
-    let bsize = st.f_bsize as u64;
-    let total = (st.f_blocks as u64).saturating_mul(bsize);
-    let avail = (st.f_bavail as u64).saturating_mul(bsize);
-    let free_pct = if total > 0 {
-        (avail as f64 / total as f64) * 100.0
-    } else {
-        0.0
-    };
-    // mount point name — best effort via getmntinfo? keep it simple:
-    // report the fs type.
-    let fstyp = unsafe {
-        std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr())
-            .to_string_lossy()
-            .into_owned()
-    };
-    disk_check(free_pct, &format!("{} ({fstyp})", data_root.display()))
 }
 
 fn io_err() -> String {

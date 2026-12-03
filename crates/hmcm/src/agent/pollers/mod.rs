@@ -161,16 +161,15 @@ fn kill0_liveness(pid: u32) -> PidLiveness {
     if pid == 0 {
         return PidLiveness::Dead;
     }
-    // SAFETY: `kill` with sig 0 performs error checking only; `pid`
-    // is a plain pid_t value, no pointer involved.
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    // sig 0 = error-check only (liveness probe); FFI lives in hmcm-macos.
+    let rc = hmcm_macos::sys::kill_pid(pid as i32, 0);
     if rc == 0 {
         return PidLiveness::Alive;
     }
     match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::ESRCH) => PidLiveness::Dead,
+        Some(hmcm_macos::sys::errno::ESRCH) => PidLiveness::Dead,
         // EPERM: process exists but is owned by another uid/root.
-        Some(libc::EPERM) => PidLiveness::Alive,
+        Some(hmcm_macos::sys::errno::EPERM) => PidLiveness::Alive,
         _ => PidLiveness::Unknown,
     }
 }

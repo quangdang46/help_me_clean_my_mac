@@ -281,21 +281,7 @@ use serde_json::Value;
 /// (`ri_resident_size`). Returns `None` on failure — monitor degrades
 /// gracefully rather than fabricating numbers.
 pub fn sample_rss_bytes() -> Option<u64> {
-    let mut ri = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
-    // SAFETY: ri is a valid out-buffer for proc_pid_rusage.
-    let rc = unsafe {
-        libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            ri.as_mut_ptr() as *mut libc::rusage_info_t,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    // SAFETY: rc==0 ⇒ buffer initialized.
-    let ri = unsafe { ri.assume_init() };
-    Some(ri.ri_resident_size)
+    hmcm_macos::sys::proc_pid_rusage_v4_resident(std::process::id() as i32)
 }
 
 /// Count open FDs for this process by scanning `/dev/fd` (cheap,
@@ -334,16 +320,7 @@ pub fn cpu_pct_between(
 /// Total CPU time (user+system) for this process in ms — pairs with
 /// [`cpu_pct_between`].
 pub fn process_cpu_ms() -> Option<u64> {
-    let mut ru = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: getrusage fills ru for RUSAGE_SELF.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) };
-    if rc != 0 {
-        return None;
-    }
-    let ru = unsafe { ru.assume_init() };
-    let to_ms =
-        |tv: libc::timeval| -> u64 { (tv.tv_sec as u64) * 1000 + (tv.tv_usec as u64) / 1000 };
-    Some(to_ms(ru.ru_utime) + to_ms(ru.ru_stime))
+    hmcm_macos::sys::self_cpu_ms()
 }
 
 // ---------------------------------------------------------------------------

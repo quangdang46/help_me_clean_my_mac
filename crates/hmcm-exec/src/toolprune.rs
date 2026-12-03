@@ -679,9 +679,7 @@ impl ToolPruneRunner {
             Err(RecvTimeoutError::Timeout) => {
                 // SIGKILL by pid — the child is our unreaped direct child,
                 // so its pid cannot have been recycled.
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                }
+                hmcm_macos::sys::kill_pid(pid as i32, hmcm_macos::sys::SIGKILL);
                 match rx.recv() {
                     Ok(Ok(o)) => (o, true),
                     Ok(Err(e)) => return Err(HmcmError::Io(e)),
@@ -861,11 +859,12 @@ impl ToolPruneHooks {
             return Err(SkipReason::CoverageDegraded);
         }
         // world-writable ⇒ any user can swap the binary → refuse
-        if meta.mode() & (libc::S_IWOTH as u32) != 0 {
+        // (S_IWOTH == 0o002 — mode bits via PermissionsExt, no libc needed)
+        if meta.mode() & 0o002 != 0 {
             return Err(SkipReason::ToolNeverAllowed);
         }
         // owner must be root or euid
-        let euid = unsafe { libc::geteuid() };
+        let euid = hmcm_macos::sys::euid();
         let uid = meta.uid();
         if uid != 0 && uid != euid {
             return Err(SkipReason::CoverageDegraded);

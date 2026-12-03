@@ -379,44 +379,16 @@ pub fn creds_allowed(peer_uid: u32, peer_gid: u32, our_uid: u32, our_gid: u32) -
 pub fn peer_cred(stream: &tokio::net::UnixStream) -> io::Result<PeerCred> {
     use std::os::unix::io::AsRawFd;
     let fd = stream.as_raw_fd();
-    let mut uid: libc::uid_t = 0;
-    let mut gid: libc::gid_t = 0;
-    // SAFETY: fd is a valid connected socket; uid/gid are valid out-ptrs.
-    let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let pid = local_peer_pid(fd).unwrap_or(0);
+    let (uid, gid) = hmcm_macos::sys::peer_credentials(fd)?;
+    let pid = hmcm_macos::sys::local_peer_pid(fd).unwrap_or(0);
     Ok(PeerCred { uid, gid, pid })
-}
-
-/// `getsockopt(SOL_LOCAL, LOCAL_PEERPID)` — best-effort audit field.
-fn local_peer_pid(fd: i32) -> Option<u32> {
-    let mut pid: libc::pid_t = 0;
-    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: fd valid socket; pid/len valid out-params.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            &mut pid as *mut _ as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc == 0 && pid > 0 {
-        Some(pid as u32)
-    } else {
-        None
-    }
 }
 
 /// Authorize a peer at accept time. Returns `Err(IpcError)` with
 /// `E_AUTH` when creds fail — caller closes the connection WITHOUT
 /// reading any data (closes threat T5).
 pub fn authorize_peer(cred: &PeerCred) -> Result<(), IpcError> {
-    // SAFETY: getuid/getegid are always safe.
-    let (our_uid, our_gid) = unsafe { (libc::getuid(), libc::getegid()) };
+    let (our_uid, our_gid) = hmcm_macos::sys::our_ids();
     if creds_allowed(cred.uid, cred.gid, our_uid, our_gid) {
         Ok(())
     } else {

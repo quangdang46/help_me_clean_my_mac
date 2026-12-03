@@ -10,6 +10,7 @@ license.workspace = true
 hmcm-core.workspace = true
 hmcm-store.workspace = true
 hmcm-scan.workspace = true
+hmcm-macos.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -17,7 +18,6 @@ sha2.workspace = true
 hex.workspace = true
 uuid.workspace = true
 tracing.workspace = true
-libc.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

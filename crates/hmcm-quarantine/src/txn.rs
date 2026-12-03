@@ -74,7 +74,9 @@ pub fn is_rename_abort(e: &HmcmError) -> bool {
     match e {
         HmcmError::Io(io) => matches!(
             io.raw_os_error(),
-            Some(libc::ENOENT) | Some(libc::EEXIST) | Some(libc::ENOTDIR)
+            Some(hmcm_macos::sys::errno::ENOENT)
+                | Some(hmcm_macos::sys::errno::EEXIST)
+                | Some(hmcm_macos::sys::errno::ENOTDIR)
         ),
         HmcmError::NotFound(_) => true,
         HmcmError::InvalidInput(m) => {
@@ -379,10 +381,10 @@ mod tests {
             "EEXIST: dst".into()
         )));
         assert!(is_rename_abort(&HmcmError::Io(
-            std::io::Error::from_raw_os_error(libc::EEXIST)
+            std::io::Error::from_raw_os_error(hmcm_macos::sys::errno::EEXIST)
         )));
         assert!(is_rename_abort(&HmcmError::Io(
-            std::io::Error::from_raw_os_error(libc::ENOENT)
+            std::io::Error::from_raw_os_error(hmcm_macos::sys::errno::ENOENT)
         )));
         assert!(!is_rename_abort(&HmcmError::InvalidInput("other".into())));
         assert!(!is_rename_abort(&HmcmError::PermissionDenied("x".into())));

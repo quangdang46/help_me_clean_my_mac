@@ -401,18 +401,7 @@ pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 pub fn sample_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::proc_pid_rusage(
-                libc::getpid(),
-                libc::RUSAGE_INFO_V4,
-                &mut ri as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t,
-            )
-        };
-        if rc == 0 {
-            return Some(ri.ri_resident_size);
-        }
-        None
+        hmcm_macos::sys::proc_pid_rusage_v4_resident(std::process::id() as i32)
     }
     #[cfg(not(target_os = "macos"))]
     {
