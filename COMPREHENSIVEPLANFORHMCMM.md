@@ -92,7 +92,7 @@ An artifact class is SAFE-eligible **only if** its adapter declares `class = "re
 | H4 | Process evidence: no same-uid process with cwd/exe/mmap/vnode inside (coverage permitting) |
 | H5 | No FSEvents activity in subtree within `fs_idle_days` AND `coverage.root_windows[root].observed_days >= fs_idle_days` with `gap_detected==false` (v2.1: fresh install has NO retroactive history — a 2h-old daemon cannot claim 7d idle) |
 | H6 | Git state clean where applicable (no `.git` internals touched; worktrees → separate path) |
-| H7 | `st_flags` clean: not `SF_DATALESS`, not `SF_IMMUTABLE`/`UF_IMMUTABLE`, not `SF_APPEND` |
+| H7 | `st_flags` clean: `(fs_flags & HARD_VETO_FLAGS) == 0` — single const in hmcm-core: `SF_DATALESS|SF_NOUNLINK|SF_IMMUTABLE|SF_APPEND|UF_IMMUTABLE|UF_APPEND` (v2.2: one list, reused by walker/classifier/planner/L4/quarantine/audit — no per-section copies) |
 | H8 | Coverage sufficient: `pids_denied == 0` for scanned scope OR class explicitly tolerant |
 | H9 | Category not suspended by regret calibration |
 | H10 | Volume has headroom ≥ reserve after op estimate |
@@ -388,7 +388,14 @@ PHASE 1 INTENT (durable):
                   tier_at_scan, evidence_hash, expires_at})
   F_FULLFSYNC(journal_fd)          # MUST succeed or abort op
 PHASE 2 MOVE:
-  renameatx_np(src, dst, RENAME_EXCL?) or rename(2)   # same volume only
+  renameatx_np(src_parent_fd, src_name, dst_parent_fd, dst_name,
+               RENAME_EXCL | RENAME_NOFOLLOW_ANY)   # v2.2: ONLY atomic no-replace
+                                                   # primitive. NO rename(2)
+                                                   # fallback — plain rename can
+                                                   # replace dst. ENOENT/EEXIST →
+                                                   # abort, src preserved.
+                                                   # Both names resolved via pinned
+                                                   # parent dirfds (no path strings).
   F_FULLFSYNC(src_parent_dir); F_FULLFSYNC(dst_parent_dir)
 PHASE 3 COMMIT (durable):
   journal.append({kind:"qcommit", entry_id, result, moved_at})
@@ -409,7 +416,7 @@ On restart, reconcile journal vs fs (deterministic state machine):
 
 - **Quarantine root (v2.1 redesign)**: NEVER `<mount>/.hmcm-quarantine/` — daemon runs as user; mount roots are typically not user-writable (system volume, external volumes with foreign ownership). Instead `QuarantineRootResolver` per volume:
   1. Candidates in preference order: `{volume}/Users/*/Library/Application Support/hmcm/quarantine` (boot Data volume), `{volume}/.DocumentRevisions`-style user dirs if present, `{volume}/Users/Shared/hmcm-quarantine` (Shared is world-writable but sticky — verify), a `~/.Trash`-adjacent dir is NOT used (Finder-owned).
-  2. For each candidate: verify `statfs` VolumeKey == target volume, `access(W_OK)` as euid, owner==euid or group-writable, not a symlink, parent not group/world-writable-without-sticky (symlink-plant risk), `rename` probe succeeds (create+rename+delete a `.probe` file).
+  2. For each candidate: verify `statfs` VolumeKey == target volume, `access(W_OK)` as euid, **owner==euid AND mode 0700** (v2.2: group-writable REJECTED — another group member could plant/replace entries), not a symlink, parent owned by euid-or-root AND not group/world-writable-without-sticky (symlink-plant risk), `rename` probe succeeds (create+rename+delete a `.probe` file via dirfd).
   3. Cache resolved root per VolumeKey; re-verify on every quarantine txn (volume can be remounted).
   4. No valid root → `QuarantineRootUnavailable` → preserve+report. **No data-root fallback copy in v2.**
   5. Boot-volume note: `~/Library/Application Support/hmcm/quarantine` resolves through firmlinks to the Data volume — same APFS container as user caches, so same-volume rename holds for all `$HOME`-under candidates.
@@ -419,6 +426,8 @@ On restart, reconcile journal vs fs (deterministic state machine):
 ### 8.3 Retention & purge v2
 
 Entry becomes purge-eligible at `expires_at` (7d default) AND only when ALL hold:
+
+0. **v2.2 capacity gates (pre-quarantine, not just purge)**: total `quarantine_bytes` across volume < `quarantine.max_total_bytes_per_volume` (default 20% of volume or 100GB); per-op bytes ≤ `max_bytes_per_cycle`; volume headroom after move ≥ `volume_reserve_bytes` + quarantine metadata overhead (~4KB/entry). Quarantine is NEVER emergency reclaim — under critical pressure it defers like everything else (pressure may even SUSPEND new quarantine moves to protect headroom). `quarantined_bytes` and `reclaimed_bytes` reported separately in every heartbeat.
 
 1. `check_in_quarantine(entry)` — canonical path strictly inside correct qroot, layout pattern matches, no symlink components, journal agrees (last record = commit), state=quarantined.
 2. Entry bytes/manifest unchanged since move (size + mtime spot-check; full rehash only if size changed → investigate).
@@ -488,7 +497,7 @@ Rule: an op declares `deletion_unit` + `partial_policy ∈ {abort_all, keep_rema
 | TruncateLog | `renameatx_np(RENAME_EXCL)` rotate + create, or ftruncate keep-tail | file-only, fingerprint, no symlink |
 | PruneToolCache | fixed argv table §11, no-shell, timeout, env scrubbed | tool classification + no-active-tool-process + caps |
 | GitWorktreeRemove | `git worktree remove` (never --force) | worktree state machine + dual review |
-| GitWorktreePrune | dry-run list → filter → prune | only when no foreign quarantined entries for repo |
+| GitWorktreePrune | REPORT_ONLY v1 (v2.2) — list candidates, never auto-prune | dry-run→prune race; no per-path args |
 | QuarantineMove | §8 transaction | quarantine_move_safe pre-check |
 | PurgeQuarantineEntry | §8.3 chain + §9.1 under qroot fd | all 7 checks |
 | QuarantineRestore | §8.3 inverse | check_in_quarantine |
@@ -507,7 +516,16 @@ Per-kind hourly caps, per-cycle byte/item budgets, volume reserve check pre-op (
 
 UNCERTAIN worktrees: **preserve in place + report**. No generic quarantine. SAFE-eligible worktree cleanup (fully merged, clean, unlocked, idle past all thresholds, dual-review approved) may use `GitWorktreeRemove` — git-native, admin dir cleaned by git itself.
 
-### 10.2 Git-aware quarantine (v2 feature — spec'd, gated on tests)
+### 10.2 Git-aware quarantine — **DEFERRED, NOT IN V1 (v2.2 ruling)**
+
+*v1/v2 implementation scope: worktrees are inventory + classify + report ONLY.*
+No code path may quarantine or copy a worktree's admin dir. Rationale (external
+review): `worktree lock` does not freeze concurrent git writers; admin-dir copy
+lacks a defined protocol for mid-copy mutation, locks, xattrs/ACLs, hardlinks,
+source-B disposition, and restore collision; B-original handling is unspecified.
+This section is retained as a **design note for a future version** — do not
+implement from it. Until a protocol survives the full crash+concurrency matrix,
+UNCERTAIN worktrees = preserve + report, period.
 
 A worktree spans TWO locations that must move as a unit:
 
@@ -534,7 +552,10 @@ Protocol (all verified against git ≥2.30 semantics):
 5. dir fsyncs both parents; journal COMMIT
 6. restore: rename A back to ORIGINAL path (preferred — zero git surgery);
    copy B back to original admin path; verify git worktree list shows
-   entry non-prunable; git worktree unlock; journal+ledger
+   entry non-prunable; journal+ledger
+   (v2.2: `git worktree unlock` ONLY if journal proves HMCM created that lock
+    under this transaction ID — NEVER unlock a pre-existing/user lock.
+    In v1 remove path we don't git-lock at all, so this branch is N/A.)
    (alternative: restore to new path + `git worktree repair <path>` —
     repair since git 2.30 fixes both pointers; avoid on copied-repo edge
     cases per upstream bug)
@@ -627,8 +648,12 @@ quarantine txn:       INTENT fullfsync(journal) → rename
                       → COMMIT fullfsync(journal) → sqlite txn
                       # EVERY step required; any ENOTSUP → abort before mutation
 fd-pinned delete:     INTENT fullfsync(journal) → unlinkat loop
-                      → fullfsync(affected dirs) (strict: every changed dir;
-                        pragmatic: top parents — recorded which policy used)
+                      → fullfsync EVERY directory fd whose entries changed
+                        (v2.2: STRICT ONLY — "pragmatic top-parents" option
+                        REMOVED; syncing only the top parent does NOT prove
+                        inner dir metadata durable. Dirfds recorded in journal
+                        NOTE record; if any changed-dir fsync fails → op aborts
+                        BEFORE COMMIT, partial state reported honestly)
                       → COMMIT fullfsync(journal)
 cross-volume:         DOES NOT EXIST in v2
 ```
@@ -783,7 +808,7 @@ New required suites:
 - **fd-walker**: synthetic trees with symlink farms, hardlink webs, mid-walk renames (injector thread), dataless-flagged fake entries, deep nesting, 1M-entry perf.
 - **journal-crash**: kill -9 at each phase boundary (post-intent, mid-rename, post-commit-pre-sqlite) → recovery produces exactly one consistent state.
 - **quarantine-txn**: same state matrix on real APFS tempdir; cross-volume attempt → assert preserve+report.
-- **worktree-git**: real repos — clean/dirty/unpushed/squash-merged/locked/detached/submodule worktrees; quarantine protocol roundtrip; `git worktree list` non-prunable after restore.
+- **worktree-git**: real repos — clean/dirty/unpushed/squash-merged/locked/detached/submodule worktrees; state classification + report-only verification; `git worktree list` non-prunable after any restore path exercised. (v2.2: NO quarantine roundtrip test — that protocol is deferred, §10.2.)
 - **tool-prune**: fake tool binaries asserting exact argv + env scrub; classification table unit tests; NEVER-list compile-time assertion test.
 - **forecast**: replayed volume_sample fixtures; hysteresis transitions; container-dedup.
 - **coverage**: fake proc sources with EPERM mixes → assert tier ceiling.
@@ -925,6 +950,18 @@ bitflags! {
         const SF_DATALESS    = 0x4000_0000;
     }
 }
+
+/// v2.2: THE single veto set — walker, classifier, planner, L4 revalidation,
+/// quarantine_move_safe, and DeleteTree descendant audit ALL use this const.
+/// No section may keep its own flag list.
+pub const HARD_VETO_FLAGS: FsFlags = FsFlags::SF_DATALESS
+    .union(FsFlags::SF_NOUNLINK)
+    .union(FsFlags::SF_IMMUTABLE)
+    .union(FsFlags::SF_APPEND)
+    .union(FsFlags::UF_IMMUTABLE)
+    .union(FsFlags::UF_APPEND);
+// SF_FIRMLINK is NOT a veto — it resolves to alias target then re-checks.
+// SF_RESTRICTED/SF_SNAPSHOT/SF_ARCHIVED: informational, not vetoes.
 
 ### 21.2 Volume identity & samples (corrected)
 
@@ -1548,7 +1585,8 @@ fn classify(entry, ctx) -> ArtifactClassification:
 - `CACHEDIR.TAG` alone is NEVER sufficient (it's just a tag file — user can drop anything in).
 - Parent-located markers classify the artifact dir, but the **descendant audit** must pass: every entry in the tree must match expected provenance (file types/sizes plausible for tool output) OR be itself a recognized artifact; ANY unrecognized user-content file (docs, .env, media, source files not matching tool patterns) → downgrade to UNCERTAIN/REPORT_ONLY for the whole tree.
 - Trees > `descendant_audit_max_entries` (default 50k) without full audit → UNCERTAIN, not SAFE.
-- V1 SAFE allowlist narrowed to: OS/tmp dirs, tool caches with dedicated prune commands, `target/`+`node_modules`-style dirs ONLY when descendant audit is clean AND no process evidence.
+- **v2.2 enforcement**: descendant audit is a REQUIRED pipeline stage for any tree-delete candidate, not a guideline — implemented as `audit_tree(fd_root) -> AuditReport` in exec path, result stamped on op.
+- **v1 SAFE narrowing (external review)**: `target/` and `node_modules`-style dirs are **NOT auto-delete eligible in v1** — they require descendant audit + concurrent_use analysis that isn't proven yet. v1 auto-delete = OS/tmp dirs + tool-native prune caches only (§11 AUTO-SAFE rows). Artifact dirs stay UNCERTAIN (quarantine-or-preserve) until audit machinery is battle-tested; promote to SAFE in v1.5.
 
 ### 23.4 Tier decision (deterministic — SI-13)
 
@@ -1558,8 +1596,17 @@ fn decide(cand, ctx) -> Verdict:
     if floor_match || protected_class   → Protected
     if report_only_class || dataless     → ReportOnly
     if worktree && !final_state          → per §24 state machine
-    # SAFE gate — ALL required:
-    safe = cand.class.deterministic
+    # SAFE gate — v2.2 FIVE independent conditions, ALL required:
+    #   1. artifact_identity:     name/markers matched an adapter/builtin rule
+    #   2. regeneration_contract: class=regenerable AND deterministic=true
+    #                             AND tool-native prune exists OR descendant
+    #                             audit proves tree_integrity (§23.3 v2.1 rules)
+    #   3. tree_integrity:        descendant audit clean (no veto flags, no
+    #                             unrecognized user-content files, within budget)
+    #   4. execution_safety:      concurrent_use_excluded (native tool semantics
+    #                             OR concurrent_use_tolerant class) + coverage
+    #   5. policy_permission:     guardian.yaml enables class; floor respected
+    safe = all five conditions
         && cand.certainty in {Definite, PolicySufficient}
         && vetoes.is_empty()
         && ctx.coverage.clean_for_safe()
@@ -1578,10 +1625,13 @@ fn decide(cand, ctx) -> Verdict:
 `quarantine_move_safe(path, ctx)`:
 ```
 src_vol = statfs(path); qroot = quarantine_root_for(src_vol)
-checks: same mount/fsid for src+qroot; qroot writable (W_OK);
-        src fs not read-only; !dataless; !immutable;
+checks: same VolumeKey for src+resolved-qroot (not mount path);
+        qroot owner==euid, mode 0700, parent not group/world-writable
+        w/o sticky (v2.2 — group-writable REJECTED);
+        src fs not read-only; (fs_flags & HARD_VETO_FLAGS)==0;
         path depth+name length OK; est_bytes <= max_q_bytes_per_cycle;
-        no symlink components in qroot; plan-id dir creatable 0700
+        no symlink components in qroot; plan-id dir creatable via dirfd 0700;
+        filesystem_move_capable AND operationally_move_safe (§7.3)
 fail → QuarantineRootUnavailable | CrossVolumeQuarantineUnavailable
 ```
 
@@ -1620,7 +1670,10 @@ PHASE 1 INTENT (durable):
         evidence_hash, manifest, expires_at, journal_seq_base})
   F_FULLFSYNC(journal)          # MUST succeed or abort — no mutation
 PHASE 2 MOVE (same volume only):
-  renameatx_np(src, dst, RENAME_EXCL?) or rename(2)
+  renameatx_np(src_parent_fd, src_name, dst_parent_fd, dst_name,
+               RENAME_EXCL | RENAME_NOFOLLOW_ANY)   # same rule as §8.1 —
+                                                   # atomic no-replace ONLY,
+                                                   # no rename(2) fallback
   F_FULLFSYNC(src_parent_dir); F_FULLFSYNC(dst_parent_dir)
 PHASE 3 COMMIT (durable):
   journal.append({kind:"qcommit", entry_id, seq_ref, result, moved_at})
@@ -1735,7 +1788,7 @@ fn execute(op, ctx) -> CleanOpRecord:
 | TruncateLog | `renameatx_np(RENAME_EXCL)` rotate+create or ftruncate keep-tail | delete in-use log |
 | PruneToolCache | fixed argv (§11 table), no-shell, env-scrubbed, timeout 10m, version gate | user args, NEVER-list tools, unknown version |
 | GitWorktreeRemove | `git worktree remove` plain — **NEVER `--force`, NEVER `worktree lock` beforehand** (locked worktree requires double `--force` to remove; we don't want force at all). If git refuses → abort+preserve. Concurrency guard = hmcm-internal meta lock `lock:<canon>` | `--force` (any form), `rm -rf`, git lock before remove |
-| GitWorktreePrune | **v2.1 hardened**: `worktree prune -n` dry-run → prune may ONLY run if dry-run set ⊆ pre-validated stale set (git prune has no per-path args — it removes ALL expired entries; any unexpected entry → skip entirely). Alternative preferred: never auto-prune, REPORT_ONLY | while foreign quarantined entries exist for repo; dry-run mismatch |
+| GitWorktreePrune | **v2.2: REPORT_ONLY in v1** — `git worktree prune` has no per-path args and dry-run→prune is racy (entries can appear/change between calls). Daemon lists prune candidates + reasons only. Auto-prune deferred until a provably atomic mechanism exists | always in v1 |
 | QuarantineMove | §23.6 transaction | cross-volume, unwritable qroot |
 | QuarantineRestore | check_in_quarantine → collision-suffix → rename back → dir fsyncs | overwrite existing dest |
 | PurgeQuarantineEntry | §23.6 checks + §24.4 under qroot fd | outside qroot, failed checks |
@@ -1748,11 +1801,21 @@ fn revalidate_l4(op, ctx) -> Result<(), SkipReason>:
         # open pinned fd FIRST (O_NOFOLLOW_ANY), then:
         fstatat(fd) vs fingerprint {identity, size, mtime, link_id}
         F_GETPATH(fd) == canonical_path
-        getattrlist flags: !SF_DATALESS !SF_IMMUTABLE !SF_APPEND
+        getattrlist flags: (fs_flags & HARD_VETO_FLAGS) == 0
+            # HARD_VETO_FLAGS = SF_DATALESS|SF_NOUNLINK|SF_IMMUTABLE|SF_APPEND|
+            #                    UF_IMMUTABLE|UF_APPEND  (single const in hmcm-core,
+            #                    used by walker+classifier+planner+L4+quarantine+audit)
+        # (dev,ino)→canon still resolves under approved root (anti rename-out)
         ancestor walk (≤depth): no .hmcm-protect, no symlink comps
         volume: same VolumeKey, !read_only, caps support op
         leases_for_path(canon)+ancestors → none active
         process/openfile index re-query (fresh sweep if >60s old)
+            # v2.2 honesty: this proves `no_process_observed`, NOT
+            # `concurrent_use_excluded` — a process can open the tree in the
+            # gap. File-deletion ops therefore require EITHER native-tool
+            # semantics (PruneToolCache relies on the tool's own locking) OR
+            # the artifact class marked concurrent_use_tolerant. Ops lacking
+            # both → UNCERTAIN at best. Polling frequency cannot close this.
         policy.recheck(op, mode, pressure) → PolicyChanged if tightened
         quarantine ops → check_in_quarantine(entry)
         worktree ops → git_dirs resolve + state re-check + !locked
@@ -1791,7 +1854,10 @@ fn delete_tree(root_canon, fingerprint, unit, partial, budget) -> Stats:
         if rel != "": unlinkat(parent_fd, basename, AT_REMOVEDIR)
             # ENOTEMPTY/EEXIST → safe abort: something raced in
     # root removal by caller via its parent fd
-    # SF_DATALESS entries: unlink normally (frees ~0, harmless) — counted
+    # v2.2: SF_DATALESS / HARD_VETO_FLAGS descendants NEVER reach unlinkat —
+    # descendant audit vetoed the whole unit at plan time; executor RE-CHECKS
+    # flags per entry during walk and aborts the unit on any veto flag found
+    # (flags can change between scan and exec — see L4). No "unlink anyway" path.
     # partial_policy: AbortAll → stop at first anomaly;
     #   KeepRemainder → continue siblings, keep failed branch;
     #   PerUnit → caller re-invokes per subdir
@@ -2037,7 +2103,10 @@ mode stamped on every decision + clean_op + heartbeat
 ## 28. Config reference (`guardian.yaml`)
 
 ```yaml
-# ~/.config/hmcm/guardian.yaml — merge: compiled defaults < repo < user
+# ~/.config/hmcm/guardian.yaml — THE single user policy file (v2.2).
+# Compiled floor is Rust consts (not a file); adapters are a technical
+# registry, not policy. Repo-local guardian.yaml is NOT auto-loaded —
+# only if explicitly allowlisted via `policy.extra_files` below.
 version: 2
 mode: observe                    # observe|canary|enforce|fallback_safe
 
@@ -2049,17 +2118,34 @@ roots:
   - "~/Downloads"                # REPORT_ONLY floor — inventory only
   - "~/Projects"
   - "{tmpdir}"                    # $TMPDIR,/private/tmp,/var/tmp
-  - "~/.cache", "~/.npm", "~/.yarn", "~/.pnpm-store", "~/.bun/install/cache"
-  - "~/.cargo/registry", "~/.cargo/git"     # NOT ~/.cargo/bin, NOT ~/.rustup
+  - "~/.cache"
+  - "~/.npm"
+  - "~/.yarn"
+  - "~/.pnpm-store"
+  - "~/.bun/install/cache"
+  - "~/.cargo/registry"
+  - "~/.cargo/git"                # NOT ~/.cargo/bin, NOT ~/.rustup
   - "~/.rustup"                   # toolchains → POLICY-SCOPED via rustup only
-  - "~/Library/pnpm", "~/Library/Caches/pnpm", "~/Library/Caches/Yarn"
-  - "~/Library/Android", "~/.android", "~/.gradle/caches", "~/.gradle/wrapper"
-  - "~/.ollama", "~/.cache/huggingface", "~/.cache/whisper"
-  - "~/.codex", "~/.gemini", "~/.config/devin",
-  - "~/Library/Application Support/devin", "~/Library/Application Support/Claude"
+  - "~/Library/pnpm"
+  - "~/Library/Caches/pnpm"
+  - "~/Library/Caches/Yarn"
+  - "~/Library/Android"
+  - "~/.android"
+  - "~/.gradle/caches"
+  - "~/.gradle/wrapper"
+  - "~/.ollama"
+  - "~/.cache/huggingface"
+  - "~/.cache/whisper"
+  - "~/.codex"
+  - "~/.gemini"
+  - "~/.config/devin"
+  - "~/Library/Application Support/devin"
+  - "~/Library/Application Support/Claude"
   - "~/.docker"                   # report_only class
 exclude_roots:
-  - "~/Library/Mail"; "~/Library/Messages"; "~/Library/Safari"
+  - "~/Library/Mail"
+  - "~/Library/Messages"
+  - "~/Library/Safari"
   - "~/Library/Application Support/com.apple.TCC"
   - "{quarantine_root}"          # auto-added
 
@@ -2095,10 +2181,10 @@ scan:
 classify:
   min_idle_days_default: 14
   fs_idle_days: 7
+  descendant_audit_max_entries: 50000   # v2.2: audit budget — over → UNCERTAIN
   location_priors: { ... }        # ranking only — NEVER creates SAFE
-  suspensions:
-    regret_window_secs: 1800
-    cp_upper_alpha: 0.05
+  # v2.2: regret calibration keys REMOVED from here — single source is
+  # `regret:` block below (Beta posterior, §23.9/§48). No parallel mechanism.
 
 worktrees:
   idle_threshold_days: 14
@@ -2130,6 +2216,9 @@ quarantine:
   retention_days: 7
   min_purge_interval_secs: 600
   max_bytes_per_cycle_gb: 50
+  max_total_bytes_per_volume_gb: 100    # v2.2 capacity gate (§8.3 rule 0)
+  max_total_pct_of_volume: 20
+  suspend_on_critical_pressure: true    # quarantine defers under red/critical
   restore_collision: suffix           # suffix|fail — never replace
   journal_fsync: true                 # always F_FULLFSYNC — not configurable
 
@@ -2161,9 +2250,15 @@ review:
   prompts: { forensic: "...", risk: "..." }   # <=32KB each
 
 regret:
-  watch_window_secs: 1800
+  # v2.2: single calibration mechanism — Beta(1,1) posterior per cell,
+  # suspend iff P(rate>alpha|data)>0.95 AND n>=10; manual re-enable only.
+  watch_window_secs: 1800        # post-op watch; events then fold into 30d cell stats
+  window_days: 30
+  min_samples: 10
+  suspend_confidence: 0.95
   alpha_definite: 0.02
   alpha_other: 0.005
+  re_enable: manual              # no auto-unsuspend
 
 modes:
   min_shadow_days: 7
@@ -2350,13 +2445,18 @@ Validation at load: unknown fields warn; `deterministic=true` requires `class=re
 - [ ] doctor v1
 - **Accept**: `hmcm scan` real machine → candidates+verdicts+coverage; ZERO mutations; 7d soak, ledger complete, RSS<1GB.
 
-### Phase 2 — Deterministic SAFE cleanup (wk 6-9)
+### Phase 2 — Deterministic SAFE cleanup, NARROW (wk 6-9)
 - [ ] exec: DeleteTree/DeleteEmptyDirs/TruncateLog fd-relative + L4 revalidation
-- [ ] journal txn + durable writes + recovery
+- [ ] journal txn + durable writes (STRICT dir-fsync) + per-op recovery (§52.1)
 - [ ] verify (signed deltas, confounded flags) + rate limits + breaker
-- [ ] plan/approve IPC + CLI wiring
-- [ ] launchd install/status
-- **Accept**: synthetic-tree e2e; crash-injection at phase boundaries; canary on real caches (npm/pip/brew downloads) 7d, regret=0.
+- [ ] plan/approve IPC + CLI wiring; launchd install/status
+- [ ] **v1 SAFE scope = OS/tmp dirs + tool-native prune caches ONLY** —
+      NO target//node_modules auto-delete (needs descendant audit v1.5)
+- **Accept**: synthetic-tree e2e; crash-injection at EVERY phase boundary;
+  canary = separate opt-in rollout on real caches (npm/pip caches only);
+  minimum op count ≥50 verified ops; restore roundtrip tested; post-op
+  verification confirms reclaim; regret=0 is NECESSARY not SUFFICIENT —
+  also require zero `unknown`/`partial` op outcomes unexplained.
 
 ### Phase 3 — Quarantine & recovery (wk 10-12)
 - [ ] quarantine txn (§23.6) + check_in_quarantine + restore + purge chain
@@ -2773,7 +2873,7 @@ Self-shutdown path: IPC `shutdown` → drain (finish current op ≤30s) → `lau
     {"id":"platform","ok":true,"detail":"macOS 15.1 arm64"},
     {"id":"fd_ops","ok":true,"detail":"openat/unlinkat/getattrlistbulk available; O_NOFOLLOW_ANY=ok; O_RESOLVE_BENEATH=unsupported(graceful)"},
     {"id":"fsync","ok":true,"detail":"F_FULLFSYNC ok on data volume"},
-    {"id":"sqlite","ok":true,"detail":"journal_mode=wal synchronous=FULL fullfsync=ON"},
+    {"id":"sqlite","ok":true,"detail":"journal_mode=wal synchronous=NORMAL fullfsync=ON (index-only; JSONL is authority)"},
     {"id":"socket","ok":true,"detail":"0700 dir, 0600 sock, getpeereid ok"},
     {"id":"flock","ok":true,"detail":"daemon.lock held by pid N"},
     {"id":"tcc","ok":true,"warnings":["Documents: authorized","Downloads: not-determined"]},
@@ -3106,9 +3206,9 @@ Single-writer rule: only exec-worker mutates; only store-worker writes DB. Scan/
               │     └──────────────┘
               │ failure at any exec step
               ▼
-        ┌───────────┐   git worktree unlock + state restore → ABORTED
-        │  ABORTED  │   (never leaves locked/half-removed state)
-        └───────────┘
+        ┌───────────┐   unlock ONLY if journal proves hmcm created the lock
+        │  ABORTED  │   (never a user's/pre-existing lock); never leaves
+        └───────────┘   locked/half-removed state → restore or report
 
 Terminal non-clean states: UNKNOWN (evidence conflict) → preserve + alert.
 Worktrees NEVER enter generic QuarantineMove path (v2 §10).
@@ -3206,3 +3306,29 @@ Rule: any op ending `unknown`/`partial`/`unrecorded` → exec-worker HALTS new d
 - `git worktree remove` refusal behavior on locked/dirty/submodule worktrees (confirm no --force path exists that we want).
 - FSEvents resume-from-event-id across daemon restart (verify no gap).
 - proc_pidinfo coverage measurement on real multi-user-ish system.
+
+## 53. v2.2 Consistency Pass — index
+
+*(Third external review. Rule applied: fix contradictions AT the contradicting
+section, not only in a corrections appendix — one rule, one place.)*
+
+| # | Issue | Fix | Location |
+|---|---|---|---|
+| P0.1 | `unlink normally` for SF_DATALESS still in §24.4 | Removed — veto flags re-checked per entry in executor walk; unit aborts | §24.4 |
+| P0.2 | Flag lists diverged across sections | `HARD_VETO_FLAGS` single const in hmcm-core; H7/L4/quarantine/audit all reference it | §21.1, H7, §24.3, §23.4 |
+| P0.3 | `RENAME_EXCL?`/`rename(2)` fallback ambiguous | Atomic no-replace ONLY via `renameatx_np(RENAME_EXCL|RENAME_NOFOLLOW_ANY)` on pinned parent dirfds; collision→abort; no rename(2) | §8.1, §23.6 |
+| P0.4 | DeleteTree "pragmatic" dir-fsync option | STRICT ONLY — every changed dirfd fullfsynced, recorded in journal; failure→abort pre-COMMIT | §12.3 |
+| P0.5 | target//node_modules too easy | Descendant audit = required pipeline stage (`audit_tree`); v1 SAFE narrowed to tmp dirs + tool-native prunes; artifact dirs UNCERTAIN until v1.5 | §23.3, Phase 2 |
+| P0.6 | qroot group-writable accepted | owner==euid AND 0700 required; parent checks; per-txn re-verify; dirfd-created subdirs | §8.2, §23.4 |
+| P1.1 | Worktree two-sided quarantine unsafe/incomplete | **Deferred entirely** — §10.2 marked design-note-only; v1 = inventory+classify+report | §10.2, §17 |
+| P1.2 | ABORTED could unlock user's git lock | Unlock only if journal proves hmcm created it; v1 remove path doesn't git-lock | §10.2, §51.2 |
+| P1.3 | 60s process-scan window overstated | `no_process_observed` ≠ `concurrent_use_excluded`; native-tool semantics or tolerant class required; polling can't close gap | §24.3 |
+| P1.4 | YAML list syntax + merge comment wrong | Fixed to one-item-per-line; single-source comment; repo policy not auto-loaded | §28 |
+| P1.5 | Old regret config keys leftover | Removed `cp_upper_alpha`/`regret_window_secs` from classify; single `regret:` block | §28 |
+| P1.6 | SQLite NORMAL vs doctor FULL | Unified: NORMAL (index-only, JSONL authority); doctor updated | §12.2, §41 |
+| 4.1 | SAFE gate implicit | Five explicit conditions: identity/regeneration/tree_integrity/execution_safety/policy_permission | §23.4 |
+| 4.2 | Quarantine could fill volume | Capacity gates: max_total_bytes/volume, pct cap, suspend on critical pressure, quarantined≠reclaimed bytes | §8.3, §28 |
+| 4.3 | GitWorktreePrune racy | REPORT_ONLY in v1 — no auto-prune | §24.2, §10.x |
+| 4.4 | v1 too broad | Phase 2 narrowed; acceptance requires ≥50 ops + restore + zero unexplained partial | Phase 2 |
+
+**v1 destructive scope after v2.2**: DeleteTree/DeleteEmptyDirs/TruncateLog on OS/tmp + tool-native AUTO-SAFE prunes (§11) + QuarantineMove for move-safe UNCERTAIN. Everything else: report-only.
