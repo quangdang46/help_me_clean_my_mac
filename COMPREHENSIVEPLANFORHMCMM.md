@@ -52,7 +52,7 @@
 13. `f_bavail` ≠ `f_bfree`; neither includes purgeable; APFS volumes in a container share one free pool → forecast per-container (§7.1).
 14. `st_blocks` overcounts APFS clones → reclaimable uses `ATTR_CMNEXT_PRIVATESIZE` where trustworthy, allocated-bytes as upper bound (§7.3).
 15. `/tmp`,`/var`,`/etc` are symlinks, NOT firmlinks; real firmlinks per `/usr/share/firmlinks`; `st_dev` unreliable across APFS volume groups → identity via mount/UUID (§15).
-16. `fsync` on macOS ≠ `F_FULLFSYNC`; Rust `sync_all()` already maps to F_FULLFSYNC but has no ENOTSUP fallback → durability helper with degraded marking (§12).
+16. `fsync` ≠ `F_FULLFSYNC` on macOS. Rust `File::sync_all()` calls `fsync()` — **it does NOT issue `fcntl(F_FULLFSYNC)`**. v2.1: dedicated `fullfsync(fd)` helper via `fcntl`; journal INTENT/COMMIT and quarantine txn **require** it (abort op on ENOTSUP); degraded `fsync()` fallback permitted ONLY for non-authoritative telemetry records, never for journal/txn records (§12).
 17. `KeepAlive={SuccessfulExit:false}` does NOT mean always-run → corrected plist (§13.4).
 18. `UNUserNotificationCenter` impossible from non-bundled CLI → os_log + osascript + optional terminal-notifier (§13.5).
 19. Dataless files (`SF_DATALESS`): walker must detect via getattrlist/stat flags; reading materializes → skip reads, count ~0 reclaimable (§7.3).
@@ -90,7 +90,7 @@ An artifact class is SAFE-eligible **only if** its adapter declares `class = "re
 | H2 | Not floor-protected (post-canonicalization glob match) |
 | H3 | No active lease on path or ancestor |
 | H4 | Process evidence: no same-uid process with cwd/exe/mmap/vnode inside (coverage permitting) |
-| H5 | No FSEvents activity in subtree within `fs_idle_days` |
+| H5 | No FSEvents activity in subtree within `fs_idle_days` AND `coverage.root_windows[root].observed_days >= fs_idle_days` with `gap_detected==false` (v2.1: fresh install has NO retroactive history — a 2h-old daemon cannot claim 7d idle) |
 | H6 | Git state clean where applicable (no `.git` internals touched; worktrees → separate path) |
 | H7 | `st_flags` clean: not `SF_DATALESS`, not `SF_IMMUTABLE`/`UF_IMMUTABLE`, not `SF_APPEND` |
 | H8 | Coverage sufficient: `pids_denied == 0` for scanned scope OR class explicitly tolerant |
@@ -317,7 +317,7 @@ cross-volume boundary: compare volume_id per subtree, not st_dev
 
 Order (first match wins):
 1. Floor globs on canonical path → PROTECTED.
-2. `fs_flags` hard-vetoes: `SF_DATALESS`→REPORT_ONLY(dataless), `SF_IMMUTABLE|UF_IMMUTABLE|SF_APPEND`→PROTECTED, `SF_FIRMLINK`→resolve-alias-then-recheck.
+2. `fs_flags` hard-vetoes: `SF_DATALESS`→REPORT_ONLY(dataless), `SF_NOUNLINK|SF_IMMUTABLE|SF_APPEND|UF_IMMUTABLE|UF_APPEND`→PROTECTED(v2.1: SF_NOUNLINK added — blocks unlink/rename), `SF_FIRMLINK`→resolve-alias-then-recheck. **Descendant rule (v2.1): any entry inside a candidate tree carrying a veto flag downgrades the ENTIRE tree — trees are deleted whole or not at all.**
 3. Adapter rules: `name + required_markers(sibling/parent ≤3 up) + platform + class + deterministic flag`.
 4. Builtin patterns → category + certainty hint.
 5. Agent-harness dirs (`~/.claude`, `~/.codex`, `~/.config/devin`, `~/.devin`, `~/Library/Application Support/devin`) → protected subtrees per adapter; UNKNOWN elsewhere.
@@ -350,7 +350,26 @@ fn decide(cand, ctx) -> Verdict:
     else → UNKNOWN
 ```
 
-`quarantine_move_safe(path)` pre-check: `statfs(src).f_fstypename=="apfs"` (or capable fs), src+dest same `f_fsid`/mount, quarantine root writable, path depth/length OK, no `SF_DATALESS`/`SF_IMMUTABLE`, estimated bytes ≤ `max_bytes_per_cycle`.
+`quarantine_move_safe(path)` pre-check — **v2.1 split into two predicates; BOTH required**:
+
+```
+filesystem_move_capable(path):        # can rename() succeed safely at FS level?
+  statfs(src) fstypename in {apfs,...capable}; src & resolved-qroot same volume
+  (VolumeKey equality, NOT mount path); qroot writable+owned by euid; depth/len OK;
+  no SF_DATALESS/SF_NOUNLINK/SF_IMMUTABLE/SF_APPEND/UF_* on entry;
+  estimated bytes ≤ max_bytes_per_cycle; rename probe on sibling tmp OK
+
+operationally_move_safe(path, coverage):   # will moving break a running app?
+  coverage.clean_for_safe() == true        # pids_denied==0, no fsevents drops,
+                                           # fd+region sweeps completed
+  no lease (any state≠expired) on path or ancestor
+  no process cwd/fd/rooted inside path (fd index dev+ino match, not path string)
+  artifact class ∈ move_tolerant set (caches, tmp — NOT databases, agent state,
+    anything with absolute-path references like .claude projects/, worktrees)
+  path not referenced by any approved/pending plan item
+```
+
+`quarantine_move_safe = filesystem_move_capable ∧ operationally_move_safe`. UNCERTAIN candidates failing the operational half → **preserve in place + report** (never moved "just in case").
 
 Vetoes still apply as force-down before tier assignment (L1-L3 scan-time; L4-L5 at exec). `SkipReason` enum retained.
 
@@ -388,7 +407,12 @@ On restart, reconcile journal vs fs (deterministic state machine):
 
 ### 8.2 Layout & identity
 
-- Per-volume quarantine root: `<mount>/.hmcm-quarantine/` (hidden, 0700). Fallback if root unwritable → **skip quarantine** (preserve+report), NOT data-root copy (v1 rule).
+- **Quarantine root (v2.1 redesign)**: NEVER `<mount>/.hmcm-quarantine/` — daemon runs as user; mount roots are typically not user-writable (system volume, external volumes with foreign ownership). Instead `QuarantineRootResolver` per volume:
+  1. Candidates in preference order: `{volume}/Users/*/Library/Application Support/hmcm/quarantine` (boot Data volume), `{volume}/.DocumentRevisions`-style user dirs if present, `{volume}/Users/Shared/hmcm-quarantine` (Shared is world-writable but sticky — verify), a `~/.Trash`-adjacent dir is NOT used (Finder-owned).
+  2. For each candidate: verify `statfs` VolumeKey == target volume, `access(W_OK)` as euid, owner==euid or group-writable, not a symlink, parent not group/world-writable-without-sticky (symlink-plant risk), `rename` probe succeeds (create+rename+delete a `.probe` file).
+  3. Cache resolved root per VolumeKey; re-verify on every quarantine txn (volume can be remounted).
+  4. No valid root → `QuarantineRootUnavailable` → preserve+report. **No data-root fallback copy in v2.**
+  5. Boot-volume note: `~/Library/Application Support/hmcm/quarantine` resolves through firmlinks to the Data volume — same APFS container as user caches, so same-volume rename holds for all `$HOME`-under candidates.
 - Entry path: `<qroot>/<plan-id>/<NNN>-<sanitized-basename>`; plan-id = `YYYYMMDD-<rand6>`; basename sanitized `[A-Za-z0-9._-]`, >100 bytes → hash-suffix; total path <1024.
 - `QuarantineEntry` schema v2 adds: `volume_id`, `fs_fsid`, `src_parent_dev/ino` (for restore verification), `journal_seq`.
 
@@ -440,7 +464,7 @@ Properties:
 - **Ancestor rename can't redirect**: walk is fd-relative; renaming `/a/b` to `/a/b2` mid-walk doesn't change where we delete (we hold the fd). Documented residual: attacker can still swap entries *inside* the pinned tree — bounded by entry cap + post-delete verification + the fact that targets are inside an already-approved root.
 - `AT_REMOVEDIR` on non-empty dir fails `ENOTEMPTY`/`EEXIST` → abort that branch, report, don't force.
 - Entry caps: `max_entries` per op (default 2M), `max_entries_per_dir` (50k), depth ≤64.
-- `SF_DATALESS` entries: unlink normally (frees ~nothing, harmless) — but flag in stats.
+- `SF_DATALESS`/`SF_NOUNLINK`/`SF_IMMUTABLE`/`SF_APPEND`/`UF_IMMUTABLE`/`UF_APPEND` entries: **veto the whole deletion unit** — skip the tree, mark `ContainsProtectedDescendant`, REPORT_ONLY. Deleting a dataless placeholder severs the link to user data (materialization may be remote); deleting an immutable/nounlink entry fails anyway mid-tree leaving partial state. Never unlink "just to be tidy".
 - Honest limit documented: **best-effort, not race-atomic** — same-UID attacker with precise timing can still cause deletion of swapped-in content inside the approved root; mitigations = caps, fingerprint re-checks, post-verify. No macOS API does better (no openat2-pinned delete).
 
 ### 9.2 Deletion-unit policy per class
@@ -498,8 +522,10 @@ Protocol (all verified against git ≥2.30 semantics):
 ```
 1. eligibility: state==StaleCandidate|Reclaimable, NOT locked, NOT bare,
    no populated submodules (move/remove refuse), dual-review approved
-2. git -C <wt> worktree lock --reason "hmcm-quarantine-<ts>"   # survives moves,
-      # prevents prune/gc (default expire 14d anyway, but lock is belt)
+2. git -C <wt> worktree lock --reason "hmcm-quarantine-<ts>"   # v2.1 clarification:
+      # lock here is CORRECT — it only blocks git-side prune/move/remove while we
+      # hold the entry; it does NOT interfere with file-level quarantine rename.
+      # (The REMOVE path must NOT use git lock — see GitWorktreeRemove rules.)
 3. journal INTENT (qintent-worktree: records BOTH paths + fingerprints)
 4. same-volume only: rename A → qroot/<plan>/<seq>-<name>
                    AND copy B → qroot/<plan>/<seq>-admin-<id>/  (admin dir is
@@ -553,7 +579,7 @@ State machine (from v1, retained): Active → SuspectedIdle → StaleCandidate �
 | yarn v1 | `cache clean` | AUTO-SAFE | global cache path only |
 | yarn ≥2 | — | POLICY-SCOPED | `.yarn/cache` may be committed zero-install; only `--mirror` global |
 | bun | `pm cache prune` | AUTO-SAFE | NOT `cache rm` (breaks globalStore symlinks) |
-| brew | `cleanup --prune=all` | AUTO-SAFE | downloads only; never `autoremove` (can drop in-use deps) |
+| brew | `cleanup --prune=all` | **POLICY-SCOPED** (v2.1 downgrade) | brew cleanup also removes OLD VERSIONS of installed formulae + stale locks, not just downloads — needs explicit policy opt-in + no-brew-procs gate; never `autoremove` (can drop in-use deps) |
 | go | `clean -cache -testcache` | POLICY-SCOPED | no active go build/test; `-modcache` stricter (offline builds) — default OFF |
 | cargo | target/ dirs | via DeleteTree per-project | CACHEDIR.TAG + no cargo/rustc procs; `cargo-cache` tool optional v2; NEVER `~/.cargo/bin`, `~/.rustup` |
 | uv | `cache prune` | POLICY-SCOPED | check `link-mode!=symlink` in project configs; prefer prune>clean; no `--force` while uv runs |
@@ -562,7 +588,7 @@ State machine (from v1, retained): Active → SuspectedIdle → StaleCandidate �
 | composer | `clear-cache --gc` | AUTO-SAFE | prefer `--gc`; full clear acceptable |
 | gradle | `~/.gradle/caches`+`wrapper/dists` | POLICY-SCOPED | no daemons/IDE sync; keep properties/init.d/jdks |
 | maven | `~/.m2/repository` | REPORT-ONLY leaning scoped | `mvn install`ed artifacts + private repos lost; age-based subdir pruning only |
-| docker | `builder prune -f`, `image prune -f` (dangling) | AUTO-SAFE | `image prune -a`, `system prune` → POLICY-SCOPED; **`--volumes`/`volume prune` NEVER** |
+| docker | `builder prune -f`, `image prune -f` (dangling) | **POLICY-SCOPED** (v2.1 downgrade) | dangling images may still be useful for offline/build workflows; build cache loss raises rebuild cost — opt-in only; `image prune -a`, `system prune` → POLICY-SCOPED; **`--volumes`/`volume prune` NEVER** |
 | xcode | DerivedData, DeviceSupport-old, CoreSimulator/Caches | AUTO-SAFE w/ gate | no xcodebuild/swift-frontend/indexbuild/Simulator procs; Archives/iOS DeviceSupport-current/Devices NEVER |
 | HF hub | `hf cache rm/prune` | POLICY-SCOPED | CLI only — raw blob deletion breaks snapshot symlinks; NEVER manual |
 | ollama | `ollama rm <model>` | POLICY-SCOPED | explicit list only; orphan-blob audit REPORT-ONLY; raw blobs NEVER |
@@ -577,7 +603,7 @@ Every PruneToolCache op records: tool version detected, exact argv, stdout/stder
 
 ### 12.1 Authority model
 
-- **JSONL journal (`quarantine/journal.jsonl`) + ledger (`ledger/*.jsonl`) = authoritative.** Append-only, one JSON/line, `write_all` + `sync_all()` (=F_FULLFSYNC on Apple; custom fallback marks `durability=degraded` on ENOTSUP volumes).
+- **JSONL journal (`quarantine/journal.jsonl`) + ledger (`ledger/*.jsonl`) = authoritative.** Append-only, one JSON/line, `write_all` + **`fullfsync(fd)`** — a dedicated helper issuing `fcntl(fd, F_FULLFSYNC)` directly (Rust `sync_all()` is plain `fsync()` and is NOT equivalent). Journal INTENT/COMMIT and all quarantine-txn records **require** `fullfsync` success; ENOTSUP/EINVAL on the volume → abort the op, no mutation. Degraded plain-`fsync()` fallback is permitted ONLY for non-authoritative telemetry (pressure samples, heartbeats) and is marked `durability=degraded`.
 - **SQLite = rebuildable index** for queries (candidates, leases, sessions, reviews, plans-mirror). `synchronous=NORMAL` acceptable BECAUSE authority is JSONL; on open run `quick_check`; rebuild from ledger/journal on corruption.
 - Per-record checksum (crc32c) + optional hash chain `prev_hash` for tamper-evidence; torn tail truncated on open.
 
@@ -590,18 +616,24 @@ Every PruneToolCache op records: tool version detected, exact argv, stdout/stder
 ### 12.3 Durable write patterns (verified sequences)
 
 ```
-ledger append:        write_all(line) → sync_all()          # per safety-relevant record
-new segment:          create → write → sync_all → fsync(dir)
+ledger append (authoritative): write_all(line) → fullfsync(fd)   # REQUIRED, no fallback
+ledger append (telemetry):     write_all(line) → sync_all()      # fsync ok; degraded flag if ENOTSUP
+new segment:          create → write → fullfsync(file) → fullfsync(dir)
 atomic JSON (state/plans/config):
-                      tmp=dir/.name.tmp-PID-SEQ → write → sync_all → rename → fsync(dir)
-quarantine txn:       INTENT sync_all → rename → fsync(src_parent)+fsync(dst_parent)
-                      → COMMIT sync_all → sqlite txn
-fd-pinned delete:     INTENT sync_all → unlinkat loop → fsync affected dirs
-                      (strict: every changed dir; pragmatic: top parents) → COMMIT
+                      tmp=dir/.name.tmp-PID-SEQ → write → fullfsync(file)
+                      → rename → fullfsync(dir)
+quarantine txn:       INTENT fullfsync(journal) → rename
+                      → fullfsync(src_parent_dir)+fullfsync(dst_parent_dir)
+                      → COMMIT fullfsync(journal) → sqlite txn
+                      # EVERY step required; any ENOTSUP → abort before mutation
+fd-pinned delete:     INTENT fullfsync(journal) → unlinkat loop
+                      → fullfsync(affected dirs) (strict: every changed dir;
+                        pragmatic: top parents — recorded which policy used)
+                      → COMMIT fullfsync(journal)
 cross-volume:         DOES NOT EXIST in v2
 ```
 
-Directory fsync: open dir `O_RDONLY`, `sync_all()`; ENOTSUP/EINVAL/ENOTTY → fallback plain fsync + `durability=degraded` flag in record.
+`fullfsync(fd)` helper: `fcntl(fd, F_FULLFSYNC)`; returns Err on ENOTSUP/EINVAL/ENOTTY → caller decides abort vs degrade per record class. Directory fsync uses the same helper on a dir fd opened `O_RDONLY` — verify F_FULLFSYNC semantics on dirs during Phase-0 probe (may behave differently than files; probe both).
 
 ### 12.4 Recovery on open
 
@@ -620,7 +652,7 @@ Directory fsync: open dir `O_RDONLY`, `sync_all()`; ENOTSUP/EINVAL/ENOTTY → fa
 
 Single `hmcm` binary. `hmcm daemon` runs the loop; `hmcm <cmd>` talks IPC. Threads: scheduler, pressure-tick (15s), FSEvents→dirty marks, worker pool {scan, classify, review-dispatch, regret-sweep}, **exec-worker (single)**, **store-worker (single)**, lease-sweeper, quarantine-maintainer, ipc-server, self-monitor. All channels bounded; `try_send` overflow → drop low-priority + metric.
 
-### 13.2 IPC (retained NDJSON; auth verified)
+### 13.2 IPC (length-prefixed frames per §25.2 — single canonical spec; auth verified)
 
 `~/Library/Application Support/hmcm/hmcm.sock`, dir 0700, socket 0600. `getpeereid()` on accept → require `euid == getuid()` (and egid match or wheel). No abstract namespace on macOS — path socket only. `LOCAL_PEERPID` recorded for audit. Commands: same 22 as v1 minus nothing; `shutdown` performs drain → `launchctl bootout` self or exit-nonzero per KeepAlive choice.
 
@@ -685,7 +717,10 @@ hook shim (per agent, ~30-line script/binary):
 lease record: {path=canon(cwd or worktree), owner=agent, session_id,
                kind=AgentSession, acquired_at, heartbeat_at, expires_at}
 TTL: default 900s, heartbeat extends (debounced ≥60s per session),
-     max total 24h; sweeper expires → SUSPECTED_IDLE grace (7d) →
+     max total 24h per lease_id — sessions living >24h get lease ROTATION
+     (new lease_id, same session_id, continuity noted in agent_meta;
+     sweeper treats rotation as continuous evidence, never a gap);
+     sweeper expires → SUSPECTED_IDLE grace (7d) →
      STALE_CANDIDATE — never instant delete
 cleanup lock: during CleanOp on P, meta lock:<canon(P)> denies new leases
 daemon-side verification: lease claims cross-checked vs sessions.db /
@@ -862,19 +897,32 @@ pub struct FsMeta {
     pub ctime_ns: i64,
     pub ino: u64,
     pub dev: u64,
+    pub nlink: u32,                 // v2.1: st_nlink — needed to prove no hardlink escapes the cleanup unit
     pub volume_id: VolumeId,
     pub file_id: u64,                 // ATTR_CMNEXT_LINKID or ino fallback
 }
 
 bitflags! {
+    /// Values verified against XNU `sys/stat.h` (v2.1 fix — SF_* were
+    /// previously mis-declared with UF_* values).
+    /// Probe test must assert each bit against SDK headers on target OS.
     pub struct FsFlags: u32 {
-        const SF_DATALESS    = 0x4000_0000;
-        const SF_FIRMLINK    = 0x0080_0000;
-        const SF_IMMUTABLE   = 0x0000_0002;
-        const SF_APPEND      = 0x0000_0004;
+        const UF_NODUMP      = 0x0000_0001;
         const UF_IMMUTABLE   = 0x0000_0002;
-        const UF_HIDDEN      = 0x0000_8000;
         const UF_APPEND      = 0x0000_0004;
+        const UF_OPAQUE      = 0x0000_0008;
+        const UF_COMPRESSED  = 0x0000_0020;
+        const UF_TRACKED     = 0x0000_0040;
+        const UF_DATAVAULT   = 0x0000_0080;
+        const UF_HIDDEN      = 0x0000_8000;
+        const SF_ARCHIVED    = 0x0001_0000;
+        const SF_IMMUTABLE   = 0x0002_0000;   // system-level: even root can't modify w/o clearing
+        const SF_APPEND      = 0x0004_0000;
+        const SF_RESTRICTED  = 0x0008_0000;
+        const SF_NOUNLINK    = 0x0010_0000;   // v2.1: added — blocks unlink/rename of entry
+        const SF_SNAPSHOT    = 0x0020_0000;
+        const SF_FIRMLINK    = 0x0080_0000;
+        const SF_DATALESS    = 0x4000_0000;
     }
 }
 
@@ -882,12 +930,16 @@ bitflags! {
 
 ```rust
 /// Volume identity — NEVER st_dev (shared across APFS volume groups).
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// v2.1: PartialEq/Eq/Hash are HAND-IMPLEMENTED over
+/// (fstypename, mount_uuid, container_id) only — mount location is display-only.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct VolumeKey {
     pub fstypename: String,           // "apfs" | "hfs" | "exfat" | "smbfs" …
-    pub mount_uuid: Option<String>,   // ATTR_VOL_UUID
+    pub mount_uuid: Option<String>,   // ATTR_VOL_UUID — stable identity
     pub container_id: Option<String>, // APFS container reference if known
-    pub mount_point: PathBuf,         // canonical
+    // v2.1: mount_point is display-only metadata — NOT part of identity.
+    // (automount/remount can change the path; uuid is the stable key)
+    pub mount_point_display: Option<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -943,6 +995,22 @@ pub struct Coverage {
     pub network_volumes_skipped: u32,
     pub scan_completed_at: Timestamp,
     pub roots_covered: Vec<PathBuf>,
+    // v2.1: per-root observation windows — fs_idle_days can only be claimed
+    // for roots with CONTINUOUS FSEvents coverage since (now - fs_idle_days)
+    // and no drop flags in that window. Fresh install ⇒ window starts at
+    // install; no retroactive history exists.
+    pub root_windows: Vec<RootWindow>,
+    // budget exhaustion is coverage loss, not silence:
+    pub subtrees_skipped_budget: u32,   // depth/entry/fd caps hit
+    pub subtrees_scan_error: u32,       // EACCES/ENOTDIR walk failures
+}
+pub struct RootWindow {
+    pub root: PathBuf,
+    pub fsevents_since: Timestamp,      // stream start (resume point after restart)
+    pub last_event_id: u64,             // FSEventStreamEventId for resume
+    pub drops_in_window: u32,
+    pub gap_detected: bool,             // event-id jump / MustScanSubDirs
+    pub observed_days: f64,             // min over (now - fsevents_since, gap-free span)
 }
 impl Coverage {
     /// v1 conservative rule: pids_denied>0 || fsevents_dropped
@@ -1064,9 +1132,16 @@ pub enum CleanOp {
         tier_at_scan: Tier,
         evidence_hash: String,
     },
-    // v2+ only (NOT in v1 op set): WorktreeQuarantine, PurgeQuarantineEntry,
-    // QuarantineRestore — restore/purge ops exist in executor but are gated
-    // behind quarantine lifecycle, serialized with same revalidation.
+    // v2.1: restore/purge are FIRST-CLASS ops — SI-1 requires EVERY mutation
+    // (incl. maintenance) go through the dispatcher with revalidation+journal.
+    QuarantineRestore {
+        quarantine_id: String,
+        fingerprint: PathFingerprint,
+    },
+    PurgeQuarantineEntry {
+        quarantine_id: String,
+        fingerprint: PathFingerprint,
+    },
 }
 // Cross-volume copy variant does NOT exist. QuarantineMove = same-volume
 // rename only; quarantine_move_safe() is a precondition, never a fallback.
@@ -1114,10 +1189,18 @@ pub struct QuarantineEntry {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EntryManifest {
+    // v2.1 strengthened: per-entry digest so quarantine drift is detectable,
+    // not just aggregate counts. Cap: if entries > manifest_cap (default 200k)
+    // store aggregate + sampled digest and mark manifest=sampled.
     pub file_count: u64,
+    pub dir_count: u64,
     pub allocated_bytes: u64,
+    pub private_bytes_est: Option<u64>,
     pub newest_mtime_ns: i64,
+    pub oldest_mtime_ns: i64,
     pub root_fingerprint: PathFingerprint,
+    pub entries_merkle: Option<String>, // sha256 over sorted per-entry (ino,size,mtime_ns) hashes
+    pub sampled: bool,                  // true ⇒ drift check is best-effort only
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1165,7 +1248,11 @@ pub enum RegistryKind { DevinSessionsDb, ClaudeSessionsDir, CodexRollouts,
 ├── journal/
 │   └── journal.jsonl      # quarantine transaction journal — AUTHORITATIVE
 ├── ledger/
-│   ├── ledger.0001.jsonl  # append-only, F_FULLFSYNC per record, rotate @64MB×8
+│   ├── ledger.NNNN.jsonl  # append-only segments, fullfsync per authoritative
+│   │                      # record; rotate @64MB; ALL segments retained per
+│   │                      # ledger_retention_days (default 365) then compressed-
+│   │                      # archived — never deleted while referenced ops are
+│   │                      # within quarantine+regret windows (v2.1)
 │   └── ...
 ├── state.json             # atomic-write daemon state
 ├── plans/<plan-id>.json   # 24h TTL
@@ -1176,7 +1263,7 @@ pub enum RegistryKind { DevinSessionsDb, ClaudeSessionsDir, CodexRollouts,
 └── hmcm.sock              # 0600, getpeereid auth
 ```
 
-Quarantine roots: per-volume `<mount>/.hmcm-quarantine/<plan-id>/<NNN>-<name>` (0700). If root unwritable → `QuarantineRootUnavailable` → preserve+report. **No data-root fallback copy in v2.**
+Quarantine roots: resolved per-volume by `QuarantineRootResolver` (§8.2 v2.1 — user-writable location on the SAME volume; never `<mount>/.hmcm-quarantine/`). No valid root → `QuarantineRootUnavailable` → preserve+report. **No data-root fallback copy in v2.**
 
 ### 22.2 SQLite schema (corrected)
 
@@ -1381,10 +1468,13 @@ fn forecast(f, cur, cfg) -> Forecast:
     # consumption rate: median of last 40 deltas (robust to spikes)
     pos = positive deltas of last 40 samples
     rate_bps = pos.is_empty() ? 0 : median(pos) / median_dt
-    # level with hysteresis: escalate after up_ticks, de-esc after down_ticks
+    # level with hysteresis (v2.1: both directions explicit; Unknown never
+    # participates in ordering comparisons):
     candidate = level_from(avail_pct, absolute_floors)
-    if candidate > level_state: level_run+=1 else level_run=0
-    level = if level_run >= cfg.up_ticks { candidate } else { level_state }
+    if candidate == Unknown: keep level_state (statfs failure ≠ pressure signal)
+    elif candidate > level_state: level_run+=1; level = level_run>=up_ticks ? candidate : level_state
+    elif candidate < level_state: level_run+=1; level = level_run>=down_ticks ? candidate : level_state
+    else: level_run=0; level = level_state
     # linear TTE only if rate>0 sustained (>=5 samples):
     tte = if rate_bps > 0 { headroom / rate_bps } else { INF }
     # trigger:
@@ -1438,7 +1528,7 @@ fn classify(entry, ctx) -> ArtifactClassification:
     if floor_glob_match(canon): return Protected(FloorMatch)
     # 2. fs flag hard rules
     if entry.dataless: return ReportOnly(DatalessFile)
-    if fs_flags & (SF_IMMUTABLE|SF_APPEND|UF_IMMUTABLE|UF_APPEND):
+    if fs_flags & (SF_NOUNLINK|SF_IMMUTABLE|SF_APPEND|UF_IMMUTABLE|UF_APPEND):
         return Protected(ImmutableFlag|AppendFlag)
     # 3. adapter rules (most-specific first):
     #    match{names[], markers_required, under[], platforms[], class,
@@ -1453,6 +1543,12 @@ fn classify(entry, ctx) -> ArtifactClassification:
 ```
 
 `deterministic=true` requires adapter-declared name pattern AND required markers (sibling/parent ≤3 levels) AND documented regeneration semantics. Examples: `target/`+`Cargo.toml`+`CACHEDIR.TAG`; `node_modules`+`package.json`; `.venv`+`pyvenv.cfg`; DerivedData path.
+
+**v2.1 marker-strengthening (P0.8):** markers prove the PROJECT exists, not that every byte inside the artifact dir is regenerable. Additional gates for SAFE:
+- `CACHEDIR.TAG` alone is NEVER sufficient (it's just a tag file — user can drop anything in).
+- Parent-located markers classify the artifact dir, but the **descendant audit** must pass: every entry in the tree must match expected provenance (file types/sizes plausible for tool output) OR be itself a recognized artifact; ANY unrecognized user-content file (docs, .env, media, source files not matching tool patterns) → downgrade to UNCERTAIN/REPORT_ONLY for the whole tree.
+- Trees > `descendant_audit_max_entries` (default 50k) without full audit → UNCERTAIN, not SAFE.
+- V1 SAFE allowlist narrowed to: OS/tmp dirs, tool caches with dedicated prune commands, `target/`+`node_modules`-style dirs ONLY when descendant audit is clean AND no process evidence.
 
 ### 23.4 Tier decision (deterministic — SI-13)
 
@@ -1588,9 +1684,14 @@ regret_sweep(60s):
   path recreated && process_using → recreated_in_use → beta_posterior.fail
   !recreated → clean → beta_posterior.success
   recreated idle → unknown (no credit/penalty)
-  if clopper_pearson_upper(category) > alpha(category):
-      suspend category 1h; ledger(regret_event); alert if repeated
-alpha: Definite 0.02 else 0.005; auto-unsuspend after window clean
+  # v2.1 unified rule (supersedes contradictory CP-bound formulas):
+  # cell = (tier × skip_reason-class × artifact_class); Beta(1,1) prior,
+  # posterior Beta(1+regrets, 1+cleans) over trailing 30d window.
+  # suspend cell iff P(true_rate > alpha | data) > 0.95  (i.e. we're 95%
+  # confident regret exceeds tolerance) AND n ≥ min_samples(=10 ops).
+  # zero-regret with tiny n NEVER proves safety — gate is min_samples first.
+  # re-enable: MANUAL only (auto-unsuspend removed — v2.1).
+alpha: Definite 0.02 else 0.005
 ```
 
 ### 23.10 Executor per-op flow
@@ -1633,8 +1734,8 @@ fn execute(op, ctx) -> CleanOpRecord:
 | DeleteEmptyDirs | post-order `unlinkat(AT_REMOVEDIR)` under pinned root fd, depth cap | non-empty (ENOTEMPTY = safe abort) |
 | TruncateLog | `renameatx_np(RENAME_EXCL)` rotate+create or ftruncate keep-tail | delete in-use log |
 | PruneToolCache | fixed argv (§11 table), no-shell, env-scrubbed, timeout 10m, version gate | user args, NEVER-list tools, unknown version |
-| GitWorktreeRemove | `git worktree remove` plain (force only if policy+review say) | `--force` without dual approval, rm -rf |
-| GitWorktreePrune | dry-run list → filter stale → `worktree prune` | while foreign quarantined entries exist for repo |
+| GitWorktreeRemove | `git worktree remove` plain — **NEVER `--force`, NEVER `worktree lock` beforehand** (locked worktree requires double `--force` to remove; we don't want force at all). If git refuses → abort+preserve. Concurrency guard = hmcm-internal meta lock `lock:<canon>` | `--force` (any form), `rm -rf`, git lock before remove |
+| GitWorktreePrune | **v2.1 hardened**: `worktree prune -n` dry-run → prune may ONLY run if dry-run set ⊆ pre-validated stale set (git prune has no per-path args — it removes ALL expired entries; any unexpected entry → skip entirely). Alternative preferred: never auto-prune, REPORT_ONLY | while foreign quarantined entries exist for repo; dry-run mismatch |
 | QuarantineMove | §23.6 transaction | cross-volume, unwritable qroot |
 | QuarantineRestore | check_in_quarantine → collision-suffix → rename back → dir fsyncs | overwrite existing dest |
 | PurgeQuarantineEntry | §23.6 checks + §24.4 under qroot fd | outside qroot, failed checks |
@@ -1739,13 +1840,18 @@ shutdown: drain exec ≤30s → flush ledger → bootout self (KeepAlive=true)
 
 Backpressure: bounded channels (~10k); `try_send` overflow → drop low-priority + `backpressure_events` metric. Scan results carry cycle_id; stale cycles discarded.
 
-### 25.2 IPC protocol — NDJSON over unix socket
+### 25.2 IPC protocol — length-prefixed JSON frames over unix socket (v2.1: unified; supersedes earlier NDJSON draft)
+
+Framing (single canonical spec — §39 examples conform):
 
 ```
-→ {"v":2,"id":"req-7","cmd":"status","args":{}}
-← {"v":2,"id":"req-7","ok":true,"data":{...}}
-← {"v":2,"id":"req-7","ok":false,"error":{"code":"HMCMM-5003","message":"..."}}
+frame   := u32_be length (1..=1_048_576) + UTF-8 JSON payload
+request := {"v":2,"id":"req-7","cmd":"status","args":{...}}
+reply   := {"v":2,"id":"req-7","ok":true,"data":{...}}
+        |  {"v":2,"id":"req-7","ok":false,"error":{"code":"HMCMM-5003","message":"..."}}
 ```
+
+Rules: partial reads loop until length satisfied; partial writes loop; client disconnect mid-request → drop silently; daemon→client async events use `{"v":2,"ev":"...",...}` with no id; backpressure = bounded per-conn queue (64 msgs) then disconnect; version: daemon accepts v∈{1,2}, replies in min(client_v,2); unknown cmd → `HMCMM-4001`.
 
 Auth: socket 0600 in 0700 dir + `getpeereid()` euid==uid check on accept (before reading). `LOCAL_PEERPID` logged. No network listener ever.
 
@@ -1857,7 +1963,7 @@ Per-agent event map:
 | Path | Class |
 |---|---|
 | `~/.claude/projects/**` transcripts | PROTECTED (user-data) |
-| `~/.claude/{debug,file-history,shell-snapshots,paste-cache,statsig,telemetry}` | regenerable, min_idle 7d |
+| `~/.claude/{debug,file-history,shell-snapshots,paste-cache,statsig,telemetry}` | **PROTECTED / REPORT_ONLY** (v2.1 downgrade) — file-history may hold file versions, shell-snapshots/paste-cache may hold commands+clipboard content, debug logs may contain paths/session data. Only subpaths verified disposable-by-schema may be re-classified regenerable later |
 | `~/.claude/sessions/*.json` | ephemeral — report only |
 | `~/.codex/sessions/**` rollouts | PROTECTED |
 | `$CODEX_HOME/worktrees/**` | worktree protocol |
@@ -1870,9 +1976,18 @@ Per-agent event map:
 
 ```
 fn load(path) -> Policy:
-    defaults (compiled) < repo policies/guardian.yaml < ~/.config/hmcm/guardian.yaml
-    serde_yaml strict-ish: deny_unknown_fields=warn; invalid → keep last-good;
-    no last-good → observe-only + alert
+    # v2.1 single-source model:
+    #   compiled floor (Rust const, SI-3) — CANNOT be overridden, not a file
+    #   ONE user-editable file: ~/.config/hmcm/guardian.yaml (default path;
+    #     repo-local policies/guardian.yaml supported ONLY if explicitly
+    #     allowlisted in user config — no implicit two-file precedence)
+    #   adapters/*.toml = technical REGISTRY (what exists + markers + argv
+    #     tables), NOT policy — they propose candidates; guardian.yaml decides
+    #     what's enabled/scoped. Every decision stamps policy_version AND
+    #     adapter_set_version.
+    serde_yaml: unknown keys → WARN via custom Visitor (serde's deny_unknown_fields
+    REJECTS — we want warn+ignore); type errors/missing required → load fails;
+    invalid → keep last-good; no last-good → observe-only + alert
     policy_version = "sha256:" + sha256(canonical_yaml)
     stamped on EVERY decision/clean_op/heartbeat record
 ```
@@ -2207,8 +2322,8 @@ class = "report_only"          # VM disk image — never delete/truncate
 tool = "docker"
 min_version = "23.0"
 commands = [
-  { args = ["docker","builder","prune","-f"], cls = "auto_safe" },
-  { args = ["docker","image","prune","-f"],     cls = "auto_safe" },
+  { args = ["docker","builder","prune","-f"], cls = "policy_scoped" },
+  { args = ["docker","image","prune","-f"],     cls = "policy_scoped" },
   { args = ["docker","image","prune","-a","-f"],cls = "policy_scoped" },
   { args = ["docker","system","prune","-f"],   cls = "policy_scoped" },
 ]
@@ -2435,7 +2550,7 @@ No test ever deletes real user files: exec ops tested against FakeFs/overlay or 
 |---|---|---|---|---|
 | T1 | Wrong classification → delete user data | scanner bug/edge case | SI-4 rules, floor, markers, coverage ceiling, canary soak | Low — bounded by canary + regret watch |
 | T2 | Attacker-controlled tree content | poisoned CACHEDIR.TAG/markers | markers need sibling proof; REVIEWER triggers for untrusted roots | Medium — bounded |
-| T3 | Path races (rename/symlink swap) | concurrent process | fd-relative ops, unlinkat, post-op verify, L4 re-sweep | Low-moderate — same-UID race residual documented |
+| T3 | Path races (rename/symlink swap) | concurrent process | fd-relative ops, unlinkat, post-op verify, L4 re-sweep | Low-moderate — same-UID race residual documented. **v2.1 precise limit: fd pins the INODE, not the path — a same-UID process can rename an approved dir OUT of the scanned root before/during delete; ops then act on an inode no longer under the approved path. Mitigation: re-resolve canon path at L4 AND verify (dev,ino)→canon still under root post-open; if moved out → abort. Residual: rename DURING the unlink loop still bounded by caps+post-verify — documented, not eliminated.** |
 | T4 | Journal corruption/loss | crash, disk failure | F_FULLFSYNC, seq+crc32c, torn-tail salvage, reconcile-on-boot | Low |
 | T5 | Unauthorized IPC client | local process | socket 0600+0700 dir, getpeereid uid check | Low |
 | T6 | Daemon runs as root | misconfig | v1 LaunchAgent user-only; root helper explicitly rejected | None v1 |
@@ -2449,7 +2564,7 @@ No test ever deletes real user files: exec ops tested against FakeFs/overlay or 
 | T14 | Journal DB growth attack | pathological files | entry caps, db_gc, ledger_max_bytes degrade | Low |
 | T15 | TOCTOU on review approval | delay between approve & exec | plan expires_at + fingerprint recheck at dispatch | Low |
 | T16 | Purge deletes restored-needed data | user restores post-purge | retention 7d; purge checks .hmcm-protect + open usage | Low |
-| T17 | Privacy leak via reviewer bundle | evidence sent to agent CLI | local-only CLIs (claude/codex run locally); bundle has no file contents — paths+metadata only; opt-out flag | Medium — documented |
+| T17 | Privacy leak via reviewer bundle | evidence sent to agent CLI | **v2.1 corrected: local CLI binary ≠ local-only processing — claude/codex send prompts to cloud model endpoints.** Mitigations: `review.enabled` defaults OFF until user opts in; `review.redact_paths=true` (home→`~`, usernames stripped); bundle contains ONLY fields reviewers need (no transcripts, no file contents — paths+metadata+sizes); `reviewers.allowed_endpoints` documented per CLI; reviewer unavailable → preserve/defer (never blocks SAFE tier) | Medium — user opt-in + redaction |
 | T18 | Hook shim DoS on agent | malformed stdin | shim always exits 0 fast; bounded read; no blocking | Low |
 | T19 | Second instance races ops | user runs CLI while daemon | flock daemon.lock; CLI ops route via IPC to daemon only | Low |
 | T20 | FDA/TCC grant loss after rebuild | codesign change | documented; doctor checks; degrade to UNCERTAIN | Low |
@@ -2583,37 +2698,37 @@ Each record: crc32c over canonical bytes; header `{magic,len,seq}`; torn tail tr
 
 ## 39. IPC protocol examples
 
-Framing: 4-byte BE length + JSON. Max msg 1MB. First byte of payload = version (1).
+Framing: **4-byte big-endian length + UTF-8 JSON** (canonical spec §25.2). Max frame 1MB. Payload `"v":2`, request `id` echoed in reply. (Earlier v:1 draft superseded — v2.1.)
 
 ```json
-→ {"v":1,"cmd":"status"}
-← {"v":1,"ok":true,"daemon":{"pid":1234,"uptime_secs":3600,"mode":"enforce",
+→ {"v":2,"cmd":"status"}
+← {"v":2,"ok":true,"daemon":{"pid":1234,"uptime_secs":3600,"mode":"enforce",
    "pressure":"green","version":"0.1.0","policy_version":"sha256:.."},
    "socket":"...","ledger":{"ops_24h":12,"reclaimed_24h":3.2e9,"errors_24h":0}}
 
-→ {"v":1,"cmd":"scan_now","roots":["~/Library/Caches"],"force":false}
-← {"v":1,"ok":true,"scan_id":"sc_...","est_seconds":45}
+→ {"v":2,"cmd":"scan_now","roots":["~/Library/Caches"],"force":false}
+← {"v":2,"ok":true,"scan_id":"sc_...","est_seconds":45}
 
-→ {"v":1,"cmd":"plan","kind_hint":"delete_tree","path":"~/Library/Caches/x"}
-← {"v":1,"ok":true,"op_id":"op_...","tier":"SAFE","est_bytes":1.2e9,
+→ {"v":2,"cmd":"plan","kind_hint":"delete_tree","path":"~/Library/Caches/x"}
+← {"v":2,"ok":true,"op_id":"op_...","tier":"SAFE","est_bytes":1.2e9,
    "expires_at":"...","requires_approval":false}
 
-→ {"v":1,"cmd":"approve","op_id":"op_...","reviewer":"user","ttl_secs":3600}
-← {"v":1,"ok":true,"state":"approved"}
+→ {"v":2,"cmd":"approve","op_id":"op_...","reviewer":"user","ttl_secs":3600}
+← {"v":2,"ok":true,"state":"approved"}
 
-→ {"v":1,"cmd":"reject","op_id":"op_...","reason":"..."}
-→ {"v":1,"cmd":"list","filter":{"tier":"UNCERTAIN","state":"planned"},"limit":50}
-→ {"v":1,"cmd":"show","op_id":"op_..."}     → full evidence_json
-→ {"v":1,"cmd":"restore","op_id":"op_..."}  → quarantine restore path
-→ {"v":1,"cmd":"pause","scope":"exec|scan|all","secs":3600}
-→ {"v":1,"cmd":"resume","scope":"all"}
-→ {"v":1,"cmd":"mode","set":"canary"}      → manual transition w/ guards
-→ {"v":1,"cmd":"doctor","deep":true}
-→ {"v":1,"cmd":"replay","op_id":"op_..."}   → re-run decision on recorded evidence
-→ {"v":1,"cmd":"leases","session_id":"..."} → lease list/inspect
-→ {"v":1,"cmd":"journal_tail","n":50}
-→ {"v":1,"cmd":"config_get","key":"quarantine.retention_days"}
-→ {"v":1,"cmd":"shutdown"}                  → graceful drain + bootout
+→ {"v":2,"cmd":"reject","op_id":"op_...","reason":"..."}
+→ {"v":2,"cmd":"list","filter":{"tier":"UNCERTAIN","state":"planned"},"limit":50}
+→ {"v":2,"cmd":"show","op_id":"op_..."}     → full evidence_json
+→ {"v":2,"cmd":"restore","op_id":"op_..."}  → quarantine restore path
+→ {"v":2,"cmd":"pause","scope":"exec|scan|all","secs":3600}
+→ {"v":2,"cmd":"resume","scope":"all"}
+→ {"v":2,"cmd":"mode","set":"canary"}      → manual transition w/ guards
+→ {"v":2,"cmd":"doctor","deep":true}
+→ {"v":2,"cmd":"replay","op_id":"op_..."}   → re-run decision on recorded evidence
+→ {"v":2,"cmd":"leases","session_id":"..."} → lease list/inspect
+→ {"v":2,"cmd":"journal_tail","n":50}
+→ {"v":2,"cmd":"config_get","key":"quarantine.retention_days"}
+→ {"v":2,"cmd":"shutdown"}                  → graceful drain + bootout
 ```
 
 Errors: `{"ok":false,"error":{"code":"E_MODE","msg":"...","hint":"..."}}` — codes: E_AUTH,E_BUSY,E_MODE,E_NOTFOUND,E_STALE,E_JOURNAL,E_FLOOR,E_CAP,E_ARG.
@@ -2623,9 +2738,9 @@ Auth: accept → `getpeereid` → uid==getuid() else close. No token needed (sam
 ## 40. launchd integration (exact)
 
 ```xml
-<!-- ~/Library/LaunchAgents/com.hmcm.daemon.plist -->
+<!-- ~/Library/LaunchAgents/ai.hmcm.daemon.plist -->
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.hmcm.daemon</string>
+  <key>Label</key><string>ai.hmcm.daemon</string>
   <key>ProgramArguments</key>
   <array><string>/Users/USER/.local/bin/hmcm</string><string>daemon</string></array>
   <key>RunAtLoad</key><true/>
@@ -2635,17 +2750,20 @@ Auth: accept → `getpeereid` → uid==getuid() else close. No token needed (sam
   <key>Nice</key><integer>10</integer>
   <key>LowPriorityIO</key><true/>
   <key>ProcessType</key><string>Background</string>
-  <key>StandardOutPath</key><string>~/Library/Logs/hmcm/stdout.log</string>
-  <key>StandardErrorPath</key><string>~/Library/Logs/hmcm/stderr.log</string>
+  <!-- v2.1: launchd does NOT expand ~ — installer MUST write absolute paths.
+       /Users/USER below is a template; `hmcm service install` substitutes
+       $HOME at install time. -->
+  <key>StandardOutPath</key><string>/Users/USER/Library/Logs/hmcm/stdout.log</string>
+  <key>StandardErrorPath</key><string>/Users/USER/Library/Logs/hmcm/stderr.log</string>
   <key>EnvironmentVariables</key>
-  <dict><key>HMCM_DATA_ROOT</key><string>~/Library/Application Support/hmcm</string></dict>
+  <dict><key>HMCM_DATA_ROOT</key><string>/Users/USER/Library/Application Support/hmcm</string></dict>
   <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>4096</integer></dict>
 </dict></plist>
 ```
 
-Install: `hmcm service install` → write plist → `launchctl bootstrap gui/$(id -u) plist` → verify `launchctl print gui/$UID/com.hmcm.daemon`. Uninstall: `bootout` → rm plist. Status: parse `launchctl print` state + socket ping.
+Install: `hmcm service install` → write plist → `launchctl bootstrap gui/$(id -u) plist` → verify `launchctl print gui/$UID/ai.hmcm.daemon`. Uninstall: `bootout` → rm plist. Status: parse `launchctl print` state + socket ping.
 
-Self-shutdown path: IPC `shutdown` → drain (finish current op ≤30s) → `launchctl bootout gui/$UID/com.hmcm.daemon` → exit. Plain exit(0) would trigger KeepAlive respawn — bootout is mandatory.
+Self-shutdown path: IPC `shutdown` → drain (finish current op ≤30s) → `launchctl bootout gui/$UID/ai.hmcm.daemon` → exit. Plain exit(0) would trigger KeepAlive respawn — bootout is mandatory.
 
 ## 41. `hmcm doctor` output schema
 
@@ -2721,8 +2839,10 @@ merge-base:  git -C <wt> merge-base HEAD @{u}
 locks:       test -f <admin>/index.lock|MERGE_HEAD|REBASE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG
 worktree list: git -C <repo> worktree list --porcelain -z   (git≥2.36)
 worktree lock:   git -C <repo> worktree lock --reason "hmcm-quarantine" <path>
+                 # ONLY for the v2+ two-sided quarantine-hold (§10); NEVER before remove
 worktree repair: git -C <repo> worktree repair [<path>...]
-worktree remove: git -C <repo> worktree remove --force <path>   (only fully-clean+verified)
+worktree remove: git -C <repo> worktree remove <path>   # NEVER --force; locked→refuses→abort
+                 # concurrency guard = hmcm meta-lock, not git lock (v2.1)
 worktree prune:  git -C <repo> worktree prune -v -n --expire now   (DRY-RUN check before real)
 stash:        git -C <wt> stash list
 remotes:      git -C <repo> remote -v ; git -C <wt> remote get-url origin
@@ -2832,18 +2952,18 @@ Errors: 3 consecutive exec failures → breaker; any journal fault → halt exec
 ## 48. Regret statistics (exact)
 
 ```
-Window W=1800s post-commit. Event sources (union, dedup by op):
-  lease_acquire on canon path | proc open of path | fsevents modify/rename on path
-  | user IPC report_restore | .hmcm-protect creation
-Per (tier, SkipReason-combo, artifact_class) cell:
-  alpha_definite = 0.02  (markers/lock-verified)
-  alpha_other    = 0.005 (inferred)
-  CP upper bound at 95% one-sided.
-Suspend rule: observed_regret_rate > CP_upper_bound(alpha) within rolling window
-  → auto-suspend that cell → report; re-enable manual only.
+Window: trailing 30d per cell (tier × skip_reason-class × artifact_class);
+  events also watched 30min post-op (§23.9) then folded into cell stats.
+Statistic (v2.1 unified — supersedes earlier contradictory CP formulas):
+  Beta(1,1) prior; posterior Beta(1+regrets, 1+cleans).
+  suspend cell iff P(rate > alpha | data) > 0.95  AND  n ≥ 10 ops.
+  P computed via incomplete-beta (or normal approx for large n — document choice).
+  alpha: 0.02 definite-marker cells, 0.005 others.
+  Re-enable: MANUAL only — auto-unsuspend removed (v2.1).
+  Regret stats are a CALIBRATION signal, never a substitute for SI invariants —
+  they can suspend a cell, they can never justify unsafe ops.
 Suspension state: {cell_key, suspended_at, observed_n, observed_regrets,
-                   cp_upper, alpha, evidence_op_ids[]} — ledger table `suspensions`.
-Calibration: weekly recompute; shadow-vs-enforce regret compared; drift → alert.
+                   posterior_params, alpha, evidence_op_ids[]} — ledger `suspensions`.
 ```
 
 ## 49. Test fixture catalog
@@ -2973,10 +3093,13 @@ Single-writer rule: only exec-worker mutates; only store-worker writes DB. Scan/
                     ┌──────────────┐
                     │   PLANNED    │  CleanOp kind=GitWorktreeRemove, fingerprint,
                     └──────┬───────┘   expiry, policy_version stamped
-                           ▼ approved (SAFE: auto per mode; UNCERTAIN: review+user)
+                           ▼ approved (SAFE: auto per mode; UNCERTAIN: advisory
+                             review → quarantine iff move-safe, else preserve;
+                             NO routine human approval step)
                     ┌──────────────┐
-                    │  EXECUTING   │  git worktree lock --reason → revalidate git state
-                    └──────┬───────┘   → git worktree remove (NO --force) → verify
+                    │  EXECUTING   │  hmcm meta-lock → revalidate git state
+                    └──────┬───────┘   → git worktree remove (NEVER --force,
+                                      NEVER git worktree lock) → verify
                            ▼
                     ┌──────────────┐
               ┌────►│   COMMITTED  │   journal COMMIT + ledger + reclaimed verdict
@@ -3015,3 +3138,71 @@ Worktrees NEVER enter generic QuarantineMove path (v2 §10).
  fallback_safe ──(N clean windows; manual OR auto→observe)──► observe
  enforce ──(manual)──► canary|observe     NEVER auto promote past canary→enforce gate
 ```
+
+## 52. v2.1 Corrections — recovery contracts & remaining resolutions
+
+*(Applied per external review. Each item: problem → resolution → where fixed.)*
+
+### 52.1 Per-CleanOp recovery contract (P0.7)
+
+Every op kind has explicit post-crash semantics. `AbortAll` = stop issuing new unlinks; it is NOT rollback — already-deleted entries stay deleted. Ops never claim atomicity they don't have.
+
+| Op | INTENT records | Crash mid-op → recovery action | Terminal states |
+|---|---|---|---|
+| DeleteTree | root fp, entry_count_est, caps | reconcile: tree partially/fully gone → mark `partial`/`committed`; NEVER auto-retry with stale evidence; new scan required for remainder | committed, partial, aborted, unrecorded |
+| DeleteEmptyDirs | root fp, depth cap | idempotent — re-run safe (ENOTEMPTY just skips) | committed, aborted |
+| TruncateLog | path fp, keep_bytes, pre-size | if rotated tmp exists → complete rotation or restore original; if truncated in place → verify size≤keep_bytes else `unknown`+alert | committed, compensated, unknown |
+| PruneToolCache | tool, argv, version | tool may have partially pruned — DO NOT re-run blindly; record `partial`, verify via tool's own state next cycle | committed, partial, unknown |
+| GitWorktreeRemove | repo+wt paths, git state snapshot | git ops are not journaled internally — reconcile via `git worktree list`: entry gone+admin gone→committed; entry gone+admin remains→run `worktree repair`-equivalent reconcile or report `unknown`; admin only→`worktree prune` candidate (REPORT_ONLY) | committed, partial, unknown |
+| QuarantineMove | full §8.1 matrix | src/dst existence determines outcome (§8.1 table) | committed, moved-uncommitted→commit-on-reconcile, aborted, unknown |
+| QuarantineRestore | entry_id, original path, collision policy | same matrix as move (inverse) | committed, aborted, collision-suffixed |
+| PurgeQuarantineEntry | entry_id, manifest hash | entry partially deleted → `partial`; remaining entries still valid quarantine members; NEVER resume with stale manifest — re-verify first | committed, partial, aborted |
+
+Rule: any op ending `unknown`/`partial`/`unrecorded` → exec-worker HALTS new destructive ops on that volume until reconcile completes (§12.4 + review fix "no mutate-before-audit").
+
+### 52.2 Resolutions index (v2.1)
+
+| Review item | Resolution | Location |
+|---|---|---|
+| P0.1 SF_* constants wrong | Fixed to XNU-verified values + SF_NOUNLINK added; probe test asserts bits vs SDK | §21.1 FsFlags |
+| P0.2 sync_all≠F_FULLFSYNC | `fullfsync()` fcntl helper; journal/txn REQUIRE it; degrade only telemetry | §12.1/12.3, corrections #16 |
+| P0.3 quarantine at mount root | QuarantineRootResolver — user-writable same-volume locations only, probe-verified | §8.2 |
+| P0.4 move-safe conflation | Split filesystem_move_capable ∧ operationally_move_safe | §7.3 |
+| P0.5 dataless descendants | Veto flags on ANY descendant downgrade whole tree | §9.1, §7.4 |
+| P0.6 worktree lock/--force | Remove path: no git lock, never --force, meta-lock instead; quarantine-hold lock clarified | §10, §24.2, §43, §51.2 |
+| P0.7 recovery gaps | Per-op recovery contract table | §52.1 |
+| P0.8 markers too weak | CACHEDIR.TAG insufficient; descendant provenance audit; narrowed SAFE allowlist | §23.3 |
+| P1.1 policy sources | Single user guardian.yaml + compiled floor + adapters=registry | §27.1 |
+| P1.2 human approval | Removed from routine path; UNCERTAIN→advisory review→quarantine-or-preserve | §51.2, §3 |
+| P1.3 launchd label/paths | Unified `ai.hmcm.daemon`; absolute paths (no ~) | §40 |
+| P1.4 IPC dual spec | Length-prefixed frames v:2 canonical everywhere | §25.2, §13.2, §39 |
+| P1.5 CleanOp missing variants | QuarantineRestore + PurgeQuarantineEntry added | §21.5 |
+| P1.6 FSEvents 7d claim | RootWindow per-root coverage; fs_idle requires observed_days≥threshold | §21.3, H5 |
+| P1.7 regret formula | Unified Beta-posterior rule, min_samples=10, manual re-enable | §23.9, §48 |
+| P1.8 brew/docker over-broad | brew cleanup + docker prunes → POLICY-SCOPED | §11, §30 |
+| P1.9 agent dirs too broad | ~/.claude debug/file-history/etc → PROTECTED/REPORT_ONLY | §26.5 |
+| P1.10 local≠local-only AI | review.enabled opt-in + redact_paths + endpoint docs | T17, §27 config |
+| st_nlink missing | Added to FsMeta | §21.1 |
+| EntryManifest weak | dir_count, mtime range, private_bytes, merkle digest | §21.6 |
+| fd-budget silent skip | subtrees_skipped_budget/scan_error counted → coverage loss | §21.3 |
+| rename-out-of-root | L4 re-resolve + post-open (dev,ino)→canon check; T3 wording | §24.3, T3 |
+| VolumeKey mountpoint | mount_point → display-only; hand-impl Eq/Hash | §21.2 |
+| PressureLevel::Unknown | excluded from ordering; keeps last level | §23.1 |
+| down_ticks unused | explicit de-escalation hysteresis | §23.1 |
+| lease >24h sessions | lease rotation same session_id | §16.2 |
+| GitWorktreePrune dry-run gap | prune only if dry-run ⊆ validated set; else REPORT_ONLY | §24.2, §43 |
+| ledger retention vs append-only | segment rotation + retention_days + archive, never silent-delete | §22.1 |
+
+### 52.3 Canary vs test distinction (rollout rule)
+
+- **Tests** (CI/local): synthetic trees, FakeFs, tempdirs — never real user data.
+- **Canary** (production rollout): limited-scope ops on REAL caches = separate rollout decision requiring explicit user opt-in (`mode: canary` + `canary.roots` allowlist), NOT a test activity. Phase-2 exit criteria evaluate canary ops separately from test-suite results.
+
+### 52.4 Phase-0 additions (probe checklist v2.1)
+
+- Assert every FsFlags bit against SDK headers on target macOS (compile-time test).
+- `fcntl(F_FULLFSYNC)` on file AND directory fds; measure latency; ENOTSUP behavior per fs type.
+- `QuarantineRootResolver` candidates on real system + external volumes.
+- `git worktree remove` refusal behavior on locked/dirty/submodule worktrees (confirm no --force path exists that we want).
+- FSEvents resume-from-event-id across daemon restart (verify no gap).
+- proc_pidinfo coverage measurement on real multi-user-ish system.
