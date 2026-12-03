@@ -61,7 +61,7 @@ use hmcm_core::traits::{FsEvent, FsOps, Pal, ProcOps, ProcPathRef, VolumeOps};
 use hmcm_core::verdict::ProcRelation as VerdictProcRelation;
 use hmcm_core::volume::Trigger;
 use hmcm_core::{
-    Certainty, CleanOp, Coverage, DeletionUnit, EntryKind, EvidenceBundle, Lease, LeaseKind, Mode,
+    Certainty, CleanOp, Coverage, DeletionUnit, EntryKind, Lease, LeaseKind, Mode,
     PartialPolicy, Plan, PlanItem, PressureLevel, SkippedItem, TccCoverage,
 };
 use hmcm_exec::{
@@ -1687,7 +1687,31 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         }
     }
     all_open_files.truncate(50_000);
-    let mut candidates_out: Vec<(EvidenceBundle, hmcm_core::Verdict, String)> = Vec::new();
+    // sgv: do NOT retain one EvidenceBundle+Verdict per candidate — a
+    // 1.1M-entry root would pin >1GB until post-loop persistence. Ledger
+    // payloads are built inline post-decide and flushed to the store in
+    // bounded chunks (staleness-checked per chunk via Cycles::accept,
+    // which is read-only); evidence JSON goes to a 4096-capped deque
+    // replicating the old s.evidence tail-batch semantics exactly.
+    const PERSIST_CHUNK: usize = 8192;
+    let mut pending_ledger: Vec<(
+        Map<String, Value>,
+        hmcm_store::rows::DecisionRow,
+        Map<String, Value>,
+    )> = Vec::with_capacity(PERSIST_CHUNK);
+    let mut veto_hist: BTreeMap<String, u64> = BTreeMap::new();
+    let mut candidates_total = 0u64;
+    // Evidence-cache simulation: ev_len mirrors s.evidence.len() (prior
+    // cycles included); ev_deque holds the post-last-clear tail batch.
+    let evidence_len0 = ctx
+        .shared
+        .lock()
+        .map(|s| s.evidence.len())
+        .unwrap_or(0);
+    let mut ev_len = evidence_len0;
+    let mut ev_cleared = false;
+    let mut ev_deque: std::collections::VecDeque<(String, Value)> =
+        std::collections::VecDeque::with_capacity(4096);
     let mut skipped: Vec<SkippedItem> = Vec::new();
     let mut plan_items: Vec<PlanItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -1700,7 +1724,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // sweep DID complete this cycle — reporting false would fail SI-6
     // closed on a sweep that actually ran).
     let mut sweep_once: Option<(bool, bool)> = None; // (fd_ok, region_ok)
-    for root in &roots {
+    'roots: for root in &roots {
         let mut wcfg = walk_cfg.clone();
         if sweep_once.is_some() {
             wcfg.collect_proc_refs = false;
@@ -1782,7 +1806,10 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             }
         }
 
-        for cand in &wr.candidates {
+        // sgv: consume candidates by value — each WalkedCandidate's heap
+        // is released as its ledger payloads are built instead of
+        // pinning the whole Vec for the decide phase.
+        for cand in wr.candidates {
             // ---- classify (two-pass when descendant audit needed) -------
             let age_days = cand
                 .walk
@@ -1887,7 +1914,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 .collect();
 
             let bundle = assemble_evidence(EvidenceInputs {
-                walk: cand.walk.clone(),
+                walk: cand.walk,
                 classification: classification.clone(),
                 processes,
                 git: None, // GAP: worktree/git collector not wired (E7 bead)
@@ -1940,14 +1967,17 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             let verdict = decide(&bundle, &ctx_d);
 
             let cid = format!("cand-{}", uuid::Uuid::now_v7().simple());
-            let bundle_json = bundle_to_json(&bundle).unwrap_or(Value::Null);
+            let bundle_json_res = bundle_to_json(&bundle);
+            let bundle_json = bundle_json_res
+                .as_ref()
+                .map(|v| v.clone())
+                .unwrap_or(Value::Null);
             let evidence_hash = sha256_hex(bundle_json.to_string().as_bytes());
             // Fields needed after `bundle` moves into candidates_out.
             let bundle_canon = bundle.canonical.clone();
             let bundle_fp = bundle.fingerprint.clone();
             let bundle_bytes = bundle.allocated_bytes;
 
-            candidates_out.push((bundle, verdict.clone(), cid.clone()));
 
             // Plan item ONLY for safe_eligible candidates with a
             // constructible op (fingerprint required).
@@ -1989,6 +2019,93 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                     detail: verdict.basis.clone(),
                 });
             }
+
+            // ---- sgv: stream ledger persistence ----------------------
+            // Build the three payloads while bundle/verdict are alive,
+            // buffer one chunk, flush staleness-checked. A superseded
+            // cycle can leave <=PERSIST_CHUNK orphaned rows tagged with
+            // its cycle_id (documented delta vs old all-or-nothing).
+            candidates_total += 1;
+            for veto in &verdict.vetoes {
+                *veto_hist.entry(veto.as_str().to_string()).or_insert(0) += 1;
+            }
+            if ev_len >= 4096 {
+                ev_len = 0;
+                ev_cleared = true;
+                ev_deque.clear();
+            }
+            if let Ok(j) = &bundle_json_res {
+                ev_deque.push_back((cid.clone(), j.clone()));
+                ev_len += 1;
+            }
+            let mut cv = to_ledger_candidate(&bundle, &verdict, &cid, "");
+            if let Some(o) = cv.as_object_mut() {
+                o.insert("cycle_id".into(), json!(ctx.cycle_id));
+                o.insert("scan_kind".into(), json!(format!("{:?}", ctx.kind)));
+                o.insert("mode".into(), json!(mode.as_str()));
+                o.insert("policy_version".into(), json!(policy_version));
+            }
+            let cand_map = cv.as_object().cloned().unwrap_or_default();
+            let dec_row = hmcm_store::rows::DecisionRow {
+                ts: collected_at,
+                cycle_id: ctx.cycle_id,
+                candidate_id: cid.clone(),
+                tier: verdict.tier,
+                action: if verdict.safe_eligible {
+                    "plan"
+                } else {
+                    "skip"
+                }
+                .into(),
+                op_kind: None,
+                policy_version: policy_version.clone(),
+                mode: mode.as_str().into(),
+                reason_codes: verdict
+                    .vetoes
+                    .iter()
+                    .map(|v| v.as_str().to_string())
+                    .collect(),
+            };
+            let mut dm = Map::new();
+            dm.insert("candidate_id".into(), json!(cid));
+            dm.insert("cycle_id".into(), json!(ctx.cycle_id));
+            dm.insert("tier".into(), json!(verdict.tier.as_str()));
+            dm.insert(
+                "action".into(),
+                json!(if verdict.safe_eligible {
+                    "plan"
+                } else {
+                    "skip"
+                }),
+            );
+            dm.insert("policy_version".into(), json!(policy_version));
+            dm.insert("mode".into(), json!(mode.as_str()));
+            dm.insert(
+                "reason_codes".into(),
+                json!(verdict
+                    .vetoes
+                    .iter()
+                    .map(|v| v.as_str().to_string())
+                    .collect::<Vec<_>>()),
+            );
+            pending_ledger.push((cand_map, dec_row, dm));
+            if pending_ledger.len() >= PERSIST_CHUNK {
+                // Cycles::accept is &self — read-only staleness probe;
+                // a newer cycle issued mid-scan discards the rest.
+                let current = ctx
+                    .shared
+                    .lock()
+                    .map(|s| s.cycles.accept(ctx.cycle_id))
+                    .unwrap_or(false);
+                if !current {
+                    break 'roots;
+                }
+                for (cm, dr, dm2) in pending_ledger.drain(..) {
+                    let _ = ctx.store.ledger_append("candidate", cm, false);
+                    let _ = ctx.store.upsert_decision(dr);
+                    let _ = ctx.store.ledger_append("decision", dm2, true);
+                }
+            }
         }
     }
 
@@ -2026,69 +2143,13 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         })
     };
 
-    // Persist: candidate ledger records (canonical shape via
-    // to_ledger_candidate), decision rows, plan record.
-    for (bundle, verdict, cid) in &candidates_out {
-        let _ = ctx.store.ledger_append(
-            "candidate",
-            {
-                let mut v = to_ledger_candidate(bundle, verdict, cid, "");
-                if let Some(o) = v.as_object_mut() {
-                    o.insert("cycle_id".into(), json!(ctx.cycle_id));
-                    o.insert("scan_kind".into(), json!(format!("{:?}", ctx.kind)));
-                    o.insert("mode".into(), json!(mode.as_str()));
-                    o.insert("policy_version".into(), json!(policy_version));
-                }
-                v.as_object().cloned().unwrap_or_default()
-            },
-            false,
-        );
-        let _ = ctx.store.upsert_decision(hmcm_store::rows::DecisionRow {
-            ts: collected_at,
-            cycle_id: ctx.cycle_id,
-            candidate_id: cid.clone(),
-            tier: verdict.tier,
-            action: if verdict.safe_eligible {
-                "plan"
-            } else {
-                "skip"
-            }
-            .into(),
-            op_kind: None,
-            policy_version: policy_version.clone(),
-            mode: mode.as_str().into(),
-            reason_codes: verdict
-                .vetoes
-                .iter()
-                .map(|v| v.as_str().to_string())
-                .collect(),
-        });
-        // §22.3 `decision` ledger record — the authoritative verdict
-        // trail the S52.3 soak report counts (sqlite row is rebuildable;
-        // the ledger record is not).
-        let mut dm = Map::new();
-        dm.insert("candidate_id".into(), json!(cid));
-        dm.insert("cycle_id".into(), json!(ctx.cycle_id));
-        dm.insert("tier".into(), json!(verdict.tier.as_str()));
-        dm.insert(
-            "action".into(),
-            json!(if verdict.safe_eligible {
-                "plan"
-            } else {
-                "skip"
-            }),
-        );
-        dm.insert("policy_version".into(), json!(policy_version));
-        dm.insert("mode".into(), json!(mode.as_str()));
-        dm.insert(
-            "reason_codes".into(),
-            json!(verdict
-                .vetoes
-                .iter()
-                .map(|v| v.as_str().to_string())
-                .collect::<Vec<_>>()),
-        );
-        let _ = ctx.store.ledger_append("decision", dm, true);
+    // Persist: flush the remaining ledger chunk (staleness already
+    // verified by the guard above), then the plan record. Candidate /
+    // decision payloads were built inline during the scan (sgv).
+    for (cm, dr, dm2) in pending_ledger.drain(..) {
+        let _ = ctx.store.ledger_append("candidate", cm, false);
+        let _ = ctx.store.upsert_decision(dr);
+        let _ = ctx.store.ledger_append("decision", dm2, true);
     }
     if let Some(p) = &plan {
         let mut m = Map::new();
@@ -2104,13 +2165,13 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // ---- publish results -----------------------------------------------
     let summary = {
         let mut s = ctx.shared.lock().unwrap();
-        for (bundle, _v, cid) in &candidates_out {
-            if s.evidence.len() >= 4096 {
-                s.evidence.clear();
-            }
-            if let Ok(j) = bundle_to_json(bundle) {
-                s.evidence.insert(cid.clone(), j);
-            }
+        // sgv: ev_deque holds the simulated tail batch — apply the
+        // recorded clear-then-insert outcome in one shot.
+        if ev_cleared {
+            s.evidence.clear();
+        }
+        for (cid, j) in ev_deque.drain(..) {
+            s.evidence.insert(cid, j);
         }
         if let Some(p) = &plan {
             s.plans.push_back(p.clone());
@@ -2133,7 +2194,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             "cycle_id": ctx.cycle_id,
             "kind": format!("{:?}", ctx.kind),
             "roots": roots.len(),
-            "candidates": candidates_out.len(),
+            "candidates": candidates_total,
             "proc_refs": proc_seen,
             "plan_items": plan.as_ref().map(|p| p.item_count()).unwrap_or(0),
             "plan_id": plan.as_ref().map(|p| p.plan_id.clone()),
@@ -2168,7 +2229,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     let mut hb = Map::new();
     hb.insert("cycle_id".into(), json!(ctx.cycle_id));
     hb.insert("mode".into(), json!(mode.as_str()));
-    hb.insert("candidates".into(), json!(candidates_out.len()));
+    hb.insert("candidates".into(), json!(candidates_total));
     hb.insert(
         "plan_items".into(),
         json!(plan.as_ref().map(|p| p.item_count()).unwrap_or(0)),
@@ -2187,18 +2248,12 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // candidates/veto_histogram/coverage/wall_ms. This is the coverage
     // evidence the S52.3 Phase-1 soak gate counts (a heartbeat alone
     // proves nothing was scanned).
-    let mut veto_hist: BTreeMap<String, u64> = BTreeMap::new();
-    for (_b, v, _cid) in &candidates_out {
-        for veto in &v.vetoes {
-            *veto_hist.entry(veto.as_str().to_string()).or_insert(0) += 1;
-        }
-    }
     let mut sc = Map::new();
     sc.insert("cycle_id".into(), json!(ctx.cycle_id));
     sc.insert("trigger".into(), json!(format!("{:?}", ctx.kind)));
     sc.insert("roots".into(), json!(roots.len()));
     sc.insert("entries_seen".into(), json!(entries_seen_total));
-    sc.insert("candidates".into(), json!(candidates_out.len()));
+    sc.insert("candidates".into(), json!(candidates_total));
     sc.insert("skipped".into(), json!(skipped.len()));
     sc.insert(
         "veto_histogram".into(),
