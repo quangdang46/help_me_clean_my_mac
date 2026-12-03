@@ -1905,7 +1905,11 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 admitted_roots: roots.clone(),
                 coverage: coverage.clone(),
                 suspended_categories: suspended.clone(),
-                tcc_gated_roots: Vec::new(), // GAP: gated-root list not assembled
+                // Roots the boot TCC probe found denied — the scoped
+                // "under TCC Files&Folders gating" set for the
+                // TccDenied veto (bead 186). Empty + fda=Some(false)
+                // still fail-closes all candidates (unknown scope).
+                tcc_gated_roots: coverage.tcc.folders_denied.clone(),
                 open_files: decision_open_files.clone(),
                 open_files_index: Some(open_files_index.clone()),
                 lease_index: lease_index.clone(),
