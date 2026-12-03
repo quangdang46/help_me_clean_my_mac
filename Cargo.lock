@@ -447,6 +447,7 @@ dependencies = [
  "hmcm-core",
  "hmcm-exec",
  "hmcm-macos",
+ "hmcm-quarantine",
  "hmcm-scan",
  "hmcm-store",
  "hmcm-testkit",
@@ -544,6 +545,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "hmcm-core",
+ "hmcm-macos",
  "hmcm-store",
  "hmcm-testkit",
  "libc",
@@ -565,6 +567,7 @@ dependencies = [
  "crc32c",
  "hex",
  "hmcm-core",
+ "hmcm-testkit",
  "libc",
  "proptest",
  "rusqlite",
@@ -583,6 +586,7 @@ version = "0.1.0"
 dependencies = [
  "hmcm-core",
  "hmcm-store",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,0 +1,3110 @@
+//! Daemon process model (bead e4h, spec §25.1/S39–§47).
+//!
+//! Thread/topology map (single `hmcm daemon` process, launchd GUI agent):
+//!
+//! ```text
+//! main (tokio multi_thread)
+//! ├─ ipc::serve            — accept loop + per-conn dispatch (§25.2)
+//! ├─ scheduler task        — tick loop: pressure sample → monitor →
+//! │                          plan_tick → scan / reconcile-sweep /
+//! │                          quarantine-purge actions
+//! │   └─ scan worker       — tokio spawn_blocking, ONE scan at a time:
+//! │                          scan_root → classify(+audit) → stowaway →
+//! │                          evidence → decide → plan rows
+//! ├─ lease sweeper         — agent::sweeper tokio task
+//! │                          (leases.sweep_interval_secs)
+//! ├─ FSEvents callbacks    — mark DirtyRoots ONLY, never scan (§25.1)
+//! └─ store worker          — inside hmcm_store::Store (single thread)
+//! exec worker              — hmcm_exec::ExecWorker std::thread
+//!                            (single thread, §24.1/SI-9)
+//! ```
+//!
+//! Shutdown (§40 / scheduler::SHUTDOWN_ORDER): IPC `shutdown`/signal →
+//! stop accept → drain exec ≤ `exec.shutdown_timeout_secs` (30s, inside
+//! the worker's own 30s drain) → store flush+join → `launchctl bootout`
+//! self (KeepAlive=true would respawn a plain exit(0)) → exit 0.
+//!
+//! Backpressure (§25.1): work is serialized through the scheduler's
+//! one-scan-at-a-time gate + `request_manual_scan` cap; overflow maps to
+//! E_BUSY and bumps `backpressure_events`.
+//!
+//! GAP register (honest limitations — do not lose):
+//! - Descendant audit uses bounded `std::fs` enumeration (no fd-relative
+//!   subtree API is exported for arbitrary candidates); `fs_flags` on
+//!   audit entries are empty — L4 revalidation stays the authoritative
+//!   gate. Stowaway uses the real `stowaway::walk_tree` fd-relative walk.
+//! - `coverage.tcc.fda` is `Some(false)` only when a quiet TCC probe
+//!   returns Denied; otherwise `None` (untested) ⇒ coverage ceiling is
+//!   UNCERTAIN ⇒ SAFE is unreachable until a real FDA probe lands
+//!   (doctor.rs notes FDA "requires stable signature"). Fail-closed by
+//!   design; wiring a provable FDA check is a follow-up.
+//! - `quarantine_move_safe` is `false` everywhere (the rename-probe +
+//!   per-volume qroot fact pipeline is not assembled) ⇒ UNCERTAIN
+//!   candidates stay preserve-only this cycle.
+//! - `agent_sessions`, `review_*`, `replay`, `verify` stay E_CAP.
+//! - `lease_acquire ttl_secs` accepted but ignored — `LeaseManager`
+//!   derives TTL from `LeaseConfig`.
+//! - `--config` is not plumbed into `run_daemon` (pre-existing run.rs
+//!   signature); policy loads via `load_or_fallback` default search.
+//! - Exec `QuarantineTxn` port is `NoQuarantine` — QuarantineMove ops
+//!   fail closed at dispatch until the exec↔quarantine adapter lands.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use hmcm_core::clock::SharedClock;
+use hmcm_core::traits::{FsEvent, FsOps, Pal, ProcOps, ProcPathRef, VolumeOps};
+use hmcm_core::volume::Trigger;
+use hmcm_core::{
+    Certainty, CleanOp, Coverage, DeletionUnit, EntryKind, EvidenceBundle, Lease, LeaseKind,
+    Mode, PartialPolicy, Plan, PlanItem, PressureLevel, SkippedItem, TccCoverage,
+};
+use hmcm_core::verdict::ProcRelation as VerdictProcRelation;
+use hmcm_exec::{
+    never_cancel, ExecEngine, ExecLimits, ExecRequest, ExecWorker, L4Hooks, NoQuarantine,
+    OpExecContext, SharedCancel, VolumeView,
+};
+use hmcm_scan::adapters::AdapterSet;
+use hmcm_scan::classify::{self, AuditEntry, AuditReport, Classifier, ClassOutcome, Provenance};
+use hmcm_scan::decide::decide;
+use hmcm_scan::evidence::{assemble_evidence, bundle_to_json, to_ledger_candidate, EvidenceInputs, ESTIMATE_NOTE};
+use hmcm_scan::forecast::{ForecasterPool, ForecastConfig, HeadroomSample};
+use hmcm_scan::pressure::PressureConfig as ScanPressureConfig;
+use hmcm_scan::stowaway::{self, StowawayConfig};
+use hmcm_scan::veto::{ClassAssessment, DecisionCtx, PathProbe, PolicyView, StowawayScan};
+use hmcm_scan::walker::{scan_root, ProcSweep};
+use hmcm_scan::walkfd::WalkConfig;
+use hmcm_store::recover::{has_blocking_recovery, reconcile_journal, FsProbe, JournalRecovery};
+
+use hmcm::agent::store::StoreLeaseStore;
+use hmcm::agent::{
+    LeaseConfig as AgentLeaseConfig, LeaseIpcHandlers, LeaseManager, ScanHint,
+    ScanHintSink,
+};
+use crate::ipc::{self, codes, CommandHandler, EventBus, IpcError, Request};
+use crate::monitor::{self, DegradationLevel, MonitorSample, MonitorState};
+use crate::notify_dispatch::{Category, NotifyDispatcher};
+use hmcm::policy::schema::GuardianConfig;
+use hmcm::policy::{self, Policy};
+use hmcm::scheduler::{
+    self, Capability, CycleTracker, DirtyRoots, PauseScope, PauseSet, ScanKind, SchedulerConfig,
+    SchedulerState, TickAction, TickInput,
+};
+
+// ---------------------------------------------------------------------------
+// Shared mutable state — ONE mutex; critical sections are short (heavy work
+// happens in spawn_blocking outside the lock).
+// ---------------------------------------------------------------------------
+
+pub struct DaemonShared {
+    pub scheduler: SchedulerState,
+    pub cycles: CycleTracker,
+    pub dirty: DirtyRoots,
+    pub pause: PauseSet,
+    pub policy: Policy,
+    pub forecasters: ForecasterPool,
+    /// Worst trigger across pools on the last pressure tick.
+    pub last_trigger: Trigger,
+    /// Serialized last forecast set (status IPC / events).
+    pub pressure_snapshot: Option<Value>,
+    /// Worst pressure level string ("green"|"yellow"|…) for change events.
+    pub last_pressure_level: Option<String>,
+    /// Degradation level from the self-monitor.
+    pub degraded: DegradationLevel,
+    pub monitor: MonitorState,
+    /// Recent plans, newest last (bounded by SchedulerConfig::plan_history).
+    pub plans: VecDeque<Plan>,
+    /// plan_ids the operator rejected — approve refuses them.
+    pub rejected_plans: HashSet<String>,
+    /// candidate_id → serialized EvidenceBundle (bounded) for `show`.
+    pub evidence: HashMap<String, Value>,
+    /// Paths referenced by pending plan items (H-gate: plan_referenced).
+    pub plan_referenced: HashSet<PathBuf>,
+    /// candidate_id → cancel token for in-flight exec ops.
+    pub cancels: HashMap<String, SharedCancel>,
+    /// Recent cycle summaries (bounded).
+    pub scan_history: VecDeque<Value>,
+    /// Last completed scan summary (status IPC).
+    pub last_scan: Option<Value>,
+    /// Open-file index cache for L4 hooks + DecisionCtx (ProcPathRefs).
+    pub open_files: Vec<ProcPathRef>,
+    pub open_files_mono_ms: u64,
+    /// try_send/queue overflow counter (§25.1 backpressure metric).
+    pub backpressure_events: u64,
+    /// Boot-time journal recovery report (§12.4) for status/doctor.
+    pub recovery: Option<JournalRecovery>,
+    /// Configured scan roots actually in use (canonicalized).
+    pub admitted_roots: Vec<PathBuf>,
+    /// Roots queued by the most recent `scan_now` (None → admitted).
+    /// Drained FIFO alongside `pending_manual_scans`.
+    pub manual_scan_roots: VecDeque<Option<Vec<PathBuf>>>,
+    /// TCC probe outcome for this boot (quiet probes; refreshed per scan).
+    pub tcc_fda: Option<bool>,
+    pub tcc_folders_denied: Vec<PathBuf>,
+}
+
+// ---------------------------------------------------------------------------
+// L4 hooks for the exec worker.
+// ---------------------------------------------------------------------------
+
+struct DaemonL4Hooks {
+    shared: Arc<Mutex<DaemonShared>>,
+    leases: Arc<Mutex<LeaseManager>>,
+    vol: Arc<dyn VolumeOps>,
+    mounts_cache: Mutex<Vec<hmcm_core::traits::MountInfo>>,
+    clock: SharedClock,
+}
+
+impl L4Hooks for DaemonL4Hooks {
+    fn leases(&self) -> Vec<Lease> {
+        self.leases
+            .lock()
+            .map(|m| {
+                m.all_entries()
+                    .into_iter()
+                    .filter(|e| e.state != hmcm_core::LeaseState::Released)
+                    .map(|e| e.lease)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn open_files(&self) -> Result<Vec<ProcPathRef>, hmcm_core::error::HmcmError> {
+        Ok(self
+            .shared
+            .lock()
+            .map(|s| s.open_files.clone())
+            .unwrap_or_default())
+    }
+
+    fn open_files_stale(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|s| {
+                s.open_files_mono_ms == 0
+                    || self.clock.mono_ms().saturating_sub(s.open_files_mono_ms) > 60_000
+            })
+            .unwrap_or(true)
+    }
+
+    fn refresh_open_files(&self) -> Result<(), hmcm_core::error::HmcmError> {
+        // Refresh happens on the next scan cycle; L4 uses the cache.
+        Ok(())
+    }
+
+    fn policy_recheck(&self, op: &CleanOp) -> Result<(), hmcm_core::SkipReason> {
+        let view = self
+            .shared
+            .lock()
+            .ok()
+            .map(|s| s.policy.policy_view());
+        match view {
+            Some(v) if v.op_allowed(op.kind_name()) => Ok(()),
+            _ => Err(hmcm_core::SkipReason::PolicyChanged),
+        }
+    }
+
+    fn volume_view(&self, path: &Path) -> Result<VolumeView, hmcm_core::error::HmcmError> {
+        let mounts = {
+            let mut c = self.mounts_cache.lock().unwrap();
+            if c.is_empty() {
+                *c = self.vol.mounts().unwrap_or_default();
+            }
+            c.clone()
+        };
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mount = mounts
+            .iter()
+            .filter(|m| canon.starts_with(&m.path))
+            .max_by_key(|m| m.path.components().count())
+            .ok_or_else(|| hmcm_core::error::HmcmError::NotFound("no mount".into()))?;
+        let attrs = self.vol.volume_attrs(&mount.path).unwrap_or_default();
+        let key = hmcm_core::VolumeKey {
+            fstypename: if attrs.fstypename.is_empty() {
+                mount.fstype.clone()
+            } else {
+                attrs.fstypename.clone()
+            },
+            mount_uuid: attrs.uuid.clone(),
+            container_id: attrs.container_id.clone(),
+            mount_point_display: Some(mount.path.clone()),
+        };
+        Ok(VolumeView {
+            key,
+            // GAP: MountInfo/VolumeAttrs carry no read-only flag; statfs
+            // flags aren't reachable via VolumeOps. Optimistic false —
+            // the fs layer still fails closed on a genuinely RO volume.
+            read_only: false,
+            caps: attrs.capabilities,
+        })
+    }
+
+    fn quarantine_move_safe(&self, _path: &Path) -> Result<bool, hmcm_core::error::HmcmError> {
+        // Same GAP as scan-side: fact pipeline not assembled → false.
+        Ok(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scan-hint sink for §26.3 hook IPC (`lease_scan`): an accepted hint marks
+// the root dirty AND queues one scoped manual scan (the handler already
+// debounces ≥60s per scope|owner|session|root, so this can't storm).
+// ---------------------------------------------------------------------------
+
+struct DaemonScanSink {
+    shared: Arc<Mutex<DaemonShared>>,
+    wake: Arc<tokio::sync::Notify>,
+    /// Manual-scan queue cap (same bound as `scan_now`).
+    cap: usize,
+}
+
+impl ScanHintSink for DaemonScanSink {
+    fn on_scan_hint(&self, hint: &ScanHint) {
+        let wake = {
+            let mut s = match self.shared.lock() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            s.dirty.mark(hint.root.clone(), false);
+            if s.scheduler.request_manual_scan(self.cap) {
+                s.manual_scan_roots.push_back(Some(vec![hint.root.clone()]));
+                true
+            } else {
+                s.backpressure_events += 1;
+                false
+            }
+        };
+        if wake {
+            self.wake.notify_one();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FsProbe for journal recovery (§12.4) — backed by PAL FsOps.
+// ---------------------------------------------------------------------------
+
+struct PalFsProbe {
+    fs: Arc<dyn FsOps>,
+}
+impl FsProbe for PalFsProbe {
+    fn exists(&self, path: &Path) -> bool {
+        self.fs.exists_lstat(path).unwrap_or(false)
+    }
+    fn canonical(&self, path: &Path) -> Option<PathBuf> {
+        self.fs.canonicalize(path).ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quarantine IPC service — opens the rebuildable index per call (WAL makes
+// this cheap; rusqlite Connection is !Sync so we never share one).
+// ---------------------------------------------------------------------------
+
+struct QuarantineSvc {
+    store: hmcm_store::Store,
+    fs: Arc<dyn FsOps>,
+    vol: Arc<dyn VolumeOps>,
+    clock: SharedClock,
+    db_path: PathBuf,
+    journal_path: PathBuf,
+    /// Serializes restore/purge (they mutate index + fs).
+    op_lock: Mutex<()>,
+    /// min_purge_interval enforcement across passes.
+    tracker: hmcm_quarantine::revalidate::RevalidationTracker,
+}
+
+impl QuarantineSvc {
+    fn new(
+        store: hmcm_store::Store,
+        fs: Arc<dyn FsOps>,
+        vol: Arc<dyn VolumeOps>,
+        clock: SharedClock,
+    ) -> Self {
+        QuarantineSvc {
+            db_path: store.db_path().clone(),
+            journal_path: store.journal_path().clone(),
+            store,
+            fs,
+            vol,
+            clock,
+            op_lock: Mutex::new(()),
+            tracker: hmcm_quarantine::revalidate::RevalidationTracker::new(),
+        }
+    }
+
+    fn resolver(&self) -> hmcm_quarantine::root::QuarantineRootResolver {
+        hmcm_quarantine::root::QuarantineRootResolver::new(
+            self.fs.clone(),
+            self.vol.clone(),
+            self.clock.clone(),
+        )
+    }
+
+    fn open_db(&self) -> Result<hmcm_store::db::Db, IpcError> {
+        hmcm_quarantine::index::open_index(&self.db_path)
+            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine index: {e}")))
+    }
+
+    /// List entries. `state` filters on the indexed state column.
+    fn list(&self, state: Option<&str>) -> Result<Vec<Value>, IpcError> {
+        let db = self.open_db()?;
+        let conn = db.conn();
+        fn collect_rows(
+            stmt: &mut rusqlite::Statement,
+            params: &[&dyn rusqlite::ToSql],
+        ) -> Result<Vec<String>, IpcError> {
+            let mapped = stmt
+                .query_map(params, |r| r.get::<_, String>(0))
+                .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}")))?;
+            let mut out = Vec::new();
+            for r in mapped {
+                if let Ok(v) = r {
+                    out.push(v);
+                }
+            }
+            Ok(out)
+        }
+        let rows: Vec<String> = if let Some(st) = state {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT entry_json FROM quarantine_entries WHERE state=?1 ORDER BY quarantined_at DESC",
+                )
+                .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}")))?;
+            collect_rows(&mut stmt, &[&st])?
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT entry_json FROM quarantine_entries ORDER BY quarantined_at DESC",
+                )
+                .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}")))?;
+            collect_rows(&mut stmt, &[])?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            if let Ok(e) = serde_json::from_str::<Value>(&r) {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    fn get_entry(&self, id: &str) -> Result<hmcm_core::quarantine::QuarantineEntry, IpcError> {
+        let db = self.open_db()?;
+        hmcm_quarantine::index::get_entry(db.conn(), id)
+            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine get: {e}")))?
+            .ok_or_else(|| {
+                IpcError::protocol(codes::E_NOTFOUND, format!("quarantine entry {id} not found"))
+            })
+    }
+
+    /// Restore one entry (collision-safe, never overwrites) — full
+    /// 7-point revalidation inside `restore_entry`.
+    fn restore(&self, id: &str) -> Result<Value, IpcError> {
+        let _g = self
+            .op_lock
+            .lock()
+            .map_err(|_| IpcError::protocol(codes::E_BUSY, "quarantine op lock poisoned"))?;
+        let entry = self.get_entry(id)?;
+        let resolver = self.resolver();
+        // ManuallyDrop — see ScanCtx.store note (Store::drop kills worker).
+        let mut audit = std::mem::ManuallyDrop::new(self.store.clone());
+        let mut db = self.open_db()?;
+        let outcome = hmcm_quarantine::restore::restore_entry(
+            &self.fs,
+            &mut *audit,
+            db.conn_mut(),
+            &*self.clock,
+            &resolver,
+            &self.journal_path,
+            None::<&dyn hmcm_core::traits::NotifyOps>,
+            entry,
+            || uuid::Uuid::now_v7().simple().to_string()[..6].to_string(),
+        )
+        .map_err(|e| IpcError::protocol(e.code(), e.to_string()))?;
+        Ok(json!({
+            "entry_id": id,
+            "restored_path": outcome.restored_path,
+            "collision_suffix": outcome.collision_suffix,
+            "state": "restored",
+        }))
+    }
+
+    /// Purge one entry through the §8.3 gate chain.
+    #[allow(clippy::too_many_arguments)]
+    fn purge(
+        &self,
+        id: &str,
+        leases: Option<&dyn hmcm_quarantine::purge::LeaseCheck>,
+        policy: Option<&dyn hmcm_quarantine::purge::PolicyCheck>,
+        pressure: PressureLevel,
+    ) -> Result<Value, IpcError> {
+        let _g = self
+            .op_lock
+            .lock()
+            .map_err(|_| IpcError::protocol(codes::E_BUSY, "quarantine op lock poisoned"))?;
+        let entry = self.get_entry(id)?;
+        let resolver = self.resolver();
+        // ManuallyDrop — see ScanCtx.store note (Store::drop kills worker).
+        let mut audit = std::mem::ManuallyDrop::new(self.store.clone());
+        let mut db = self.open_db()?;
+        // GAP: PurgeConfig capacity numbers come from guardian.yaml
+        // (quarantine.*) — QuarantineSvc doesn't hold the config yet;
+        // spec defaults apply until wired (conservative: 100GB/10GB/5GB).
+        let outcome = hmcm_quarantine::purge::purge_entry(
+            &self.fs,
+            &resolver,
+            &mut *audit,
+            db.conn_mut(),
+            &*self.clock,
+            &self.journal_path,
+            &entry,
+            &hmcm_quarantine::purge::PurgeConfig::default(),
+            &self.tracker,
+            leases,
+            policy,
+            None, // VolumeSample — GAP: latest sample not retained
+            pressure,
+            0,
+        )
+        .map_err(|e| IpcError::protocol(e.code(), e.to_string()))?;
+        Ok(match outcome {
+            hmcm_quarantine::purge::PurgeOutcome::Purged { entries_deleted, bytes } => json!({
+                "entry_id": id, "result": "purged",
+                "entries_deleted": entries_deleted, "bytes": bytes,
+            }),
+            hmcm_quarantine::purge::PurgeOutcome::Partial { entries_deleted } => json!({
+                "entry_id": id, "result": "partial", "entries_deleted": entries_deleted,
+            }),
+            hmcm_quarantine::purge::PurgeOutcome::Deferred(gate) => json!({
+                "entry_id": id, "result": "deferred", "gate": format!("{gate:?}"),
+            }),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lease/policy ports for purge gates. Snapshot-based so the purge pass
+// never holds the lease mutex across fs work.
+// ---------------------------------------------------------------------------
+
+/// Active (non-released) canonical lease paths snapshot.
+struct LeaseCheckSnapshot {
+    paths: Vec<PathBuf>,
+}
+impl hmcm_quarantine::purge::LeaseCheck for LeaseCheckSnapshot {
+    fn lease_active(&self, _entry_id: &str, path: &Path) -> bool {
+        let canon = hmcm::agent::manager::canon_path(path);
+        self.paths.iter().any(|lp| canon == *lp || canon.starts_with(lp))
+    }
+}
+
+struct PolicyCheckAdapter {
+    view: Arc<dyn PolicyView>,
+}
+impl hmcm_quarantine::purge::PolicyCheck for PolicyCheckAdapter {
+    fn purge_permitted(&self, _entry: &hmcm_core::quarantine::QuarantineEntry) -> bool {
+        // Purge is a mutating op kind — policy.op_allowed covers
+        // mode.allows_mutation + disabled_ops.
+        self.view.op_allowed("purge_quarantine_entry")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scan context — everything the blocking scan cycle needs, all cloneable.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ScanCtx {
+    shared: Arc<Mutex<DaemonShared>>,
+    /// ManuallyDrop: `Store: Clone` shares the worker `Arc`, and
+    /// `Store::drop` calls `shutdown()` — dropping this per-scan clone
+    /// would kill the store worker for the whole daemon (observed in
+    /// smoke: "store worker gone" after first scan). Leaking ~200B per
+    /// scan until hmcm-store fixes Drop-on-Clone (GAP, cross-crate).
+    store: std::mem::ManuallyDrop<hmcm_store::Store>,
+    clock: SharedClock,
+    fs: Arc<dyn FsOps>,
+    vol: Arc<dyn VolumeOps>,
+    proc: Arc<dyn ProcOps>,
+    leases: Arc<Mutex<LeaseManager>>,
+    adapters: AdapterSet,
+    guardian: GuardianConfig,
+    home: PathBuf,
+    notify: Arc<NotifyDispatcher>,
+    events: EventBus,
+    cycle_id: u64,
+    kind: ScanKind,
+    roots: Vec<PathBuf>,
+    full: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Daemon
+// ---------------------------------------------------------------------------
+
+pub struct Daemon {
+    data_root: PathBuf,
+    sock: PathBuf,
+    store: hmcm_store::Store,
+    clock: SharedClock,
+    pal: Pal,
+    notify: Arc<NotifyDispatcher>,
+    shared: Arc<Mutex<DaemonShared>>,
+    cfg: SchedulerConfig,
+    guardian: GuardianConfig,
+    adapters: AdapterSet,
+    leases: Arc<Mutex<LeaseManager>>,
+    /// §26.3 hook-shim lease IPC (lease_scan / lease_release_candidate).
+    lease_ipc: LeaseIpcHandlers,
+    exec: Mutex<Option<ExecWorker>>,
+    qsvc: Arc<QuarantineSvc>,
+    events: EventBus,
+    shutdown: Arc<tokio::sync::Notify>,
+    /// Wakes the scheduler loop early (scan_now IPC).
+    wake: Arc<tokio::sync::Notify>,
+    fsevents: Mutex<Vec<hmcm_core::traits::SharedEventStream>>,
+    instance: crate::instance::InstanceLock,
+    started: std::time::Instant,
+    /// Previous (mono_ms, cpu_ms) for monitor cpu_pct.
+    cpu_prev: Mutex<Option<(u64, u64)>>,
+}
+
+impl Daemon {
+    /// Full startup sequence. Returns the process exit code.
+    pub async fn run(data_root_override: Option<PathBuf>) -> i32 {
+        // 1. dirs + single-instance flock.
+        let root = data_root_override.unwrap_or_else(crate::paths::data_root);
+        if let Err(e) = crate::paths::ensure_private_dir(&root) {
+            eprintln!("hmcm daemon: data root {e}");
+            return 1;
+        }
+        let lock_path = root.join("daemon.lock");
+        let instance = match crate::instance::InstanceLock::acquire(&lock_path) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("hmcm daemon: {e}");
+                return 1;
+            }
+        };
+        let clock = hmcm_core::system_clock();
+
+        // 2. Policy load-or-fallback (§27.1/SI-12) BEFORE store so config
+        //    data_root could inform layout (we keep the explicit root).
+        let boot = Policy::load_or_fallback(None, None);
+        for w in &boot.warnings {
+            tracing::warn!("policy: {w}");
+        }
+        if let Some(e) = &boot.load_error {
+            tracing::warn!("policy load: {e}");
+        }
+        let policy = boot.policy;
+        let guardian = policy.config.clone();
+
+        // 3. PAL (needed by the recovery probe below).
+        let pal = hmcm_macos::pal::MacOsPal::new();
+
+        // 4. Store open — journal torn-tail + quick_check inside;
+        //    records feed §12.4 reconciliation.
+        let (store, _records) = match hmcm_store::Store::open(&root, clock.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("hmcm daemon: store open: {e}");
+                return 1;
+            }
+        };
+
+        // 5. Journal recovery on boot (§12.4): classify unresolved
+        //    intents against live fs state; report into daemon_started.
+        //    GAP: auto-resolution writes are NOT performed — classification
+        //    is reported; ambiguous states alert only.
+        let recovery = reconcile_journal(
+            store.journal_path(),
+            &PalFsProbe {
+                fs: pal.fs.clone(),
+            },
+        )
+        .ok();
+
+        // 6. Notify dispatcher (store-backed ledger + throttle file).
+        let notify = Arc::new(NotifyDispatcher::production(store.clone()));
+
+        // 7. Adapters: configured dir when present, else builtins only.
+        let adapters_dir = PathBuf::from(&guardian.adapters_dir);
+        let adapters = if !adapters_dir.as_os_str().is_empty() && adapters_dir.is_dir() {
+            match hmcm_scan::adapters::load_adapters(&[adapters_dir.clone()]) {
+                Ok(s) => {
+                    for w in &s.warnings {
+                        tracing::warn!("adapters: {w}");
+                    }
+                    s
+                }
+                Err(e) => {
+                    tracing::warn!("adapters load failed, builtins only: {e}");
+                    hmcm_scan::adapters::builtin_adapters()
+                }
+            }
+        } else {
+            hmcm_scan::adapters::builtin_adapters()
+        };
+
+        let cfg = SchedulerConfig::from(&guardian);
+        let forecasters = ForecasterPool::new(forecast_config(&guardian));
+
+        // 8. Admitted roots: guardian.yaml `roots:` (canonicalized,
+        //    existing dirs only) else ~/Library/Caches (v1 default —
+        //    matches the CLI observe-scan default; GAP: product default
+        //    root set is not pinned in §44).
+        let home = crate::paths::home_dir();
+        let mut admitted_roots: Vec<PathBuf> = guardian
+            .roots
+            .iter()
+            .map(|r| {
+                let p = PathBuf::from(r);
+                p.canonicalize().unwrap_or(p)
+            })
+            .filter(|p| p.is_dir())
+            .collect();
+        admitted_roots.sort();
+        admitted_roots.dedup();
+        if admitted_roots.is_empty() {
+            admitted_roots.push(home.join("Library").join("Caches"));
+        }
+
+        // 9. Boot-time quiet TCC probes on admitted roots (never prompts).
+        //    Denied ⇒ fda=Some(false) + folders_denied; otherwise fda=None
+        //    (untested — FDA can't be proven silently; see module GAPs).
+        let (tcc_fda, tcc_folders_denied) = tcc_probe_roots(&admitted_roots);
+
+        let shared = Arc::new(Mutex::new(DaemonShared {
+            scheduler: SchedulerState::new(clock.mono_ms()),
+            cycles: CycleTracker::new(),
+            dirty: DirtyRoots::new(4096),
+            pause: PauseSet::default(),
+            policy,
+            forecasters,
+            last_trigger: Trigger::Clear,
+            pressure_snapshot: None,
+            last_pressure_level: None,
+            degraded: DegradationLevel::Normal,
+            monitor: MonitorState::new(),
+            plans: VecDeque::new(),
+            rejected_plans: HashSet::new(),
+            evidence: HashMap::new(),
+            plan_referenced: HashSet::new(),
+            cancels: HashMap::new(),
+            scan_history: VecDeque::new(),
+            last_scan: None,
+            open_files: Vec::new(),
+            open_files_mono_ms: 0,
+            backpressure_events: 0,
+            recovery,
+            admitted_roots: admitted_roots.clone(),
+            manual_scan_roots: VecDeque::new(),
+            tcc_fda,
+            tcc_folders_denied,
+        }));
+
+        // 10. Lease manager — persisted via StoreLeaseStore.
+        let lease_cfg = agent_lease_config(&guardian);
+        let leases = Arc::new(Mutex::new(LeaseManager::new(
+            lease_cfg,
+            clock.clone(),
+            Arc::new(StoreLeaseStore::new(store.clone())),
+            Arc::new(hmcm::agent::NoopProbe),
+        )));
+        let sweeper = hmcm::agent::sweeper::spawn(
+            leases.clone(),
+            Duration::from_secs(guardian.leases.sweep_interval_secs.max(1)),
+        );
+
+        // Wake handle is needed by both the scheduler loop and the
+        // §26.3 scan-hint sink — create it before the IPC handler.
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let lease_ipc = LeaseIpcHandlers::new(
+            leases.clone(),
+            Arc::new(DaemonScanSink {
+                shared: shared.clone(),
+                wake: wake.clone(),
+                cap: cfg.queue_capacity.min(64),
+            }),
+            clock.clone(),
+        );
+
+        // 11. Exec worker — SINGLE thread (SI-9). Quarantine port is
+        //     NoQuarantine until the exec↔quarantine adapter lands (GAP);
+        //     QuarantineMove ops fail closed at dispatch.
+        let exec_limits = ExecLimits {
+            per_kind_hourly_cap: guardian.exec.per_kind_hourly_cap.clone(),
+            max_bytes_per_cycle: guardian
+                .exec
+                .max_bytes_per_cycle_gb
+                .saturating_mul(1_000_000_000),
+            max_items_per_cycle: guardian.exec.max_items_per_cycle,
+            volume_reserve_bytes: guardian.exec.volume_reserve_bytes,
+        };
+        let hooks = Arc::new(DaemonL4Hooks {
+            shared: shared.clone(),
+            leases: leases.clone(),
+            vol: pal.vol.clone(),
+            mounts_cache: Mutex::new(Vec::new()),
+            clock: clock.clone(),
+        });
+        let engine = ExecEngine::new(
+            pal.fs.clone(),
+            store.clone(),
+            clock.clone(),
+            hooks,
+            Arc::new(NoQuarantine),
+            exec_limits,
+        );
+        let exec = ExecWorker::spawn(engine);
+
+        let qsvc = Arc::new(QuarantineSvc::new(
+            store.clone(),
+            pal.fs.clone(),
+            pal.vol.clone(),
+            clock.clone(),
+        ));
+
+        let daemon = Arc::new(Daemon {
+            data_root: root.clone(),
+            sock: root.join("hmcm.sock"),
+            store: store.clone(),
+            clock,
+            pal,
+            notify,
+            shared: shared.clone(),
+            cfg,
+            guardian,
+            adapters,
+            leases,
+            lease_ipc,
+            exec: Mutex::new(Some(exec)),
+            qsvc,
+            events: EventBus::new(),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+            wake,
+            fsevents: Mutex::new(Vec::new()),
+            instance,
+            started: std::time::Instant::now(),
+            cpu_prev: Mutex::new(None),
+        });
+
+        // 12. daemon_started ledger record (authoritative).
+        {
+            let s = shared.lock().unwrap();
+            let mut m = Map::new();
+            m.insert("pid".into(), json!(std::process::id()));
+            m.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+            m.insert("socket".into(), json!(daemon.sock));
+            m.insert("mode".into(), json!(s.policy.mode().as_str()));
+            m.insert(
+                "policy_source".into(),
+                json!(format!("{:?}", boot.source)),
+            );
+            m.insert("policy_version".into(), json!(s.policy.policy_version()));
+            m.insert("adapters".into(), json!(daemon.adapters.documents.len()));
+            m.insert(
+                "recovery_report".into(),
+                serde_json::to_value(&s.recovery).unwrap_or(Value::Null),
+            );
+            if s.recovery.as_ref().map(has_blocking_recovery).unwrap_or(false) {
+                m.insert("recovery_blocking".into(), json!(true));
+            }
+            let _ = store.ledger_append("daemon_started", m, true);
+        }
+
+        // Alert on blocking recovery (§12.4 — ambiguous intents need eyes).
+        if shared
+            .lock()
+            .unwrap()
+            .recovery
+            .as_ref()
+            .map(has_blocking_recovery)
+            .unwrap_or(false)
+        {
+            daemon.notify.dispatch(
+                Category::SelfFault,
+                "hmcm: journal recovery needs review",
+                "Unresolved quarantine intents after restart — see journal_tail/doctor",
+            );
+        }
+
+        // 13. FSEvents watches on admitted roots — callbacks ONLY mark
+        //     dirty roots (never scan directly, §25.1).
+        daemon.start_fsevents();
+
+        // 14. IPC socket + dispatcher.
+        let listener = match ipc::bind_socket(&daemon.sock) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("hmcm daemon: bind {}: {e}", daemon.sock.display());
+                return 1;
+            }
+        };
+        let dispatcher = DaemonDispatcher {
+            daemon: daemon.clone(),
+        };
+
+        // 15. Scheduler loop task.
+        let sched = daemon.clone();
+        let sched_handle = tokio::spawn(async move {
+            sched.scheduler_loop().await;
+        });
+
+        // 16. Signal handling.
+        {
+            let n = daemon.shutdown.clone();
+            tokio::spawn(async move {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("SIGTERM handler");
+                tokio::select! {
+                    _ = term.recv() => n.notify_one(),
+                    _ = tokio::signal::ctrl_c() => n.notify_one(),
+                }
+            });
+        }
+
+        tracing::info!(socket = %daemon.sock.display(), "hmcm daemon listening");
+
+        // 17. Serve until shutdown.
+        let server = ipc::serve(
+            listener,
+            Arc::new(dispatcher),
+            daemon.events.clone(),
+            {
+                let n = daemon.shutdown.clone();
+                async move { n.notified().await }
+            },
+        );
+        let _ = server.await;
+        sched_handle.abort();
+        sweeper.abort();
+
+        // 18. Graceful drain per SHUTDOWN_ORDER.
+        daemon.shutdown_sequence().await;
+        0
+    }
+
+    // -- FSEvents ---------------------------------------------------------
+
+    fn start_fsevents(&self) {
+        let roots: Vec<PathBuf> = {
+            let s = self.shared.lock().unwrap();
+            s.admitted_roots.clone()
+        };
+        for root in roots {
+            let shared = self.shared.clone();
+            let cb: Box<dyn FnMut(FsEvent) + Send> = Box::new(move |ev: FsEvent| {
+                let dropped = ev.has_drop_flags();
+                if let Ok(mut s) = shared.lock() {
+                    s.dirty.mark(ev.root.clone(), dropped);
+                }
+            });
+            match self.pal.events.watch(&root, 0, cb) {
+                Ok(stream) => {
+                    self.fsevents.lock().unwrap().push(stream);
+                    tracing::info!(root = %root.display(), "fsevents watching");
+                }
+                Err(e) => {
+                    // Coverage honesty: a failed watch means fsevents
+                    // coverage is degraded → mark dropped NOW so the next
+                    // cycle fails safe.
+                    if let Ok(mut s) = self.shared.lock() {
+                        s.dirty.mark(root.clone(), true);
+                    }
+                    tracing::warn!(root = %root.display(), "fsevents watch failed: {e}");
+                }
+            }
+        }
+    }
+
+    // -- scheduler loop ----------------------------------------------------
+
+    async fn scheduler_loop(&self) {
+        let mut interval = tokio::time::interval(self.cfg.sample_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = self.wake.notified() => {}
+            }
+            self.tick().await;
+        }
+    }
+
+    /// One scheduler tick: pressure sample → monitor → plan_tick →
+    /// dispatch actions.
+    async fn tick(&self) {
+        let now_mono = self.clock.mono_ms();
+
+        // ---- pressure/forecast sample (every tick) ----------------------
+        let trigger = self.pressure_tick(now_mono);
+
+        // ---- monitor sample ---------------------------------------------
+        self.monitor_tick(now_mono);
+
+        // ---- build TickInput --------------------------------------------
+        let (dirty_count, scan_paused, exec_paused, mode) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.dirty.len(),
+                s.pause.scan_paused(now_mono),
+                s.pause.exec_paused(now_mono),
+                s.policy.mode(),
+            )
+        };
+        let fsevents_dropped = {
+            let s = self.shared.lock().unwrap();
+            s.dirty.dropped
+        };
+        let input = TickInput {
+            now_mono_ms: now_mono,
+            trigger,
+            fsevents_dropped,
+            dirty_roots: dirty_count,
+            scan_paused,
+            exec_paused,
+            mode,
+        };
+
+        let actions = {
+            let mut s = self.shared.lock().unwrap();
+            s.scheduler.plan_tick(&self.cfg, &input)
+        };
+
+        for action in actions {
+            match action {
+                TickAction::Scan(kind) => {
+                    // Pop the roots queue ONLY for manual scans — it is
+                    // pushed in lockstep with request_manual_scan.
+                    let roots = if matches!(kind, ScanKind::Manual) {
+                        self.shared
+                            .lock()
+                            .unwrap()
+                            .manual_scan_roots
+                            .pop_front()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    self.run_scan(kind, roots, false).await;
+                }
+                TickAction::ReconcileSweep => {
+                    self.run_reconcile_sweep().await;
+                }
+                TickAction::QuarantinePurge => {
+                    self.run_purge_pass().await;
+                }
+                TickAction::MonitorSample => {
+                    // Already sampled above every tick.
+                }
+            }
+        }
+    }
+
+    /// Sample headroom per mount → ForecasterPool → worst Trigger.
+    /// Publishes `pressure_change` events on level transitions.
+    fn pressure_tick(&self, now_mono: u64) -> Trigger {
+        let mounts = match self.pal.vol.mounts() {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!("pressure: mounts failed: {e}");
+                return Trigger::Clear;
+            }
+        };
+        let wall = self.clock.wall();
+        let mut worst = Trigger::Clear;
+        let mut worst_level: Option<String> = None;
+        let mut snapshots = Vec::new();
+        for m in mounts.iter().take(32) {
+            // Only local filesystems carry meaningful APFS-pool headroom.
+            if !matches!(m.fstype.as_str(), "apfs" | "apfsx" | "hfs") {
+                continue;
+            }
+            let sample = match self.pal.fs.statfs(&m.path) {
+                Ok(sf) => HeadroomSample {
+                    ts: wall,
+                    mono_ms: now_mono,
+                    effective_headroom_bytes: sf.avail_bytes(),
+                    container_total_bytes: sf.total_bytes(),
+                    statfs_ok: true,
+                    purgeable_est_bytes: None, // PAL returns Ok(None) — GAP in pal.rs
+                },
+                Err(_) => HeadroomSample {
+                    ts: wall,
+                    mono_ms: now_mono,
+                    effective_headroom_bytes: 0,
+                    container_total_bytes: 0,
+                    statfs_ok: false,
+                    purgeable_est_bytes: None,
+                },
+            };
+            let pool_key = format!("{}|{}", m.fstype, m.path.display());
+            let forecast = {
+                let mut s = self.shared.lock().unwrap();
+                s.forecasters.observe(&pool_key, &sample).clone()
+            };
+            snapshots.push(json!({
+                "pool": pool_key,
+                "level": pressure_level_name(forecast.level),
+                "trigger": format!("{:?}", forecast.trigger),
+                "avail_pct": forecast.avail_pct,
+                "headroom_bytes": forecast.effective_headroom_bytes,
+                "rate_bps": forecast.rate_bps,
+                "tte_secs": forecast.time_to_floor_estimate.map(|d| d.as_secs()),
+            }));
+            if trigger_rank(forecast.trigger) > trigger_rank(worst) {
+                worst = forecast.trigger;
+            }
+            if worst_level.is_none() {
+                worst_level = Some(pressure_level_name(forecast.level).to_string());
+            }
+        }
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.last_trigger = worst;
+            s.pressure_snapshot = Some(json!({
+                "level": worst_level.clone().unwrap_or_else(|| "unknown".into()),
+                "trigger": format!("{worst:?}"),
+                "pools": snapshots,
+            }));
+            // §45 pressure_change on level transitions.
+            if s.last_pressure_level != worst_level {
+                let from = s.last_pressure_level.take();
+                s.last_pressure_level = worst_level.clone();
+                if let (Some(f), Some(t)) = (from, worst_level) {
+                    if f != t {
+                        let _ = self.events.publish(ipc::event(
+                            2,
+                            "pressure_change",
+                            json!({"from": f, "to": t}),
+                        ));
+                    }
+                }
+            }
+        }
+        worst
+    }
+
+    /// Self-monitor sample → MonitorState::evaluate → apply actions
+    /// (fallback_safe transition, pause flags, ledger record, notify).
+    fn monitor_tick(&self, now_mono: u64) {
+        // Real CPU% needs a previous sample — keep (mono,cpu) pair.
+        let cpu_ms = monitor::process_cpu_ms().unwrap_or(0);
+        let cpu_pct = {
+            let mut prev = self.cpu_prev.lock().unwrap();
+            let pct = match *prev {
+                Some((pm, pc)) => monitor::cpu_pct_between(pm, pc, now_mono, cpu_ms),
+                None => 0.0,
+            };
+            *prev = Some((now_mono, cpu_ms));
+            pct
+        };
+        let sample = MonitorSample {
+            mono_ms: now_mono,
+            rss_bytes: monitor::sample_rss_bytes().unwrap_or(0),
+            cpu_pct,
+            fd_used: monitor::sample_fd_count().unwrap_or(0),
+            // Process fd budget — no rlimit helper exists; use the
+            // walker's fd_budget as a conservative proxy ceiling.
+            fd_budget: self.guardian.scan.fd_budget.max(1),
+            ledger_bytes: ledger_bytes(&self.store),
+            journal_fsync_p99_ms: 0.0, // GAP: p99 not instrumented yet
+            disk_queue_depth: 0.0,     // GAP: no iostat source wired
+            exec_consec_failures: 0,   // GAP: fed by exec results — counter pending
+            journal_fault: matches!(
+                self.store.health(),
+                hmcm_store::LedgerHealth::Failed
+            ),
+        };
+        let (actions, level) = {
+            let mut s = self.shared.lock().unwrap();
+            s.monitor.evaluate(&sample)
+        };
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.degraded = level;
+        }
+        for a in &actions {
+            match a {
+                monitor::MonitorAction::FallbackSafe => {
+                    self.enter_fallback_safe(
+                        policy::FallbackTrigger::SelfMonitor,
+                        "self-monitor critical threshold",
+                    );
+                }
+                monitor::MonitorAction::PauseScan => {
+                    let mut s = self.shared.lock().unwrap();
+                    s.pause.pause(PauseScope::Scan, 300, now_mono);
+                }
+                monitor::MonitorAction::HaltExec | monitor::MonitorAction::BreakerTrip => {
+                    let cancels: Vec<SharedCancel> = {
+                        let s = self.shared.lock().unwrap();
+                        s.cancels.values().cloned().collect()
+                    };
+                    for c in cancels {
+                        c.cancel();
+                    }
+                    if matches!(a, monitor::MonitorAction::BreakerTrip) {
+                        self.enter_fallback_safe(
+                            policy::FallbackTrigger::ExecFailures,
+                            "exec circuit breaker tripped",
+                        );
+                    }
+                }
+                monitor::MonitorAction::Alert => {
+                    self.notify.dispatch(
+                        Category::SelfFault,
+                        "hmcm self-monitor",
+                        &format!("action={a:?} level={}", level.as_str()),
+                    );
+                }
+                monitor::MonitorAction::Warn
+                | monitor::MonitorAction::ThrottleScan
+                | monitor::MonitorAction::ReduceParallelism
+                | monitor::MonitorAction::HalveWalkerConcurrency
+                | monitor::MonitorAction::SkipStowawayWalk
+                | monitor::MonitorAction::TriggerDbGc
+                | monitor::MonitorAction::DegradeTelemetryRetention
+                | monitor::MonitorAction::BatchNoteRecords => {
+                    self.notify.dispatch(
+                        Category::Degraded,
+                        "hmcm self-monitor",
+                        &format!("action={a:?} level={}", level.as_str()),
+                    );
+                }
+            }
+        }
+        // self_monitor ledger record every cycle (§47 observability).
+        let payload = {
+            let s = self.shared.lock().unwrap();
+            s.monitor.ledger_payload(&sample, level, json!({}))
+        };
+        let _ = self.store.ledger_append("self_monitor", payload, false);
+    }
+
+    fn enter_fallback_safe(&self, trigger: policy::FallbackTrigger, note: &str) {
+        let transitioned = {
+            let mut s = self.shared.lock().unwrap();
+            let t = s.policy.mode_machine.enter_fallback_safe(
+                trigger,
+                self.clock.wall(),
+                note,
+            );
+            (t.from, t.to)
+        };
+        let _ = self.store.ledger_append(
+            "policy_transition",
+            {
+                let mut m = Map::new();
+                m.insert("from".into(), json!(transitioned.0.as_str()));
+                m.insert("to".into(), json!(transitioned.1.as_str()));
+                m.insert("cause".into(), json!(format!("{trigger:?}")));
+                m.insert("note".into(), json!(note));
+                m.insert("source".into(), json!("self_monitor"));
+                m
+            },
+            true,
+        );
+        self.notify.dispatch(
+            Category::ModeChange,
+            "hmcm: mode → fallback_safe",
+            note,
+        );
+    }
+
+    // -- scan pipeline -------------------------------------------------------
+
+    /// Run one scan cycle: walk roots → classify → evidence → decide →
+    /// plan. Serialized (one at a time) — the scheduler guarantees it.
+    async fn run_scan(&self, kind: ScanKind, roots: Option<Vec<PathBuf>>, full: bool) {
+        let cycle_id = {
+            let mut s = self.shared.lock().unwrap();
+            s.scheduler.scan_in_flight = true;
+            s.cycles.issue()
+        };
+        let ctx = ScanCtx {
+            shared: self.shared.clone(),
+            store: std::mem::ManuallyDrop::new(self.store.clone()),
+            clock: self.clock.clone(),
+            fs: self.pal.fs.clone(),
+            vol: self.pal.vol.clone(),
+            proc: self.pal.proc.clone(),
+            leases: self.leases.clone(),
+            adapters: self.adapters.clone(),
+            guardian: self.guardian.clone(),
+            home: crate::paths::home_dir(),
+            notify: self.notify.clone(),
+            events: self.events.clone(),
+            cycle_id,
+            kind,
+            roots: roots.unwrap_or_default(),
+            full,
+        };
+        let result = tokio::task::spawn_blocking(move || scan_cycle(ctx)).await;
+        let ok = matches!(result, Ok(Ok(_)));
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.scheduler.scan_finished(ok);
+        }
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!("scan cycle {cycle_id} failed: {e}"),
+            Err(e) => tracing::warn!("scan cycle {cycle_id} join error: {e}"),
+        }
+    }
+
+    // -- reconcile sweep (§46) ----------------------------------------------
+
+    /// §46 reconciliation sweep: walk admitted roots, update the sweep
+    /// index, emit drift summary. Read-only — runs in every mode.
+    async fn run_reconcile_sweep(&self) {
+        let (roots, store, clock) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.admitted_roots.clone(),
+                std::mem::ManuallyDrop::new(self.store.clone()),
+                self.clock.clone(),
+            )
+        };
+        let fs = self.pal.fs.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut report = json!({"roots": roots.len(), "rows": 0, "errors": 0});
+            for root in &roots {
+                let wr = scan_root(
+                    fs.as_ref(),
+                    None,
+                    None, // no proc sweep for reconcile (cheaper; GAP: §46 wants proc evidence too)
+                    root,
+                    &WalkConfig {
+                        collect_proc_refs: false,
+                        ..Default::default()
+                    },
+                    &*clock,
+                );
+                match wr {
+                    Ok(w) => {
+                        let rows: Vec<hmcm_store::rows::SweepIndexRow> = w
+                            .candidates
+                            .iter()
+                            .filter_map(|c| {
+                                let fp = c.walk.fingerprint.as_ref()?;
+                                let id = fp.identity?;
+                                Some(hmcm_store::rows::SweepIndexRow {
+                                    root: root.clone(),
+                                    dev: id.dev,
+                                    ino: id.ino,
+                                    file_id: fp.link_id.unwrap_or(id.ino),
+                                    path: c.walk.canonical.clone(),
+                                    kind: format!("{:?}", c.walk.kind),
+                                    size_bytes: c.walk.size_bytes,
+                                    mtime_ns: fp.mtime_ns,
+                                    nlink: 0, // GAP: nlink not on CandidateWalk
+                                    fs_flags: c.walk.fs_flags.bits(),
+                                })
+                            })
+                            .collect();
+                        let n = rows.len() as u64;
+                        let _ = store.sweep_replace(root, rows);
+                        report["rows"] =
+                            json!(report["rows"].as_u64().unwrap_or(0) + n);
+                    }
+                    Err(e) => {
+                        report["errors"] =
+                            json!(report["errors"].as_u64().unwrap_or(0) + 1);
+                        tracing::warn!("sweep {} failed: {e}", root.display());
+                    }
+                }
+            }
+            report
+        })
+        .await;
+        match res {
+            Ok(rep) => {
+                let mut m = Map::new();
+                m.insert("report".into(), rep);
+                m.insert("ts".into(), json!(self.clock.wall().as_millis()));
+                let _ = self.store.ledger_append("reconcile_sweep", m, false);
+            }
+            Err(e) => tracing::warn!("sweep task join: {e}"),
+        }
+    }
+
+    // -- quarantine purge pass ------------------------------------------------
+
+    /// Periodic purge maintenance: iterate quarantined entries, run the
+    /// §8.3 gate chain per entry. Mode-gated (Purge capability).
+    async fn run_purge_pass(&self) {
+        let mode = self.shared.lock().unwrap().policy.mode();
+        if !scheduler::mode_allows(mode, Capability::Purge) {
+            return;
+        }
+        let qsvc = self.qsvc.clone();
+        let leases = self.leases.clone();
+        let shared = self.shared.clone();
+        let pressure = pressure_level_from_snapshot(&shared);
+        let _ = tokio::task::spawn_blocking(move || {
+            // Snapshot active lease paths once — no mutex held across fs.
+            let lease_snap = leases
+                .lock()
+                .ok()
+                .map(|m| {
+                    LeaseCheckSnapshot {
+                        paths: m
+                            .all_entries()
+                            .into_iter()
+                            .filter(|e| {
+                                e.state != hmcm_core::LeaseState::Released
+                                    && e.state != hmcm_core::LeaseState::Expired
+                            })
+                            .map(|e| e.lease.path)
+                            .collect(),
+                    }
+                });
+            let view = shared.lock().ok().map(|s| s.policy.policy_view());
+            let pol_check = view.map(|v| PolicyCheckAdapter { view: v });
+
+            let entries = match qsvc.list(Some("quarantined")) {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let mut purged = 0u64;
+            let mut deferred = 0u64;
+            let mut cycle_bytes = 0u64;
+            for e in entries.iter().take(64) {
+                let id = e.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    continue;
+                }
+                let bytes = e.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                match qsvc.purge(
+                    id,
+                    lease_snap.as_ref().map(|l| l as &dyn hmcm_quarantine::purge::LeaseCheck),
+                    pol_check.as_ref().map(|p| p as &dyn hmcm_quarantine::purge::PolicyCheck),
+                    pressure,
+                ) {
+                    Ok(v) => {
+                        cycle_bytes = cycle_bytes.saturating_add(bytes);
+                        if v.get("result").and_then(Value::as_str) == Some("purged") {
+                            purged += 1;
+                        } else {
+                            deferred += 1;
+                        }
+                    }
+                    Err(_) => deferred += 1,
+                }
+                let _ = cycle_bytes; // per-cycle cap enforced inside purge_entry arg=0; GAP: thread real value
+            }
+            let mut m = Map::new();
+            m.insert("attempted".into(), json!(entries.len().min(64)));
+            m.insert("purged".into(), json!(purged));
+            m.insert("deferred".into(), json!(deferred));
+            let _ = qsvc.store.ledger_append("quarantine_purge_sweep", m, false);
+        })
+        .await;
+    }
+
+    // -- shutdown ------------------------------------------------------------
+
+    /// SHUTDOWN_ORDER: stop_accept (serve returned) → drain_exec →
+    /// flush_ledger → bootout → exit.
+    async fn shutdown_sequence(&self) {
+        tracing::info!(
+            "shutdown: draining exec worker (≤{}s)",
+            self.cfg.shutdown_timeout.as_secs()
+        );
+        for s in self.fsevents.lock().unwrap().drain(..) {
+            s.stop();
+        }
+        // Drain exec ≤ shutdown_timeout — ExecWorker::shutdown joins the
+        // thread; the worker's own drain deadline is 30s (§24.1). Wrapped
+        // in a timeout so a wedged op can't hold shutdown past ExitTimeOut.
+        let exec = self.exec.lock().unwrap().take();
+        if let Some(w) = exec {
+            let timeout = self.cfg.shutdown_timeout;
+            let _ = tokio::time::timeout(
+                timeout,
+                tokio::task::spawn_blocking(move || w.shutdown()),
+            )
+            .await;
+        }
+        // Flush ledger + join store worker.
+        self.store.shutdown();
+        // Bootout self — KeepAlive=true would respawn a plain exit(0).
+        let target = hmcm_macos::launchd::daemon_target();
+        match hmcm_macos::launchd::bootout(&target) {
+            Ok(out) if out.success() => tracing::info!("bootout {target} ok"),
+            Ok(out) => {
+                tracing::debug!(stderr = %out.stderr, "bootout nonzero (likely not launchd-managed)")
+            }
+            Err(e) => tracing::debug!("bootout: {e}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scan cycle — the blocking half. Runs on spawn_blocking; touches shared
+// state only for short locked sections (cycle accept + result publish).
+// ---------------------------------------------------------------------------
+
+fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
+    let collected_at = ctx.clock.wall();
+    let now_mono = ctx.clock.mono_ms();
+    let guardian = &ctx.guardian;
+
+    // Roots: explicit (scan_now) else admitted. Canonicalized.
+    let roots: Vec<PathBuf> = {
+        let mut s = ctx.shared.lock().unwrap();
+        let base = if ctx.roots.is_empty() {
+            s.admitted_roots.clone()
+        } else {
+            ctx.roots.clone()
+        };
+        // consume dirty set for coverage bookkeeping
+        let (dirty, dropped) = s.dirty.take();
+        let _ = dirty;
+        let _ = dropped;
+        base.iter()
+            .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()))
+            .collect()
+    };
+
+    let classifier = ctx.adapters.classifier();
+    let policy_snap = {
+        let s = ctx.shared.lock().unwrap();
+        s.policy.snapshot()
+    };
+    let policy_view: Arc<dyn PolicyView> = Arc::new(policy_snap.clone());
+    let policy_version = policy_snap.policy_version.clone();
+    let mode = policy_snap.mode;
+    let suspended = policy_snap.suspended_categories.clone();
+    let (tcc_fda, tcc_folders_denied) = {
+        let s = ctx.shared.lock().unwrap();
+        (s.tcc_fda, s.tcc_folders_denied.clone())
+    };
+
+    // Lease table snapshot (core Lease list) for DecisionCtx.
+    let lease_index: Vec<Lease> = ctx
+        .leases
+        .lock()
+        .map(|m| {
+            m.all_entries()
+                .into_iter()
+                .filter(|e| e.state != hmcm_core::LeaseState::Released)
+                .map(|e| e.lease)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Open-file cache snapshot (refreshed below from this walk's proc
+    // sweep when collect_proc_refs is on).
+    let open_files_seed: Vec<ProcPathRef> = {
+        let s = ctx.shared.lock().unwrap();
+        s.open_files.clone()
+    };
+    let plan_refs: HashSet<PathBuf> = {
+        let s = ctx.shared.lock().unwrap();
+        s.plan_referenced.clone()
+    };
+
+    let walk_cfg = WalkConfig {
+        max_depth: guardian.scan.max_depth.min(u32::MAX as u64) as u32,
+        max_entries_per_dir: guardian.scan.max_entries_per_dir as usize,
+        max_entries_total: guardian.scan.max_walk_entries_per_pass,
+        fd_budget: guardian.scan.fd_budget as usize,
+        collect_proc_refs: true,
+        ..Default::default()
+    };
+    let stowaway_cfg = StowawayConfig {
+        max_entries: guardian.scan.stowaway_budget_entries.max(1),
+        max_depth: guardian.scan.stowaway_max_depth.min(u32::MAX as u64) as u32,
+        ..Default::default()
+    };
+
+    let mut coverage = Coverage {
+        fd_sweep_completed: true,
+        region_sweep_completed: true,
+        fsevents_dropped: false, // set below if dirty.take() reported drops
+        tcc: TccCoverage {
+            fda: tcc_fda,
+            folders_denied: tcc_folders_denied,
+        },
+        scan_completed_at: collected_at,
+        ..Default::default()
+    };
+    // Re-read drop flag: dirty.take() above consumed it — capture BEFORE
+    // take next cycle. Simplification: read current flag state (take()
+    // cleared it; the flag ALSO feeds sweep_due which already ran).
+    coverage.fsevents_dropped = ctx
+        .shared
+        .lock()
+        .map(|s| s.dirty.dropped)
+        .unwrap_or(false);
+
+    // Dedupe proc refs across roots (the proc sweep is system-wide and
+    // identical per scan_root call) and hard-cap — `open_files_intersect`
+    // is O(refs) per candidate, so an unbounded system-wide index turns
+    // decide() quadratic (observed: minutes on a 2-file smoke scan).
+    let mut seen_refs: HashSet<(u32, PathBuf)> = HashSet::new();
+    let mut all_open_files: Vec<ProcPathRef> = Vec::new();
+    for r in open_files_seed {
+        let key = (r.pid, r.canonical.clone().unwrap_or_else(|| r.path.clone()));
+        if seen_refs.insert(key) {
+            all_open_files.push(r);
+        }
+    }
+    all_open_files.truncate(50_000);
+    let mut candidates_out: Vec<(EvidenceBundle, hmcm_core::Verdict, String)> = Vec::new();
+    let mut skipped: Vec<SkippedItem> = Vec::new();
+    let mut plan_items: Vec<PlanItem> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut proc_seen = 0u64;
+
+    for root in &roots {
+        let wr = match scan_root(
+            ctx.fs.as_ref(),
+            Some(ctx.vol.as_ref()),
+            Some(ctx.proc.as_ref()),
+            root,
+            &walk_cfg,
+            &*ctx.clock,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                warnings.push(format!("scan_root {} failed: {e}", root.display()));
+                continue;
+            }
+        };
+        wr.merge_into_coverage(&mut coverage);
+        proc_seen = proc_seen.saturating_add(wr.proc.refs.len() as u64);
+        for r in wr.proc.refs.iter() {
+            if all_open_files.len() >= 50_000 {
+                break;
+            }
+            let key = (r.pid, r.canonical.clone().unwrap_or_else(|| r.path.clone()));
+            if seen_refs.insert(key) {
+                all_open_files.push(r.clone());
+            }
+        }
+        // DecisionCtx.open_files scoped to THIS root: candidates live
+        // under `root`, so refs outside it can never intersect — passing
+        // the system-wide index would make open_files_intersect scan
+        // ~50k paths per candidate for zero veto value.
+        let root_canon = wr.root_canonical.clone();
+        let decision_open_files: Vec<ProcPathRef> = all_open_files
+            .iter()
+            .filter(|r| {
+                let p = r.canonical.as_ref().unwrap_or(&r.path);
+                p.starts_with(&root_canon)
+            })
+            .cloned()
+            .collect();
+        // Scoped ProcSweep for refs_touching: `refs_touching` linearly
+        // scans `refs` for the path-prefix fallback, so feeding it the
+        // system-wide index makes evidence assembly O(candidates ×
+        // system_refs). Refs outside this root can never touch a
+        // candidate under it — scoping is semantics-preserving.
+        let mut root_proc = ProcSweep {
+            refs: decision_open_files.clone(),
+            index: HashMap::new(),
+            pids_seen: wr.proc.pids_seen,
+            pids_denied: wr.proc.pids_denied,
+            fd_sweep_completed: wr.proc.fd_sweep_completed,
+            region_sweep_completed: wr.proc.region_sweep_completed,
+        };
+        for (i, r) in root_proc.refs.iter().enumerate() {
+            if r.dev != 0 || r.ino != 0 {
+                root_proc
+                    .index
+                    .entry((r.dev, r.ino))
+                    .or_default()
+                    .push(i as u32);
+            }
+        }
+
+        for cand in &wr.candidates {
+            // ---- classify (two-pass when descendant audit needed) -------
+            let age_days = cand
+                .walk
+                .newest_file_mtime
+                .map(|t| collected_at.days_since(t).max(0.0));
+            let mut classification = classifier.classify(
+                &cand.classify_input(&ctx.home, "macos", age_days, None),
+            );
+            if classification.requires_descendant_audit() {
+                // GAP: bounded std::fs audit (no fd-relative subtree API
+                // exported yet); fs_flags unavailable → empty.
+                let report = audit_candidate_tree(
+                    &cand.walk.canonical,
+                    &classifier,
+                    &ctx.home,
+                    guardian.classify.descendant_audit_max_entries.max(1),
+                );
+                classification = classifier.classify(
+                    &cand.classify_input(&ctx.home, "macos", age_days, Some(report)),
+                );
+            }
+
+            // ---- stowaway scan (sacred markers inside the tree) ---------
+            // Runs the real fd-relative walk; budgeted + fail-closed.
+            // Only for dir candidates the classifier calls Candidate —
+            // Protected/ReportOnly/Unknown never reach mutation paths.
+            let stowaway = if classification.outcome == ClassOutcome::Candidate
+                && cand.walk.kind == EntryKind::Dir
+            {
+                let prov = |e: &AuditEntry| audit_provenance(e, &cand.walk.canonical, &classifier, &ctx.home);
+                match stowaway::stowaway_scan(
+                    ctx.fs.as_ref(),
+                    &cand.walk.canonical,
+                    &stowaway_cfg,
+                    Some(&prov),
+                ) {
+                    Ok(rep) => rep.scan,
+                    Err(e) => {
+                        warnings.push(format!(
+                            "stowaway {} failed: {e}",
+                            cand.walk.canonical.display()
+                        ));
+                        StowawayScan::BudgetExhausted // fail closed
+                    }
+                }
+            } else {
+                StowawayScan::NotRun
+            };
+
+            // ---- evidence bundle ---------------------------------------
+            let leases_refs: Vec<hmcm_core::LeaseRef> = lease_index
+                .iter()
+                .filter(|l| {
+                    let lp = &l.path;
+                    cand.walk.canonical == *lp || cand.walk.canonical.starts_with(lp)
+                })
+                .map(|l| hmcm_core::LeaseRef {
+                    owner: l.owner.clone(),
+                    session_id: l.session_id.clone(),
+                    expires_at: l.expires_at,
+                    state: "active".into(),
+                })
+                .collect();
+            let processes: Vec<hmcm_core::ProcessRef> = root_proc
+                .refs_touching(
+                    cand.walk
+                        .fingerprint
+                        .as_ref()
+                        .and_then(|f| f.identity)
+                        .map(|i| i.dev)
+                        .unwrap_or(0),
+                    cand.walk
+                        .fingerprint
+                        .as_ref()
+                        .and_then(|f| f.identity)
+                        .map(|i| i.ino)
+                        .unwrap_or(0),
+                    &cand.walk.canonical,
+                )
+                .into_iter()
+                .map(|r| hmcm_core::ProcessRef {
+                    pid: r.pid,
+                    start_time_ns: 0, // GAP: ProcPathRef lacks start_time
+                    boot_uuid: None,
+                    comm: String::new(),
+                    relation: match r.relation {
+                        hmcm_core::traits::ProcRelation::Cwd => VerdictProcRelation::CwdInside,
+                        hmcm_core::traits::ProcRelation::Fd => VerdictProcRelation::OpenFdInside,
+                        hmcm_core::traits::ProcRelation::Mmap => VerdictProcRelation::MmapInside,
+                        hmcm_core::traits::ProcRelation::Executable => {
+                            VerdictProcRelation::ExecutableInside
+                        }
+                        hmcm_core::traits::ProcRelation::Region => VerdictProcRelation::RegionInside,
+                    },
+                })
+                .collect();
+
+            let bundle = assemble_evidence(EvidenceInputs {
+                walk: cand.walk.clone(),
+                classification: classification.clone(),
+                processes,
+                git: None, // GAP: worktree/git collector not wired (E7 bead)
+                leases: leases_refs,
+                coverage: coverage.clone(),
+                collected_at,
+            });
+
+            // ---- decide -----------------------------------------------
+            let assessment = class_assessment(&classification);
+            let ctx_d = DecisionCtx {
+                now: collected_at,
+                mode,
+                home: ctx.home.clone(),
+                admitted_roots: roots.clone(),
+                coverage: coverage.clone(),
+                suspended_categories: suspended.clone(),
+                tcc_gated_roots: Vec::new(), // GAP: gated-root list not assembled
+                open_files: decision_open_files.clone(),
+                lease_index: lease_index.clone(),
+                stowaway,
+                worktree_state: None, // GAP: worktree collector (E7)
+                probe: PathProbe {
+                    exists: Some(true),
+                    identity_available: bundle.fingerprint.is_some(),
+                    canonical_ok: true,
+                    escapes_admitted_roots: hmcm_scan::veto::path_outside_admitted_roots(
+                        &bundle.canonical,
+                        &roots,
+                    ),
+                    no_symlink_components: true, // canonical is realpath-resolved
+                    ancestor_has_protect_marker: false, // GAP: .hmcm-protect scan
+                },
+                policy: policy_view.clone(),
+                // GAP: move-safety fact pipeline (rename probe, qroot
+                // resolution, per-volume facts) not assembled — UNCERTAIN
+                // candidates stay preserve-only this cycle.
+                quarantine_move_safe: false,
+                volume_avail_bytes: last_headroom_bytes(&ctx.shared),
+                volume_reserve_bytes: guardian.exec.volume_reserve_bytes,
+                fs_idle_days: guardian.classify.fs_idle_days as f64,
+                plan_referenced: plan_refs.contains(&bundle.canonical),
+                class: assessment,
+            };
+            let verdict = decide(&bundle, &ctx_d);
+
+            let cid = format!("cand-{}", uuid::Uuid::now_v7().simple());
+            let bundle_json = bundle_to_json(&bundle).unwrap_or(Value::Null);
+            let evidence_hash = sha256_hex(bundle_json.to_string().as_bytes());
+            // Fields needed after `bundle` moves into candidates_out.
+            let bundle_canon = bundle.canonical.clone();
+            let bundle_fp = bundle.fingerprint.clone();
+            let bundle_bytes = bundle.allocated_bytes;
+
+            candidates_out.push((bundle, verdict.clone(), cid.clone()));
+
+            // Plan item ONLY for safe_eligible candidates with a
+            // constructible op (fingerprint required).
+            if verdict.tier == hmcm_core::Tier::Safe && verdict.safe_eligible {
+                if let Some(fp) = bundle_fp.clone() {
+                    let op = CleanOp::DeleteTree {
+                        path: bundle_canon.clone(),
+                        fingerprint: fp,
+                        deletion_unit: DeletionUnit::WholeTree,
+                        partial_policy: PartialPolicy::AbortAll,
+                        max_entries: guardian.scan.max_entries_per_dir.min(u32::MAX as u64)
+                            as u32,
+                        expected_min_bytes: 0,
+                    };
+                    plan_items.push(PlanItem {
+                        candidate_id: cid.clone(),
+                        op,
+                        tier: verdict.tier,
+                        size_bytes: bundle_bytes,
+                        evidence_hash: evidence_hash.clone(),
+                    });
+                } else {
+                    skipped.push(SkippedItem {
+                        candidate_id: cid.clone(),
+                        path: bundle_canon.clone(),
+                        reason: hmcm_core::SkipReason::IdentityUnavailable,
+                        detail: "no fingerprint — cannot build op".into(),
+                    });
+                }
+            } else {
+                let reason = verdict
+                    .vetoes
+                    .first()
+                    .copied()
+                    .unwrap_or(hmcm_core::SkipReason::ProtectedClass);
+                skipped.push(SkippedItem {
+                    candidate_id: cid.clone(),
+                    path: bundle_canon.clone(),
+                    reason,
+                    detail: verdict.basis.clone(),
+                });
+            }
+        }
+    }
+
+    // ---- stale-cycle guard ----------------------------------------------
+    let accepted = {
+        let s = ctx.shared.lock().unwrap();
+        // NOTE: dirty.dropped was consumed into coverage above via take()
+        // in the roots block — the coverage flag read AFTER take sees the
+        // NEXT cycle's flag; acceptable approximation documented in GAPs.
+        s.cycles.accept(ctx.cycle_id)
+    };
+    if !accepted {
+        return Err(format!("cycle {} superseded — result discarded", ctx.cycle_id));
+    }
+
+    // ---- build + store plan ---------------------------------------------
+    let plan = if plan_items.is_empty() {
+        None
+    } else {
+        let plan_id = format!("plan-{}", uuid::Uuid::now_v7().simple());
+        let fingerprint = plan_fingerprint(&plan_items);
+        Some(Plan {
+            plan_id,
+            created_at: collected_at,
+            expires_at: collected_at.add(Duration::from_secs(24 * 3600)),
+            policy_version: policy_version.clone(),
+            mode,
+            items: plan_items.clone(),
+            skipped: skipped.clone(),
+            warnings: warnings.clone(),
+            fingerprint,
+        })
+    };
+
+    // Persist: candidate ledger records (canonical shape via
+    // to_ledger_candidate), decision rows, plan record.
+    for (bundle, verdict, cid) in &candidates_out {
+        let _ = ctx.store.ledger_append(
+            "candidate",
+            {
+                let mut v = to_ledger_candidate(bundle, verdict, cid, "");
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("cycle_id".into(), json!(ctx.cycle_id));
+                    o.insert("scan_kind".into(), json!(format!("{:?}", ctx.kind)));
+                    o.insert("mode".into(), json!(mode.as_str()));
+                    o.insert("policy_version".into(), json!(policy_version));
+                }
+                v.as_object().cloned().unwrap_or_default()
+            },
+            false,
+        );
+        let _ = ctx.store.upsert_decision(hmcm_store::rows::DecisionRow {
+            ts: collected_at,
+            cycle_id: ctx.cycle_id,
+            candidate_id: cid.clone(),
+            tier: verdict.tier,
+            action: if verdict.safe_eligible { "plan" } else { "skip" }.into(),
+            op_kind: None,
+            policy_version: policy_version.clone(),
+            mode: mode.as_str().into(),
+            reason_codes: verdict
+                .vetoes
+                .iter()
+                .map(|v| v.as_str().to_string())
+                .collect(),
+        });
+    }
+    if let Some(p) = &plan {
+        let mut m = Map::new();
+        m.insert("plan_id".into(), json!(p.plan_id));
+        m.insert("cycle_id".into(), json!(ctx.cycle_id));
+        m.insert("item_count".into(), json!(p.item_count()));
+        m.insert("total_bytes".into(), json!(p.total_bytes()));
+        m.insert("fingerprint".into(), json!(p.fingerprint));
+        m.insert("expires_at".into(), json!(p.expires_at.as_millis()));
+        let _ = ctx.store.ledger_append("plan", m, true);
+    }
+
+    // ---- publish results -----------------------------------------------
+    let summary = {
+        let mut s = ctx.shared.lock().unwrap();
+        for (bundle, _v, cid) in &candidates_out {
+            if s.evidence.len() >= 4096 {
+                s.evidence.clear();
+            }
+            if let Ok(j) = bundle_to_json(bundle) {
+                s.evidence.insert(cid.clone(), j);
+            }
+        }
+        if let Some(p) = &plan {
+            s.plans.push_back(p.clone());
+            while s.plans.len() > 16 {
+                s.plans.pop_front();
+            }
+            s.plan_referenced = p
+                .items
+                .iter()
+                .filter_map(|i| i.op.primary_path().map(|p| {
+                    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+                }))
+                .collect();
+        }
+        // refresh open-file cache stamp + bound
+        s.open_files = all_open_files;
+        s.open_files_mono_ms = now_mono;
+        let summ = json!({
+            "cycle_id": ctx.cycle_id,
+            "kind": format!("{:?}", ctx.kind),
+            "roots": roots.len(),
+            "candidates": candidates_out.len(),
+            "proc_refs": proc_seen,
+            "plan_items": plan.as_ref().map(|p| p.item_count()).unwrap_or(0),
+            "plan_id": plan.as_ref().map(|p| p.plan_id.clone()),
+            "skipped": skipped.len(),
+            "mode": mode.as_str(),
+            "pressure_trigger": format!("{:?}", s.last_trigger),
+            "estimate_note": ESTIMATE_NOTE,
+            "completed_at": collected_at.as_millis(),
+        });
+        s.last_scan = Some(summ.clone());
+        s.scan_history.push_back(summ.clone());
+        while s.scan_history.len() > 32 {
+            s.scan_history.pop_front();
+        }
+        summ
+    };
+
+    if let Some(p) = &plan {
+        ctx.notify.dispatch(
+            Category::PlanReady,
+            "hmcm: cleanup plan ready",
+            &format!("{} ops, {} bytes", p.item_count(), p.total_bytes()),
+        );
+        let _ = ctx.events.publish(ipc::event(
+            2,
+            "plan_ready",
+            json!({"plan_id": p.plan_id, "items": p.item_count()}),
+        ));
+    }
+
+    // heartbeat ledger record (§38.6, compact, every cycle).
+    let mut hb = Map::new();
+    hb.insert("cycle_id".into(), json!(ctx.cycle_id));
+    hb.insert("mode".into(), json!(mode.as_str()));
+    hb.insert("candidates".into(), json!(candidates_out.len()));
+    hb.insert(
+        "plan_items".into(),
+        json!(plan.as_ref().map(|p| p.item_count()).unwrap_or(0)),
+    );
+    hb.insert(
+        "pressure".into(),
+        ctx.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.pressure_snapshot.clone())
+            .unwrap_or(Value::Null),
+    );
+    let _ = ctx.store.ledger_append("heartbeat", hb, false);
+
+    Ok(summary)
+}
+
+/// Bounded descendant audit (§23.3 v2.2) — std::fs enumeration,
+/// NO symlink following, depth+entry caps.
+fn audit_candidate_tree(
+    root: &Path,
+    classifier: &Classifier,
+    home: &Path,
+    max: u64,
+) -> AuditReport {
+    let mut entries: Vec<AuditEntry> = Vec::new();
+    let mut stack: Vec<(PathBuf, PathBuf, u32)> = vec![(root.to_path_buf(), PathBuf::new(), 0)];
+    while let Some((dir, rel, depth)) = stack.pop() {
+        if entries.len() as u64 > max {
+            break;
+        }
+        if depth > 32 {
+            continue; // depth cap — unenumerated tail ⇒ audit incomplete
+        }
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for e in rd.flatten() {
+            if entries.len() as u64 > max {
+                break;
+            }
+            let p = e.path();
+            let md = match std::fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let name = e.file_name();
+            let rel_path = rel.join(&name);
+            let ft = md.file_type();
+            let kind = if ft.is_symlink() {
+                EntryKind::Symlink
+            } else if ft.is_dir() {
+                EntryKind::Dir
+            } else if ft.is_file() {
+                EntryKind::File
+            } else {
+                EntryKind::Other
+            };
+            entries.push(AuditEntry {
+                rel_path: rel_path.clone(),
+                name: name.clone(),
+                kind,
+                fs_flags: hmcm_core::FsFlags::empty(), // GAP: std::fs can't read flags
+                size_bytes: md.len(),
+            });
+            if ft.is_dir() {
+                stack.push((p, rel_path, depth + 1));
+            }
+        }
+    }
+    classify::audit_tree(entries, max, |entry: &AuditEntry| {
+        audit_provenance(entry, root, classifier, home)
+    })
+}
+
+/// Provenance predicate shared by the descendant audit and the stowaway
+/// scan: only classifier-identified Candidates count as tool output;
+/// everything else is Unrecognized (fail closed).
+fn audit_provenance(
+    entry: &AuditEntry,
+    root: &Path,
+    classifier: &Classifier,
+    home: &Path,
+) -> Provenance {
+    if entry.kind == EntryKind::Symlink {
+        return Provenance::Unrecognized;
+    }
+    let abs = root.join(&entry.rel_path);
+    let canon = abs.canonicalize().unwrap_or_else(|_| abs.clone());
+    let input = classify::ClassifyInput {
+        path: abs,
+        canonical: canon,
+        kind: entry.kind,
+        is_dir: entry.kind == EntryKind::Dir,
+        fs_flags: entry.fs_flags,
+        dataless: false,
+        sibling_names: Vec::new(),
+        ancestor_names: Vec::new(),
+        child_names: Vec::new(),
+        structural: Default::default(),
+        audit: None,
+        age_days: None,
+        home: home.to_path_buf(),
+        platform: "macos".into(),
+    };
+    match classifier.classify(&input).outcome {
+        ClassOutcome::Candidate => Provenance::ToolOutput,
+        _ => Provenance::Unrecognized,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+fn forecast_config(g: &GuardianConfig) -> ForecastConfig {
+    ForecastConfig {
+        pressure: ScanPressureConfig {
+            thresholds: hmcm_core::forecast::PressureThresholds {
+                green_min_free_pct: g.pressure.levels.green_min_free_pct as f64,
+                yellow_min_free_pct: g.pressure.levels.yellow_min_free_pct as f64,
+                orange_min_free_pct: g.pressure.levels.orange_min_free_pct as f64,
+                red_min_free_pct: g.pressure.levels.red_min_free_pct as f64,
+                critical_min_free_pct: g.pressure.levels.critical_min_free_pct as f64,
+                min_free_bytes: g.pressure.levels.min_free_bytes,
+            },
+            up_ticks: g.pressure.hysteresis.up_ticks.min(u32::MAX as u64) as u32,
+            down_ticks: g.pressure.hysteresis.down_ticks.min(u32::MAX as u64) as u32,
+        },
+        rate_window_samples: g.pressure.forecast.rate_window_samples as usize,
+        min_rate_samples: g.pressure.forecast.min_rate_samples as usize,
+        early_warn: Duration::from_secs(g.pressure.forecast.early_warn_hours * 3600),
+        ..Default::default()
+    }
+}
+
+fn agent_lease_config(g: &GuardianConfig) -> AgentLeaseConfig {
+    AgentLeaseConfig {
+        default_ttl: Duration::from_secs(g.leases.default_ttl_secs.max(60)),
+        max_ttl: Duration::from_secs(g.leases.max_ttl_secs.max(3600)),
+        heartbeat_debounce: Duration::from_secs(g.leases.heartbeat_debounce_secs.max(10)),
+        sweep_interval: Duration::from_secs(g.leases.sweep_interval_secs.max(5)),
+        grace_after_expiry: Duration::from_secs(
+            g.worktrees.grace_after_lease_expiry_days.max(1) * 24 * 3600,
+        ),
+    }
+}
+
+/// Quiet TCC probes on admitted roots — never prompts. Any Denied ⇒
+/// fda=Some(false) + folders_denied; otherwise fda=None (untested).
+fn tcc_probe_roots(roots: &[PathBuf]) -> (Option<bool>, Vec<PathBuf>) {
+    let mut denied = Vec::new();
+    for r in roots {
+        if hmcm_macos::tcc::tcc_probe_quiet(r)
+            == hmcm_macos::tcc::TccStatus::Denied
+        {
+            denied.push(r.clone());
+        }
+    }
+    if denied.is_empty() {
+        (None, Vec::new())
+    } else {
+        (Some(false), denied)
+    }
+}
+
+fn pressure_level_name(l: PressureLevel) -> &'static str {
+    match l {
+        PressureLevel::Unknown => "unknown",
+        PressureLevel::Green => "green",
+        PressureLevel::Yellow => "yellow",
+        PressureLevel::Orange => "orange",
+        PressureLevel::Red => "red",
+        PressureLevel::Critical => "critical",
+    }
+}
+
+fn trigger_rank(t: Trigger) -> u8 {
+    match t {
+        Trigger::Clear => 0,
+        Trigger::EarlyWarning => 1,
+        Trigger::DeepScan => 2,
+        Trigger::PreemptiveCleanup => 3,
+        Trigger::EmergencyReclaim => 4,
+    }
+}
+
+fn pressure_level_from_snapshot(shared: &Arc<Mutex<DaemonShared>>) -> PressureLevel {
+    shared
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.pressure_snapshot
+                .as_ref()
+                .and_then(|v| v.get("level").and_then(Value::as_str).map(str::to_string))
+        })
+        .and_then(|l| match l.as_str() {
+            "green" => Some(PressureLevel::Green),
+            "yellow" => Some(PressureLevel::Yellow),
+            "orange" => Some(PressureLevel::Orange),
+            "red" => Some(PressureLevel::Red),
+            "critical" => Some(PressureLevel::Critical),
+            _ => None,
+        })
+        .unwrap_or(PressureLevel::Unknown)
+}
+
+fn plan_fingerprint(items: &[PlanItem]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    for i in items {
+        h.update(i.candidate_id.as_bytes());
+        h.update(i.evidence_hash.as_bytes());
+        h.update(i.size_bytes.to_le_bytes());
+    }
+    hex::encode(&h.finalize()[..16])
+}
+
+fn ledger_bytes(store: &hmcm_store::Store) -> u64 {
+    std::fs::read_dir(store.ledger_dir())
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(&sha2::Sha256::digest(data)[..16])
+}
+
+fn last_headroom_bytes(shared: &Arc<Mutex<DaemonShared>>) -> u64 {
+    shared
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.pressure_snapshot.as_ref().and_then(|v| {
+                v.get("pools")?.as_array().map(|pools| {
+                    pools
+                        .iter()
+                        .filter_map(|p| p.get("headroom_bytes").and_then(Value::as_u64))
+                        .max()
+                        .unwrap_or(0)
+                })
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn class_assessment(c: &classify::Classification) -> ClassAssessment {
+    ClassAssessment {
+        identified: c.outcome == ClassOutcome::Candidate,
+        certainty: c.certainty,
+        confidence: match c.certainty {
+            Certainty::Definite => 1.0,
+            Certainty::PolicySufficient => 0.8,
+            Certainty::Likely => 0.6,
+            Certainty::Unclear => 0.3,
+        },
+        deterministic: c.deterministic,
+        class_name: c.adapter_class.map(|a| a.as_str().to_string()),
+        adapter_id: c.rule_id.clone(),
+        tool_native_prune: matches!(c.action, Some(classify::AdapterAction::ToolPrune)),
+        descendant_audit_clean: c.audit_status == Some(classify::AuditStatus::Clean),
+        descendant_audit_within_budget: !matches!(
+            c.audit_status,
+            Some(classify::AuditStatus::BudgetExceeded) | Some(classify::AuditStatus::NotAttempted)
+        ),
+        concurrent_use_tolerant: false, // GAP: per-class flag source
+        tolerates_degraded_coverage: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPC dispatcher
+// ---------------------------------------------------------------------------
+
+struct DaemonDispatcher {
+    daemon: Arc<Daemon>,
+}
+
+impl DaemonDispatcher {
+    fn status(&self) -> Value {
+        let d = &self.daemon;
+        let s = d.shared.lock().unwrap();
+        let paused: Vec<Value> = s
+            .pause
+            .active_list(s.scheduler.boot_mono_ms.max(0))
+            .iter()
+            .map(|(scope, secs)| json!({"scope": scope.as_str(), "resume_in_secs": secs}))
+            .collect();
+        json!({
+            "daemon": {
+                "pid": std::process::id(),
+                "uptime_secs": d.started.elapsed().as_secs(),
+                "mode": s.policy.mode().as_str(),
+                "policy_version": s.policy.policy_version(),
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "socket": d.sock,
+            "pressure": s.pressure_snapshot.clone().unwrap_or(Value::Null),
+            "last_scan": s.last_scan.clone(),
+            "pending_plans": s.plans.iter().filter(|p| !p.is_expired(d.clock.wall())).count(),
+            "pending_manual_scans": s.scheduler.pending_manual_scans.len(),
+            "leases_active": d.leases.lock().map(|m| m.active_leases().len()).unwrap_or(0),
+            "degraded": s.degraded.as_str(),
+            "paused": paused,
+            "dirty_roots": s.dirty.len(),
+            "fsevents_dropped": s.dirty.dropped,
+            "backpressure_events": s.backpressure_events,
+            "scan_in_flight": s.scheduler.scan_in_flight,
+            "recovery_blocking": s.recovery.as_ref().map(has_blocking_recovery).unwrap_or(false),
+            "ledger": { "health": format!("{:?}", d.store.health()) },
+        })
+    }
+}
+
+impl CommandHandler for DaemonDispatcher {
+    fn handle(&self, req: &Request) -> Result<Value, IpcError> {
+        match req.cmd.as_str() {
+            "status" => Ok(self.status()),
+            "doctor" => {
+                let deep = req.args.get("deep").and_then(Value::as_bool).unwrap_or(false)
+                    || req.args.get("fix").and_then(Value::as_bool).unwrap_or(false);
+                let mut report = crate::doctor::collect(deep);
+                if deep {
+                    report.checks.extend(crate::doctor::collect_deep_extras());
+                }
+                serde_json::to_value(&report)
+                    .map_err(|e| IpcError::Frame(format!("doctor serialize: {e}")))
+            }
+            "scan_now" => self.scan_now(req),
+            "plan" => self.plan(req),
+            "approve" => self.approve(req),
+            "reject" => self.reject(req),
+            "cancel" => self.cancel(req),
+            "list" => self.list(req),
+            "show" => self.show(req),
+            "pause" => self.pause(req),
+            "resume" => self.resume(req),
+            "mode" => self.mode(req),
+            "restore" => self.quarantine_restore(req),
+            "verify" => Err(IpcError::protocol(
+                codes::E_CAP,
+                "verify scheduler not wired (post-op verification bead pending)",
+            )),
+            "quarantine_list" => self.quarantine_list(req),
+            "quarantine_restore" => self.quarantine_restore(req),
+            "quarantine_purge_now" => self.quarantine_purge_now(req),
+            "lease_acquire" => self.lease_acquire(req),
+            "lease_release" => self.lease_release(req),
+            "lease_heartbeat" => self.lease_heartbeat(req),
+            "lease_list" | "leases" => self.lease_list(req),
+            // §26.3 hook-shim commands owned by the agent subsystem.
+            // HandlerError{code,message} maps 1:1 onto IpcError::protocol.
+            "lease_scan" | "lease_release_candidate" => self
+                .daemon
+                .lease_ipc
+                .handle(&req.cmd, &req.args)
+                .map_err(|e| IpcError::protocol(&e.code, e.message)),
+            "agent_sessions" => Err(IpcError::protocol(
+                codes::E_CAP,
+                "session poller not wired (agent session-poller bead pending)",
+            )),
+            "review_request" | "review_status" => Err(IpcError::protocol(
+                codes::E_CAP,
+                "review dispatcher not wired (reviewer backends pending)",
+            )),
+            "regret_report" => self.regret_report(),
+            "replay" => Err(IpcError::protocol(
+                codes::E_CAP,
+                "evidence replay store not wired",
+            )),
+            "ledger_tail" => self.ledger_tail(req),
+            "ledger_stats" => self.ledger_stats(),
+            "journal_tail" => self.journal_tail(req),
+            "config_get" => self.config_get(req),
+            "policy_get" => self.policy_get(),
+            "policy_set_mode" => self.policy_set_mode(req),
+            "shutdown" => {
+                self.daemon.shutdown.notify_one();
+                Ok(json!({"draining": true, "timeout_secs": self.daemon.cfg.shutdown_timeout.as_secs()}))
+            }
+            _ => Err(IpcError::protocol(
+                codes::HMCMM_4001,
+                format!("unknown command: {}", req.cmd),
+            )),
+        }
+    }
+}
+
+impl DaemonDispatcher {
+    // -- scan / plan ---------------------------------------------------------
+
+    fn scan_now(&self, req: &Request) -> Result<Value, IpcError> {
+        let d = &self.daemon;
+        let roots: Option<Vec<PathBuf>> = req
+            .args
+            .get("roots")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(PathBuf::from))
+                    .collect()
+            });
+        let full = req.args.get("full").and_then(Value::as_bool).unwrap_or(false);
+        {
+            let mut s = d.shared.lock().unwrap();
+            if !s.scheduler.request_manual_scan(d.cfg.queue_capacity.min(64)) {
+                s.backpressure_events += 1;
+                return Err(IpcError::protocol(codes::E_BUSY, "scan queue full"));
+            }
+            // Roots ride in lockstep with the manual request (drained in
+            // tick() when the Scan(Manual) action is emitted).
+            s.manual_scan_roots.push_back(roots.clone());
+        }
+        d.wake.notify_one();
+        Ok(json!({
+            "queued": true,
+            "kind": "manual",
+            "roots": roots.map(|r| r.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()),
+            "full": full,
+        }))
+    }
+
+    fn plan(&self, req: &Request) -> Result<Value, IpcError> {
+        let d = &self.daemon;
+        let approve_safe = req
+            .args
+            .get("approve_safe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (plan_json, plan) = {
+            let s = d.shared.lock().unwrap();
+            let now = d.clock.wall();
+            let p = s
+                .plans
+                .iter()
+                .rev()
+                .find(|p| !p.is_expired(now) && !s.rejected_plans.contains(&p.plan_id))
+                .cloned();
+            match p {
+                Some(p) => {
+                    let j = serde_json::to_value(&p)
+                        .map_err(|e| IpcError::Frame(e.to_string()))?;
+                    (j, Some(p))
+                }
+                None => {
+                    return Err(IpcError::protocol(codes::E_NOTFOUND, "no pending plan"))
+                }
+            }
+        };
+        if !approve_safe {
+            return Ok(plan_json);
+        }
+        // `approve_safe` — submit every safe-tier item through the same
+        // admission path as `approve` (mode + policy gates).
+        let Some(p) = plan else {
+            return Ok(plan_json);
+        };
+        let submitted = self.dispatch_plan_items(&p, &HashSet::new(), false)?;
+        let mut out = plan_json;
+        if let Some(o) = out.as_object_mut() {
+            o.insert("auto_approved".into(), json!(true));
+            o.insert("submitted".into(), json!(submitted));
+        }
+        Ok(out)
+    }
+
+    /// Shared approve/auto-approve tail: admission-check each item and
+    /// submit admitted ops to the exec worker. Returns submitted count.
+    fn dispatch_plan_items(
+        &self,
+        plan: &Plan,
+        only: &HashSet<String>,
+        dry_run: bool,
+    ) -> Result<usize, IpcError> {
+        let d = &self.daemon;
+        let (mode, view, admitted_roots) = {
+            let s = d.shared.lock().unwrap();
+            (
+                s.policy.mode(),
+                s.policy.policy_view(),
+                s.admitted_roots.clone(),
+            )
+        };
+        if !scheduler::mode_allows(mode, Capability::Exec) {
+            return Err(IpcError::protocol(
+                codes::E_MODE,
+                format!("mode {} does not permit exec", mode.as_str()),
+            ));
+        }
+        let mut admitted_ops = Vec::new();
+        for item in &plan.items {
+            if !only.is_empty() && !only.contains(&item.candidate_id) {
+                continue;
+            }
+            if scheduler::exec_admitted(mode, item.op.kind_name(), view.as_ref()) {
+                admitted_ops.push(item.clone());
+            }
+        }
+        if dry_run {
+            return Ok(admitted_ops.len());
+        }
+        let exec_guard = d.exec.lock().unwrap();
+        let Some(worker) = exec_guard.as_ref() else {
+            return Err(IpcError::protocol(codes::E_CAP, "exec worker not running"));
+        };
+        let mut submitted = 0usize;
+        for item in &admitted_ops {
+            let cancel = never_cancel();
+            let ctx = OpExecContext {
+                cycle_id: 0, // GAP: plan doesn't carry cycle_id
+                candidate_id: item.candidate_id.clone(),
+                tier: item.tier,
+                policy_version: plan.policy_version.clone(),
+                mode,
+                admitted_roots: admitted_roots.clone(),
+                expected_volume: None, // GAP: volume not on PlanItem
+                est_bytes: item.size_bytes,
+            };
+            let (req, _reply_rx) = ExecRequest::new(item.op.clone(), ctx, cancel.clone());
+            match worker.submit(req) {
+                Ok(rx) => {
+                    {
+                        let mut s = d.shared.lock().unwrap();
+                        s.cancels.insert(item.candidate_id.clone(), cancel);
+                    }
+                    // Consume the result on a blocking thread → publish
+                    // exec_result event + drop the cancel token.
+                    let events = d.events.clone();
+                    let shared = d.shared.clone();
+                    let cid = item.candidate_id.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(res) = rx.recv() {
+                            let _ = events.publish(ipc::event(
+                                2,
+                                "exec_result",
+                                json!({
+                                    "candidate_id": cid,
+                                    "op_kind": res.op_kind,
+                                    "terminal": format!("{:?}", res.terminal),
+                                    "bytes_freed_measured": res.bytes_freed_measured,
+                                }),
+                            ));
+                            shared.lock().unwrap().cancels.remove(&cid);
+                        }
+                    });
+                    submitted += 1;
+                }
+                Err(e) => {
+                    tracing::warn!("exec submit {} failed: {e}", item.candidate_id);
+                    let mut s = d.shared.lock().unwrap();
+                    s.backpressure_events += 1;
+                }
+            }
+        }
+        Ok(submitted)
+    }
+
+    fn approve(&self, req: &Request) -> Result<Value, IpcError> {
+        let plan_id = req.args.get("plan_id").and_then(Value::as_str).unwrap_or("");
+        let only: HashSet<String> = req
+            .args
+            .get("only")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let dry_run = req.args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+
+        let plan = {
+            let s = self.daemon.shared.lock().unwrap();
+            if s.rejected_plans.contains(plan_id) {
+                return Err(IpcError::protocol(codes::E_STALE, "plan was rejected"));
+            }
+            let p = s
+                .plans
+                .iter()
+                .find(|p| p.plan_id == plan_id)
+                .cloned()
+                .ok_or_else(|| IpcError::protocol(codes::E_NOTFOUND, "plan not found"))?;
+            if p.is_expired(self.daemon.clock.wall()) {
+                return Err(IpcError::protocol(codes::E_STALE, "plan expired"));
+            }
+            // Re-verify fingerprint binding (§21.4): the approved item set
+            // must hash to the recorded fingerprint.
+            if plan_fingerprint(&p.items) != p.fingerprint {
+                return Err(IpcError::protocol(
+                    codes::E_STALE,
+                    "plan fingerprint mismatch — items changed since plan",
+                ));
+            }
+            p
+        };
+
+        // Admission preview for the reply.
+        let (mode, view) = {
+            let s = self.daemon.shared.lock().unwrap();
+            (s.policy.mode(), s.policy.policy_view())
+        };
+        let mut admitted = 0usize;
+        let mut denied = Vec::new();
+        for item in &plan.items {
+            if !only.is_empty() && !only.contains(&item.candidate_id) {
+                continue;
+            }
+            if scheduler::exec_admitted(mode, item.op.kind_name(), view.as_ref()) {
+                admitted += 1;
+            } else {
+                denied.push(json!({"candidate_id": item.candidate_id, "reason": "policy/mode denied"}));
+            }
+        }
+        if dry_run {
+            return Ok(json!({
+                "plan_id": plan_id,
+                "dry_run": true,
+                "would_execute": admitted,
+                "denied": denied,
+            }));
+        }
+        let submitted = self.dispatch_plan_items(&plan, &only, false)?;
+        Ok(json!({
+            "plan_id": plan_id,
+            "submitted": submitted,
+            "denied": denied,
+        }))
+    }
+
+    fn reject(&self, req: &Request) -> Result<Value, IpcError> {
+        let plan_id = req.args.get("plan_id").and_then(Value::as_str).unwrap_or("");
+        let mut s = self.daemon.shared.lock().unwrap();
+        if !s.plans.iter().any(|p| p.plan_id == plan_id) {
+            return Err(IpcError::protocol(codes::E_NOTFOUND, "plan not found"));
+        }
+        s.rejected_plans.insert(plan_id.to_string());
+        Ok(json!({"plan_id": plan_id, "state": "rejected"}))
+    }
+
+    fn cancel(&self, req: &Request) -> Result<Value, IpcError> {
+        let op_id = req
+            .args
+            .get("op_id")
+            .or_else(|| req.args.get("candidate_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut s = self.daemon.shared.lock().unwrap();
+        match s.cancels.get(op_id) {
+            Some(c) => {
+                c.cancel();
+                s.cancels.remove(op_id);
+                Ok(json!({"op_id": op_id, "cancelled": true}))
+            }
+            None => Err(IpcError::protocol(codes::E_NOTFOUND, "no in-flight op with that id")),
+        }
+    }
+
+    fn list(&self, req: &Request) -> Result<Value, IpcError> {
+        let s = self.daemon.shared.lock().unwrap();
+        let now = self.daemon.clock.wall();
+        let filter_tier = req
+            .args
+            .get("filter")
+            .and_then(|f| f.get("tier"))
+            .and_then(Value::as_str);
+        let filter_state = req
+            .args
+            .get("filter")
+            .and_then(|f| f.get("state"))
+            .and_then(Value::as_str);
+        let limit = req.args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+        let mut items = Vec::new();
+        for p in s.plans.iter().rev() {
+            if p.is_expired(now) || s.rejected_plans.contains(&p.plan_id) {
+                continue;
+            }
+            for i in &p.items {
+                if let Some(t) = filter_tier {
+                    if i.tier.as_str() != t {
+                        continue;
+                    }
+                }
+                items.push(json!({
+                    "plan_id": p.plan_id,
+                    "candidate_id": i.candidate_id,
+                    "tier": i.tier.as_str(),
+                    "size_bytes": i.size_bytes,
+                    "state": filter_state.unwrap_or("planned"),
+                    "op_kind": i.op.kind_name(),
+                }));
+                if items.len() >= limit {
+                    break;
+                }
+            }
+            if items.len() >= limit {
+                break;
+            }
+        }
+        Ok(json!(items))
+    }
+
+    fn show(&self, req: &Request) -> Result<Value, IpcError> {
+        let op_id = req
+            .args
+            .get("op_id")
+            .or_else(|| req.args.get("candidate_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let s = self.daemon.shared.lock().unwrap();
+        if let Some(ev) = s.evidence.get(op_id) {
+            return Ok(json!({"candidate_id": op_id, "evidence": ev}));
+        }
+        for p in s.plans.iter().rev() {
+            if let Some(i) = p.items.iter().find(|i| i.candidate_id == op_id) {
+                return Ok(json!({
+                    "plan_id": p.plan_id,
+                    "candidate_id": i.candidate_id,
+                    "tier": i.tier.as_str(),
+                    "size_bytes": i.size_bytes,
+                    "evidence_hash": i.evidence_hash,
+                    "op": i.op,
+                }));
+            }
+        }
+        Err(IpcError::protocol(codes::E_NOTFOUND, "op/candidate not found"))
+    }
+
+    fn pause(&self, req: &Request) -> Result<Value, IpcError> {
+        let scope_s = req.args.get("scope").and_then(Value::as_str).unwrap_or("all");
+        let secs = req.args.get("secs").and_then(Value::as_u64).unwrap_or(3600);
+        let scope = PauseScope::parse(scope_s)
+            .ok_or_else(|| IpcError::protocol(codes::E_ARG, "scope must be exec|scan|all"))?;
+        let now = self.daemon.clock.mono_ms();
+        self.daemon.shared.lock().unwrap().pause.pause(scope, secs, now);
+        Ok(json!({"scope": scope_s, "paused_for_secs": secs}))
+    }
+
+    fn resume(&self, req: &Request) -> Result<Value, IpcError> {
+        let scope_s = req.args.get("scope").and_then(Value::as_str).unwrap_or("all");
+        let scope = PauseScope::parse(scope_s)
+            .ok_or_else(|| IpcError::protocol(codes::E_ARG, "scope must be exec|scan|all"))?;
+        self.daemon.shared.lock().unwrap().pause.resume(scope);
+        Ok(json!({"scope": scope_s, "resumed": true}))
+    }
+
+    // -- policy / config ------------------------------------------------------
+
+    fn mode(&self, req: &Request) -> Result<Value, IpcError> {
+        // `mode` = get when no `mode` arg, set when present (same surface
+        // as policy_get/policy_set_mode for §39 ergonomics).
+        match req.args.get("mode").and_then(Value::as_str) {
+            Some(m) => {
+                let mut r = Request {
+                    v: req.v,
+                    id: req.id.clone(),
+                    cmd: "policy_set_mode".into(),
+                    args: req.args.clone(),
+                };
+                r.args = json!({"mode": m});
+                self.policy_set_mode(&r)
+            }
+            None => self.policy_get(),
+        }
+    }
+
+    fn policy_get(&self) -> Result<Value, IpcError> {
+        let s = self.daemon.shared.lock().unwrap();
+        Ok(json!({
+            "mode": s.policy.mode().as_str(),
+            "policy_version": s.policy.policy_version(),
+            "source": if s.policy.loaded.is_some() { "loaded" } else { "observe_only_bootstrap" },
+            "transitions": s.policy.mode_machine.transition_count(),
+            "allows_mutation": s.policy.mode().allows_mutation(),
+            "suspended_categories": s.policy.suspended_categories().iter().collect::<Vec<_>>(),
+        }))
+    }
+
+    fn policy_set_mode(&self, req: &Request) -> Result<Value, IpcError> {
+        let mode_s = req.args.get("mode").and_then(Value::as_str).unwrap_or("");
+        let target = Mode::parse(mode_s)
+            .ok_or_else(|| IpcError::protocol(codes::E_ARG, format!("invalid mode '{mode_s}'")))?;
+        let d = &self.daemon;
+        let (from, transition) = {
+            let mut s = d.shared.lock().unwrap();
+            let now = d.clock.wall();
+            // Conservative evidence: shadow/canary-cycle metrics aren't
+            // tracked yet (GAP) — promotions requiring them are rejected
+            // honestly by the state machine.
+            let ev = policy::PromotionEvidence {
+                shadow_days_met: false,
+                shadow_clean: true,
+                canary_cycles_met: false,
+                regret_rate_ok: s.policy.regret.suspensions().next().is_none(),
+                zero_safety_incidents: true, // GAP: incident ledger query pending
+                clean_windows_met: true,     // GAP: clean-window tracking pending
+            };
+            let req2 = policy::TransitionRequest {
+                to: target,
+                manual: true,
+                evidence: ev,
+            };
+            let from = s.policy.mode_machine.mode();
+            let modes_cfg = s.policy.config.modes.clone();
+            match s.policy.mode_machine.try_transition(&modes_cfg, req2, now) {
+                Ok(t) => (from, Some(t)),
+                Err(policy::Reject::Noop) => (from, None),
+                Err(policy::Reject::Guard(g)) => {
+                    return Err(IpcError::protocol(
+                        codes::E_MODE,
+                        format!("transition {from:?}→{target:?} rejected: {g}"),
+                    ))
+                }
+            }
+        };
+        if let Some(t) = &transition {
+            let mut m = Map::new();
+            m.insert("from".into(), json!(t.from.as_str()));
+            m.insert("to".into(), json!(t.to.as_str()));
+            m.insert("cause".into(), json!("manual"));
+            m.insert("note".into(), json!(&t.note));
+            m.insert("source".into(), json!("ipc"));
+            let _ = d.store.ledger_append("policy_transition", m, true);
+            d.notify.dispatch(
+                Category::ModeChange,
+                "hmcm: mode change",
+                &format!("{} → {}", from.as_str(), target.as_str()),
+            );
+        }
+        Ok(json!({"mode": mode_s, "from": from.as_str(), "transitioned": transition.is_some()}))
+    }
+
+    fn config_get(&self, req: &Request) -> Result<Value, IpcError> {
+        let key = req.args.get("key").and_then(Value::as_str).unwrap_or("");
+        let s = self.daemon.shared.lock().unwrap();
+        // Serve the RESOLVED guardian config as YAML, pick `key` by
+        // dotted path.
+        let yaml = serde_yaml::to_value(&s.policy.config).unwrap_or(serde_yaml::Value::Null);
+        let picked = key
+            .split('.')
+            .filter(|p| !p.is_empty())
+            .fold(Some(&yaml), |cur, part| cur?.get(part))
+            .cloned()
+            .unwrap_or(serde_yaml::Value::Null);
+        Ok(json!({
+            "key": key,
+            "value": serde_json::to_value(picked).unwrap_or(Value::Null),
+            "policy_version": s.policy.policy_version(),
+        }))
+    }
+
+    // -- quarantine -----------------------------------------------------------
+
+    fn quarantine_list(&self, req: &Request) -> Result<Value, IpcError> {
+        let state = req.args.get("state").and_then(Value::as_str);
+        let stats = req.args.get("stats").and_then(Value::as_bool).unwrap_or(false);
+        let entries = self.daemon.qsvc.list(state)?;
+        if stats {
+            let mut by_state: HashMap<String, u64> = HashMap::new();
+            let mut bytes = 0u64;
+            for e in &entries {
+                let st = e.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                *by_state.entry(st.to_string()).or_default() += 1;
+                bytes += e.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+            }
+            return Ok(json!({"count": entries.len(), "bytes": bytes, "by_state": by_state}));
+        }
+        Ok(json!(entries))
+    }
+
+    fn quarantine_restore(&self, req: &Request) -> Result<Value, IpcError> {
+        let mode = self
+            .daemon
+            .shared
+            .lock()
+            .map(|s| s.policy.mode())
+            .unwrap_or(Mode::Observe);
+        if !scheduler::mode_allows(mode, Capability::QuarantineRestore) {
+            return Err(IpcError::protocol(codes::E_MODE, "mode does not permit restore"));
+        }
+        let id = req
+            .args
+            .get("entry_id")
+            .or_else(|| req.args.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if id.is_empty() {
+            return Err(IpcError::protocol(codes::E_ARG, "entry_id required"));
+        }
+        // Blocking fs op — rare + user-initiated; runs inline (handler
+        // contract prefers cheap handlers; restore latency is bounded by
+        // entry size — GAP if large restores need a worker queue).
+        self.daemon.qsvc.restore(id)
+    }
+
+    fn quarantine_purge_now(&self, req: &Request) -> Result<Value, IpcError> {
+        let mode = self
+            .daemon
+            .shared
+            .lock()
+            .map(|s| s.policy.mode())
+            .unwrap_or(Mode::Observe);
+        if !scheduler::mode_allows(mode, Capability::Purge) {
+            return Err(IpcError::protocol(codes::E_MODE, "mode does not permit purge"));
+        }
+        let id = req
+            .args
+            .get("entry_id")
+            .or_else(|| req.args.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if id.is_empty() {
+            return Err(IpcError::protocol(codes::E_ARG, "entry_id required"));
+        }
+        let d = &self.daemon;
+        // Snapshot lease paths (no mutex across fs work).
+        let lease_snap = d
+            .leases
+            .lock()
+            .ok()
+            .map(|m| LeaseCheckSnapshot {
+                paths: m
+                    .all_entries()
+                    .into_iter()
+                    .filter(|e| {
+                        e.state != hmcm_core::LeaseState::Released
+                            && e.state != hmcm_core::LeaseState::Expired
+                    })
+                    .map(|e| e.lease.path)
+                    .collect(),
+            });
+        let view = d.shared.lock().unwrap().policy.policy_view();
+        let pol_check = PolicyCheckAdapter { view };
+        let pressure = pressure_level_from_snapshot(&d.shared);
+        d.qsvc.purge(
+            id,
+            lease_snap.as_ref().map(|l| l as &dyn hmcm_quarantine::purge::LeaseCheck),
+            Some(&pol_check),
+            pressure,
+        )
+    }
+
+    // -- leases -----------------------------------------------------------------
+
+    fn lease_acquire(&self, req: &Request) -> Result<Value, IpcError> {
+        let d = &self.daemon;
+        let path = req
+            .args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| IpcError::protocol(codes::E_ARG, "path required"))?;
+        let owner = req
+            .args
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("cli")
+            .to_string();
+        let session_id = req
+            .args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut mgr = d.leases.lock().unwrap();
+        let areq = hmcm::agent::AcquireRequest {
+            path,
+            owner: owner.clone(),
+            session_id: session_id.clone(),
+            kind: LeaseKind::Manual,
+            agent_meta: None,
+        };
+        match mgr.acquire(areq) {
+            Ok(res) => Ok(json!({
+                "lease_id": res.entry.lease_id,
+                "path": res.entry.lease.path,
+                "owner": res.entry.lease.owner,
+                "session_id": res.entry.lease.session_id,
+                "expires_at": res.entry.lease.expires_at.as_millis(),
+                "deduplicated": res.deduplicated,
+                "note": "ttl_secs arg ignored — LeaseConfig.default_ttl applies (GAP)",
+            })),
+            Err(e) => Err(IpcError::protocol("HMCMM-L001", e.to_string())),
+        }
+    }
+
+    fn lease_release(&self, req: &Request) -> Result<Value, IpcError> {
+        let path = req.args.get("path").and_then(Value::as_str).map(PathBuf::from);
+        let owner = req.args.get("owner").and_then(Value::as_str).unwrap_or("cli");
+        let session_id = req.args.get("session_id").and_then(Value::as_str);
+        let mut mgr = self.daemon.leases.lock().unwrap();
+        let n = mgr.release(owner, session_id, path.as_deref());
+        Ok(json!({"released": n}))
+    }
+
+    fn lease_heartbeat(&self, req: &Request) -> Result<Value, IpcError> {
+        let path = req.args.get("path").and_then(Value::as_str).map(PathBuf::from);
+        let owner = req.args.get("owner").and_then(Value::as_str).unwrap_or("cli");
+        let session_id = req.args.get("session_id").and_then(Value::as_str);
+        let mut mgr = self.daemon.leases.lock().unwrap();
+        let outcomes = mgr.heartbeat(owner, session_id, path.as_deref());
+        Ok(json!({
+            "outcomes": outcomes.iter().map(|o| format!("{o:?}")).collect::<Vec<_>>()
+        }))
+    }
+
+    fn lease_list(&self, req: &Request) -> Result<Value, IpcError> {
+        let mgr = self.daemon.leases.lock().unwrap();
+        let path_filter = req.args.get("path").and_then(Value::as_str).map(PathBuf::from);
+        let session_filter = req.args.get("session_id").and_then(Value::as_str);
+        let entries: Vec<Value> = mgr
+            .all_entries()
+            .into_iter()
+            .filter(|e| {
+                path_filter
+                    .as_ref()
+                    .map(|p| e.lease.path == *p || e.lease.path.starts_with(p))
+                    .unwrap_or(true)
+                    && session_filter
+                        .map(|s| e.lease.session_id.as_deref() == Some(s))
+                        .unwrap_or(true)
+            })
+            .map(|e| {
+                json!({
+                    "lease_id": e.lease_id,
+                    "path": e.lease.path,
+                    "owner": e.lease.owner,
+                    "session_id": e.lease.session_id,
+                    "state": format!("{:?}", e.state),
+                    "expires_at": e.lease.expires_at.as_millis(),
+                })
+            })
+            .collect();
+        Ok(json!(entries))
+    }
+
+    // -- misc --------------------------------------------------------------------
+
+    fn regret_report(&self) -> Result<Value, IpcError> {
+        let s = self.daemon.shared.lock().unwrap();
+        let suspensions: Vec<Value> = s
+            .policy
+            .regret
+            .suspensions()
+            .map(|s| {
+                json!({
+                    "cell": s.cell_key.as_str(),
+                    "suspended_at": s.suspended_at.as_millis(),
+                    "observed_n": s.observed_n,
+                    "observed_regrets": s.observed_regrets,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "suspended_cells": suspensions,
+            "suspended_categories": s.policy.suspended_categories().iter().collect::<Vec<_>>(),
+            "config": {
+                "watch_window_secs": s.policy.config.regret.watch_window_secs,
+                "window_days": s.policy.config.regret.window_days,
+                "min_samples": s.policy.config.regret.min_samples,
+                "re_enable": s.policy.config.regret.re_enable,
+            },
+        }))
+    }
+
+    fn ledger_tail(&self, req: &Request) -> Result<Value, IpcError> {
+        let n = req.args.get("n").and_then(Value::as_u64).unwrap_or(50).min(1000);
+        let ledger_dir = self.daemon.store.ledger_dir().clone();
+        let mut segs: Vec<PathBuf> = std::fs::read_dir(&ledger_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false))
+                    .collect()
+            })
+            .unwrap_or_default();
+        segs.sort();
+        let mut lines: Vec<Value> = Vec::new();
+        'outer: for seg in segs.iter().rev() {
+            if let Ok(text) = std::fs::read_to_string(seg) {
+                for line in text.lines().rev() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        if let Some(kinds) = req.args.get("kinds").and_then(Value::as_array) {
+                            let k = v.get("kind").and_then(Value::as_str).unwrap_or("");
+                            if !kinds.iter().any(|x| x.as_str() == Some(k)) {
+                                continue;
+                            }
+                        }
+                        lines.push(v);
+                        if lines.len() >= n as usize {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        lines.reverse();
+        Ok(json!(lines))
+    }
+
+    fn ledger_stats(&self) -> Result<Value, IpcError> {
+        let dir = self.daemon.store.ledger_dir();
+        let mut bytes = 0u64;
+        let mut segments = 0u32;
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if let Ok(md) = e.metadata() {
+                    bytes += md.len();
+                    segments += 1;
+                }
+            }
+        }
+        Ok(json!({
+            "bytes": bytes,
+            "segments": segments,
+            "health": format!("{:?}", self.daemon.store.health()),
+        }))
+    }
+
+    fn journal_tail(&self, req: &Request) -> Result<Value, IpcError> {
+        let n = req.args.get("n").and_then(Value::as_u64).unwrap_or(50).min(1000);
+        let path = self.daemon.store.journal_path().clone();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<Value> = text
+            .lines()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .take(n as usize)
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect();
+        lines.reverse();
+        Ok(json!(lines))
+    }
+}

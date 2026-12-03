@@ -16,6 +16,7 @@ hmcm-store.workspace = true
 hmcm-scan.workspace = true
 hmcm-exec.workspace = true
 hmcm-macos.workspace = true
+hmcm-quarantine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

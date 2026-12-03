@@ -10,8 +10,12 @@
 //! - monitor.rs        : self-monitor thresholds (6f8, §47)
 //! - launchd_svc.rs    : plist gen + install/uninstall/status (7ob, §40)
 //! - notify_dispatch.rs: S45 catalog + throttle + ledger records (baz.1)
-//! - run.rs            : minimal daemon bootstrap (GAP: e4h owns the
-//!                       full process model / scheduler topology)
+//! - run.rs            : `run_daemon` delegate → daemon::Daemon (e4h)
+//! - daemon.rs         : process model — scheduler tick loop, scan
+//!                       pipeline, lease sweeper, exec worker, IPC
+//!                       dispatcher, FSEvents, §40 shutdown (e4h)
+//! - scheduler.rs      : lib-side tick planner (TickInput → TickPlan,
+//!                       mode gate, pause, cycle tracker) (e4h)
 //!
 //! p3F owns agent*/lease/hook internals — not touched here.
 
@@ -22,14 +26,14 @@
 #![allow(dead_code)]
 
 mod cli;
+mod daemon;
 mod doctor;
 mod hook_shim;
 mod instance;
-mod ipc;
+use hmcm::{ipc, paths};
 mod launchd_svc;
 mod monitor;
 mod notify_dispatch;
-mod paths;
 mod run;
 
 use clap::Parser;
