@@ -10,6 +10,8 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use rusqlite::OptionalExtension;
+
 use crate::db::Db;
 use crate::journal::{Journal, JournalSeq};
 use crate::ledger::{Ledger, LedgerHealth};
@@ -102,6 +104,17 @@ pub enum StoreCmd {
     ReviewVerdictsForRequest {
         request_id: String,
         reply: Sender<Result<Vec<ReviewVerdictRow>, HmcmError>>,
+    },
+    /// meta KV read (throttle state, feature flags, misc daemon state).
+    MetaGet {
+        key: String,
+        reply: Sender<Result<Option<String>, HmcmError>>,
+    },
+    /// meta KV upsert.
+    MetaSet {
+        key: String,
+        value: String,
+        reply: Sender<Result<(), HmcmError>>,
     },
     /// Graceful shutdown.
     Shutdown,
@@ -258,6 +271,30 @@ impl Store {
                         }
                         StoreCmd::ReviewVerdictsForRequest { request_id, reply } => {
                             let r = review_verdicts_for_request(db.conn(), &request_id);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::MetaGet { key, reply } => {
+                            let r = db
+                                .conn()
+                                .query_row(
+                                    "SELECT value FROM meta WHERE key=?1",
+                                    [&key],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()
+                                .map_err(|e| HmcmError::Internal(format!("meta get: {e}")));
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::MetaSet { key, value, reply } => {
+                            let r = db
+                                .conn_mut()
+                                .execute(
+                                    "INSERT INTO meta (key, value) VALUES (?1,?2)
+                                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                    rusqlite::params![key, value],
+                                )
+                                .map(|_| ())
+                                .map_err(|e| HmcmError::Internal(format!("meta set: {e}")));
                             let _ = reply.send(r);
                         }
                         StoreCmd::Shutdown => break,
@@ -471,6 +508,28 @@ impl Store {
         rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
+    /// Read a `meta` KV value (None if absent).
+    pub fn meta_get(&self, key: &str) -> Result<Option<String>, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::MetaGet { key: key.to_string(), reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Upsert a `meta` KV value.
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<(), HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::MetaSet {
+                key: key.to_string(),
+                value: value.to_string(),
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv().map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
     /// Current ledger health (read-side; may lag one record).
     pub fn health(&self) -> LedgerHealth {
         *self.health.lock().unwrap()
@@ -649,7 +708,6 @@ fn review_request_get(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<Option<ReviewRequestRow>, HmcmError> {
-    use rusqlite::OptionalExtension;
     let row = conn
         .query_row(
             &format!("SELECT {REVIEW_REQUEST_COLS} FROM review_requests WHERE id=?1"),

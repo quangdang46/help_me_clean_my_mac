@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS quarantine_entries (
   journal_seqs TEXT NOT NULL,
   quarantined_at INTEGER, expires_at INTEGER,
   restored_at INTEGER, purged_at INTEGER,
+  -- §8.2 v2 fields (absorbed from hmcm-quarantine index.rs workaround)
+  fs_fsid INTEGER, src_parent_dev INTEGER, src_parent_ino INTEGER,
+  volume_id TEXT, entry_json TEXT,
   UNIQUE(plan_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_q_state ON quarantine_entries(state, expires_at);

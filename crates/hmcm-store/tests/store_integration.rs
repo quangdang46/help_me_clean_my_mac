@@ -499,3 +499,34 @@ fn review_request_verdict_lifecycle() {
     assert_eq!(store2.review_verdicts_for_request("R1").unwrap().len(), 2);
     store2.shutdown();
 }
+
+#[test]
+fn meta_kv_get_set_upsert() {
+    let d = tmpdir();
+    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+
+    assert_eq!(store.meta_get("notify.throttle").unwrap(), None);
+    store.meta_set("notify.throttle", "{\"cat\":{\"n\":3}}").unwrap();
+    assert_eq!(
+        store.meta_get("notify.throttle").unwrap().as_deref(),
+        Some("{\"cat\":{\"n\":3}}")
+    );
+    // upsert replaces
+    store.meta_set("notify.throttle", "{\"cat\":{\"n\":4}}").unwrap();
+    assert_eq!(
+        store.meta_get("notify.throttle").unwrap().as_deref(),
+        Some("{\"cat\":{\"n\":4}}")
+    );
+    // unrelated keys independent
+    store.meta_set("feature.flag", "on").unwrap();
+    assert_eq!(store.meta_get("feature.flag").unwrap().as_deref(), Some("on"));
+    store.shutdown();
+
+    // durable across reopen
+    let (store2, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    assert_eq!(
+        store2.meta_get("notify.throttle").unwrap().as_deref(),
+        Some("{\"cat\":{\"n\":4}}")
+    );
+    store2.shutdown();
+}
