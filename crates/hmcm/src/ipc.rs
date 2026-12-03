@@ -778,7 +778,19 @@ impl IpcClient {
     pub async fn call_v(&self, v: u32, cmd: &str, args: Value) -> Result<Value, IpcError> {
         let mut stream = tokio::net::UnixStream::connect(&self.path)
             .await
-            .map_err(IpcError::Transport)?;
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    IpcError::Transport(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "hmcm daemon is not running (socket: {}) — start with: hmcm service install",
+                            self.path.display()
+                        ),
+                    ))
+                } else {
+                    IpcError::Transport(e)
+                }
+            })?;
         let id = uuid::Uuid::now_v7().to_string();
         let req = request(v, Some(&id), cmd, args);
         write_frame(&mut stream, &req).await?;
