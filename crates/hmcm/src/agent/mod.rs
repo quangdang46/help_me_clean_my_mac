@@ -15,9 +15,14 @@
 //! - [`installer`]— agent hook installer (bead k2f, spec §26.3):
 //!   idempotent JSON merge into per-agent settings files driven by the
 //!   adapter TOML `[[hooks]]` `events` list; `--dry-run`/doctor.
+//! - [`ipc_handlers`]— §26.3 hook-shim IPC commands `lease_scan` /
+//!   `lease_release_candidate`: debounced scan hints via `ScanHintSink`
+//!   + SessionEnd release-candidate verification through `RegistryProbe`.
+//!   Fail-closed on degraded store / poisoned lock.
 
 pub mod config;
 pub mod installer;
+pub mod ipc_handlers;
 pub mod manager;
 pub mod pollers;
 pub mod probe;
@@ -27,6 +32,9 @@ pub mod sweeper;
 pub use config::LeaseConfig;
 pub use manager::{
     AcquireRequest, AcquireResult, HeartbeatOutcome, LeaseEntry, LeaseManager, SweepReport,
+};
+pub use ipc_handlers::{
+    HandlerError, LeaseIpcHandlers, NoopScanSink, ScanHint, ScanHintSink, ScanScope,
 };
 pub use probe::{NoopProbe, ProbeResult, RegistryProbe};
 pub use store::{LeaseKey, LeaseStore, MemoryLeaseStore, PersistedLease};

@@ -5,5 +5,8 @@
 //! lives here so hooks/daemon/tests can link the library.
 
 pub mod agent;
+pub mod ipc;
+pub mod paths;
 pub mod policy;
+pub mod scheduler;
 pub mod worktree_ops;
