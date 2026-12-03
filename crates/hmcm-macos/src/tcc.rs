@@ -35,7 +35,9 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::error::MacOsError;
 
@@ -108,7 +110,28 @@ pub fn tcc_status(root: &Path) -> TccStatus {
 
 fn tcc_status_cached(root: &Path, quiet: bool) -> TccStatus {
     let key = (root.to_path_buf(), quiet);
-    cached(key, || probe(root, quiet))
+    cached(key, || probe_bounded(root, quiet))
+}
+
+/// Bound for one probe. `open(2)`/`opendir` can pend FOREVER on
+/// TCC-protected dirs under launchd — the kernel consent evaluation
+/// can't complete for the launchd-responsible unsigned binary (same
+/// stall class as the walker's openat hang, fixed by TimeoutFsOps).
+/// These probes run at daemon boot OUTSIDE the scan's TimeoutFsOps
+/// wrapper, so they need their own bound.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run `probe` on a helper thread; on timeout report `Unknown`
+/// (conservative — unproven is not denied). A timed-out thread stays
+/// parked inside the kernel call; bounded by the small per-boot probe
+/// count, same trade-off as TimeoutFsOps.
+fn probe_bounded(root: &Path, quiet: bool) -> TccStatus {
+    let root = root.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(probe(&root, quiet));
+    });
+    rx.recv_timeout(PROBE_TIMEOUT).unwrap_or(TccStatus::Unknown)
 }
 
 fn probe(root: &Path, quiet: bool) -> TccStatus {
