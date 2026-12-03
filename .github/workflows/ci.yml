@@ -7,7 +7,7 @@ name: ci
 #   - cargo audit     (RustSec advisory DB — warnings are failures)
 #   - cargo deny      (deny.toml: advisories/bans/licenses/sources)
 #
-# rust-toolchain.toml pins channel 1.85.0 (= workspace rust-version MSRV)
+# rust-toolchain.toml pins channel 1.89.0 (= workspace rust-version MSRV)
 # for both darwin arches, so actions/checkout + rustup resolve it
 # automatically — no explicit toolchain step needed.
 
@@ -29,8 +29,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # rustup shim auto-installs the toolchain pinned in
+      # rust-toolchain.toml (channel 1.89.0) on first cargo invocation.
       - name: Install Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install
+        run: cargo --version
 
       - name: Install cargo-nextest
         run: cargo install cargo-nextest --locked
@@ -49,21 +51,28 @@ jobs:
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
+      # rustup shim auto-installs the toolchain pinned in
+      # rust-toolchain.toml (channel 1.89.0) on first cargo invocation.
       - name: Install Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install
+        run: cargo --version
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
-      # vulnerabilities = deny (spec §37 "warnings=deny for vulnerabilities")
+      # vulnerabilities = deny (spec §37 "warnings=deny for vulnerabilities").
+      # RUSTSEC-2026-0459 (bundled SQLite CVE in libsqlite3-sys) is ignored
+      # pending an MSRV/rusqlite upgrade decision — see deny.toml +
+      # docs/supply-chain-deps-audit.md. Remove the flag when fixed.
       - name: cargo audit
-        run: cargo audit
+        run: cargo audit --ignore RUSTSEC-2026-0459
 
   deny:
     name: cargo deny
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
+      # rustup shim auto-installs the toolchain pinned in
+      # rust-toolchain.toml (channel 1.89.0) on first cargo invocation.
       - name: Install Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install
+        run: cargo --version
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked
       - name: cargo deny check

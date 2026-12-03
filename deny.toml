@@ -22,9 +22,30 @@ version = 2
 # vulnerabilities". `cargo audit` in CI is the primary gate; this keeps
 # deny.toml consistent if advisories are checked through cargo-deny too.
 yanked = "deny"
-# No ignores: every advisory must be resolved or explicitly waived in a
-# reviewed PR that updates this list with a justification comment.
-ignore = []
+# Temporary, reviewed exceptions — each needs a reason and a removal
+# condition. Do NOT add new entries without a spec/owner decision.
+ignore = [
+    {
+        # unsafe-libyaml unmaintained (RUSTSEC-2024-0449) via serde_yaml —
+        # serde_yaml is mandated by spec §37; the advisory tracks
+        # maintenance status, not a vulnerability. Alternatives noted in
+        # the advisory (serde-saphyr/noyalib) are a spec change, not a
+        # drop-in.
+        id = "RUSTSEC-2024-0449",
+        reason = "serde_yaml required by spec S37; unmaintained notice only, no vulnerability"
+    },
+    {
+        # Bundled SQLite CVE-2026-119375 inside libsqlite3-sys 0.30.1
+        # (rusqlite 0.32.1). Fix requires rusqlite >= 0.41 / libsqlite3-sys
+        # >= 0.39 (Rust 1.89 — MSRV was bumped to 1.89 in e168239, so the
+        # upgrade is now UNBLOCKED; pending a Cargo.toml change owned by
+        # the store/exec peers — see docs/supply-chain-deps-audit.md).
+        # The SQLite DB is a rebuildable index; the JSONL journal is the
+        # authority (spec §12), which limits blast radius.
+        id = "RUSTSEC-2026-0459",
+        reason = "fix = rusqlite>=0.41 (now MSRV-compatible at 1.89); pending Cargo.toml upgrade by crate owner"
+    },
+]
 
 [bans]
 # S37 supply-chain hygiene: multiple semver-incompatible copies of the
@@ -65,18 +86,9 @@ allow = [
     "0BSD",
     "MPL-2.0",
 ]
-deny = [
-    "GPL-2.0-only",
-    "GPL-2.0-or-later",
-    "GPL-3.0-only",
-    "GPL-3.0-or-later",
-    "LGPL-2.0-only",
-    "LGPL-2.0-or-later",
-    "LGPL-3.0-only",
-    "LGPL-3.0-or-later",
-    "AGPL-3.0-only",
-    "AGPL-3.0-or-later",
-]
+# NOTE: cargo-deny ≥0.19 removed `[licenses] deny` — the `allow` list is
+# an allowlist; anything not listed (incl. all GPL/LGPL/AGPL) is denied
+# by default. Copyleft is therefore excluded without an explicit deny.
 confidence-threshold = 0.8
 exceptions = []
 

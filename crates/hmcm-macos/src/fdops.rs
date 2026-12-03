@@ -85,6 +85,40 @@ pub mod consts {
     pub const ENOTCAPABLE: c_int = 107;
 }
 
+// ---------------------------------------------------------------------------
+// Compile-time flag-value pins (bead baz.2, spec §37 / S52.4)
+// ---------------------------------------------------------------------------
+//
+// These asserts pin the *bit values* of every version-gated flag against
+// the SDK/XNU definitions verified by the probe harnesses
+// (docs/probes/o-flags.md on macOS 26.4; docs/probes/fsflags-getattrlistbulk.md).
+// A mismatch means the constant drifted from the kernel ABI — a hard
+// compile error, not a runtime surprise.
+//
+// IMPORTANT: this pins VALUES only, never AVAILABILITY. The probe docs
+// are explicit that these flags exist in SDK headers before kernels
+// enforce them (O_RESOLVE_BENEATH/RENAME_RESOLVE_BENEATH are 26.x;
+// enforcement on 15.x is unverified). Availability is decided at RUNTIME
+// by `caps::probe()` — never by `sw_vers`, SDK version, or compile-time
+// `cfg` gates. Do not "fix" a caps probe failure by adding a compile-time
+// version check.
+const _: () = {
+    // O_NOFOLLOW_ANY — macOS 11+ (libc-provided; assert the ABI value).
+    assert!(consts::O_NOFOLLOW_ANY == 0x2000_0000);
+    // O_RESOLVE_BENEATH — open(2)/openat(2) only; same bit as FMARK.
+    assert!(consts::O_RESOLVE_BENEATH == 0x0000_1000);
+    // AT_SYMLINK_NOFOLLOW_ANY — *at(2) flags arg.
+    assert!(consts::AT_SYMLINK_NOFOLLOW_ANY == 0x0000_0800);
+    // AT_RESOLVE_BENEATH — *at(2) flags arg; collides with O_UNIQUE, must
+    // never be OR-ed into an oflag (probe o-flags §3).
+    assert!(consts::AT_RESOLVE_BENEATH == 0x0000_2000);
+    // renameatx_np(2) flags.
+    assert!(consts::RENAME_NOFOLLOW_ANY == 0x0000_0010);
+    assert!(consts::RENAME_RESOLVE_BENEATH == 0x0000_0020);
+    // errno: ENOTCAPABLE = 107 on macOS (declared manually in probe).
+    assert!(consts::ENOTCAPABLE == 107);
+};
+
 /// `openat(dirfd, name, flags, mode)`.
 ///
 /// `flags`/`mode` pass through raw — compose with [`consts`] plus
