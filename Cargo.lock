@@ -514,6 +514,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmcm-quarantine"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmcm-core",
+ "hmcm-macos",
+ "hmcm-store",
+ "hmcm-testkit",
+ "libc",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "hmcm-scan"
 version = "0.1.0"
 dependencies = [

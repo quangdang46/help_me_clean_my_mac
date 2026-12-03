@@ -6,6 +6,7 @@ members = [
     "crates/hmcm-scan",
     "crates/hmcm-exec",
     "crates/hmcm-macos",
+    "crates/hmcm-quarantine",
     "crates/hmcm",
     "crates/hmcm-testkit",
     # crates/hmcm-probe is intentionally standalone (own [workspace] table)
@@ -46,6 +47,7 @@ hmcm-store = { path = "crates/hmcm-store" }
 hmcm-scan = { path = "crates/hmcm-scan" }
 hmcm-exec = { path = "crates/hmcm-exec" }
 hmcm-macos = { path = "crates/hmcm-macos" }
+hmcm-quarantine = { path = "crates/hmcm-quarantine" }
 hmcm-testkit = { path = "crates/hmcm-testkit" }
 
 [profile.release]
