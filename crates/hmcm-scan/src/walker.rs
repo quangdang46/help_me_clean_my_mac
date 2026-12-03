@@ -429,7 +429,7 @@ fn collect_proc(
 /// Build the per-directory child-name lists (shared `Arc`s) and ancestor
 /// contexts, then fold every entry into a [`WalkedCandidate`].
 fn build_candidates(
-    entries: &[WalkedEntry],
+    entries: Vec<WalkedEntry>,
     above_root_names: &[Arc<Vec<OsString>>],
     collected_at: Timestamp,
     resolver: &mut VolumeResolver<'_>,
@@ -441,8 +441,13 @@ fn build_candidates(
     // child_lists[i] = names of entry i's direct children (empty Arc for
     // non-dirs). One allocation per directory — shared by all its children
     // as their `sibling_names` and by deeper descendants as ancestor level.
+    // `parents[i]` preserves the parent chain so `entries` can be consumed
+    // below — peak memory becomes max(forest, candidates) instead of
+    // forest+candidates (sgv: ~1.36GB daemon peak on a 1.1M-entry root).
     let mut child_lists: Vec<Arc<Vec<OsString>>> = Vec::with_capacity(n);
+    let mut parents: Vec<u32> = Vec::with_capacity(n);
     for e in entries.iter() {
+        parents.push(e.parent);
         if e.kind == EntryKind::Dir && e.first_child != NONE {
             let mut names = Vec::new();
             let mut c = e.first_child;
@@ -457,7 +462,7 @@ fn build_candidates(
     }
 
     let mut out = Vec::with_capacity(n);
-    for (i, e) in entries.iter().enumerate() {
+    for (i, e) in entries.into_iter().enumerate() {
         // sibling_names = names inside parent dir (includes self — the
         // classifier uses it as a membership set; documented).
         let sibling_names = if e.parent != NONE {
@@ -478,7 +483,7 @@ fn build_candidates(
         while ancestor_names.len() < ANCESTOR_DEPTH {
             if anc != NONE {
                 ancestor_names.push(child_lists[anc as usize].clone());
-                anc = entries[anc as usize].parent;
+                anc = parents[anc as usize];
             } else {
                 match above_root_names.get(above_idx) {
                     Some(l) => {
@@ -567,9 +572,40 @@ fn build_candidates(
             ancestor_names,
             child_names,
         });
+
+        // sgv: entries are consumed (boxed) so their heap frees
+        // progressively, but libmalloc retains freed pages as resident.
+        // Periodic pressure relief returns them so peak RSS tracks the
+        // live set (remaining entries + candidates built so far) instead
+        // of the union of everything ever touched.
+        if i & 0xFFFF == 0xFFFF {
+            trim_malloc_pressure();
+        }
     }
     let _ = fs; // reserved for future per-entry probes
     out
+}
+
+/// Return freed libmalloc pages to the OS (macOS `malloc_zone_pressure_
+/// relief`; no-op elsewhere). Called periodically while consuming the
+/// entry forest so resident memory tracks live allocations.
+#[inline]
+fn trim_malloc_pressure() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // Not exposed by the libc crate; exported by libsystem_malloc.
+        // Releases freed magazine/region pages back to the OS.
+        extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut libc::malloc_zone_t,
+                goal: usize,
+            ) -> usize;
+        }
+        malloc_zone_pressure_relief(libc::malloc_default_zone(), 0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +648,6 @@ pub fn scan_root(
     let mut events: Vec<WalkEvent> = Vec::new();
     let mut stats = WalkStats::default();
     let tree = walk_tree(fs, &canon, &root_meta, cfg, clock, &mut events, &mut stats)?;
-
     // Subtree aggregation — reverse preorder pass.
     let mut entries = tree.entries;
     aggregate(&mut entries);
@@ -623,13 +658,12 @@ pub fn scan_root(
     // Candidates + volume resolution.
     let mut resolver = VolumeResolver::new(fs, vol);
     let candidates = build_candidates(
-        &entries,
+        entries,
         &tree.above_root_names,
         collected_at,
         &mut resolver,
         fs,
     );
-
     let fd_sweep_completed = proc_sweep.fd_sweep_completed;
     Ok(WalkResult {
         root: root.to_path_buf(),
@@ -1061,3 +1095,4 @@ mod tests {
         assert!(!input.ancestor_names.is_empty());
     }
 }
+
