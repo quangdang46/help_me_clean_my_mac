@@ -533,7 +533,6 @@ dependencies = [
  "hmcm-macos",
  "hmcm-store",
  "hmcm-testkit",
- "libc",
  "proptest",
  "serde",
  "serde_json",
