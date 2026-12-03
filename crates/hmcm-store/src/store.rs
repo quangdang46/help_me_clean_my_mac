@@ -170,7 +170,10 @@ impl Store {
             .spawn(move || {
                 let mut journal = match Journal::open(&journal_path_w, &*clock_w) {
                     Ok((j, _)) => j,
-                    Err(_) => return,
+                    Err(_) => {
+                        *health_w.lock().unwrap() = LedgerHealth::Failed;
+                        return;
+                    }
                 };
                 let mut ledger = match Ledger::open(&ledger_dir_w) {
                     Ok(l) => l,
@@ -546,7 +549,13 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        self.shutdown();
+        // Clones share the worker via `worker: Arc`. Only the LAST clone
+        // may shut it down — an early clone drop (e.g. a per-connection
+        // StoreLeaseStore) must not kill persistence for survivors.
+        // Explicit `shutdown()` is unaffected: it is global by contract.
+        if Arc::strong_count(&self.worker) == 1 {
+            self.shutdown();
+        }
     }
 }
 

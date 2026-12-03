@@ -530,3 +530,27 @@ fn meta_kv_get_set_upsert() {
     );
     store2.shutdown();
 }
+
+#[test]
+fn store_clone_drop_does_not_kill_shared_worker() {
+    // Regression: Store::clone shares the worker; dropping one clone must
+    // NOT shut it down for the survivors (smoke bug: per-connection
+    // StoreLeaseStore drop -> "store worker gone" on lease persist).
+    let d = tmpdir();
+    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    {
+        let clone = store.clone();
+        clone.meta_set("clone.key", "x").unwrap();
+        // clone drops here — worker must survive
+    }
+    store.meta_set("survivor.key", "y").unwrap();
+    assert_eq!(
+        store.meta_get("survivor.key").unwrap().as_deref(),
+        Some("y")
+    );
+    assert_eq!(
+        store.meta_get("clone.key").unwrap().as_deref(),
+        Some("x")
+    );
+    store.shutdown();
+}
