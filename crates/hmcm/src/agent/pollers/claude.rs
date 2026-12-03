@@ -140,7 +140,7 @@ impl ClaudePoller {
     pub fn for_home(home: &Path) -> Self {
         ClaudePoller::new(
             Arc::new(FsClaudeJsonSource::new(home.join(DEFAULT_CLAUDE_SESSIONS_DIR))),
-            Arc::new(super::KillPidProbe),
+            Arc::new(super::ProcPidProbe),
         )
     }
 
@@ -211,7 +211,7 @@ impl SessionPoller for ClaudePoller {
             };
 
             let state = match f.pid {
-                Some(pid) => match self.pid_probe.liveness(pid) {
+                Some(pid) => match self.pid_probe.liveness_for(pid, "claude") {
                     PidLiveness::Alive => {
                         f.status.clone().unwrap_or_else(|| "active".into())
                     }

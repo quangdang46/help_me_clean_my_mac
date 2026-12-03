@@ -128,37 +128,130 @@ pub enum PidLiveness {
     Unknown,
 }
 
-/// PID liveness seam. Production impl is [`KillPidProbe`] (`kill(pid,0)`);
-/// tests inject fakes. `proc_pidinfo`-backed probes can implement the
-/// same trait (see `hmcm_macos::proc::pidinfo_shortbsdinfo`).
+/// PID liveness seam. Production impl is [`ProcPidProbe`] (kill(0)
+/// fast-path + proc-identity disambiguation); [`KillPidProbe`] remains
+/// the bare `kill(pid,0)` probe. `liveness_for` carries the expected
+/// agent binary name so PID-reuse can be detected; the default impl
+/// ignores it (existence-only verdict).
 pub trait PidProbe: Send + Sync {
     fn liveness(&self, pid: u32) -> PidLiveness;
+
+    /// Liveness scoped to a session: `expected` is the agent binary name
+    /// the lock/registry PID should belong to ("devin", "claude", …).
+    /// A live PID whose process identity does NOT match is `Dead` —
+    /// the PID was reused by an unrelated process.
+    fn liveness_for(&self, pid: u32, _expected: &str) -> PidLiveness {
+        self.liveness(pid)
+    }
 }
 
 /// `kill(pid, 0)` liveness: signal-0 permission/existence probe.
 /// Cross-uid safe (EPERM still proves the pid exists). Limitation:
-/// zombies answer `Alive` — PID-reuse/zombie exclusion is the proc
-/// evidence layer's job (`hmcm-macos::proc` filters `p_stat == SZOMB`).
+/// zombies answer `Alive`, and a REUSED pid is indistinguishable —
+/// use [`ProcPidProbe`] for session-lock liveness.
 pub struct KillPidProbe;
 
 impl PidProbe for KillPidProbe {
     fn liveness(&self, pid: u32) -> PidLiveness {
-        if pid == 0 {
-            return PidLiveness::Dead;
-        }
-        // SAFETY: `kill` with sig 0 performs error checking only; `pid`
-        // is a plain pid_t value, no pointer involved.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc == 0 {
-            return PidLiveness::Alive;
-        }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::ESRCH) => PidLiveness::Dead,
-            // EPERM: process exists but is owned by another uid/root.
-            Some(libc::EPERM) => PidLiveness::Alive,
-            _ => PidLiveness::Unknown,
+        kill0_liveness(pid)
+    }
+}
+
+fn kill0_liveness(pid: u32) -> PidLiveness {
+    if pid == 0 {
+        return PidLiveness::Dead;
+    }
+    // SAFETY: `kill` with sig 0 performs error checking only; `pid`
+    // is a plain pid_t value, no pointer involved.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return PidLiveness::Alive;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => PidLiveness::Dead,
+        // EPERM: process exists but is owned by another uid/root.
+        Some(libc::EPERM) => PidLiveness::Alive,
+        _ => PidLiveness::Unknown,
+    }
+}
+
+/// Process-identity-aware probe: `kill(pid,0)` fast-path, then — only
+/// when the pid exists — a `hmcm_macos::proc` identity check. The lock
+/// file stores ONLY a pid, so the disambiguator is the process name:
+/// `PROC_PIDT_SHORTBSDINFO` comm + `PROC_PIDPATHINFO` exe basename must
+/// match the expected agent binary. Both flavors are cross-uid allowed,
+/// so reuse detection works even for other-uid holders.
+///
+/// Verdicts: name match → `Alive`; provable non-match → `Dead` (PID
+/// reused — not the session's process); proc evidence unobtainable →
+/// `Unknown` (possible life, never proof of death).
+pub struct ProcPidProbe;
+
+impl PidProbe for ProcPidProbe {
+    fn liveness(&self, pid: u32) -> PidLiveness {
+        kill0_liveness(pid)
+    }
+
+    fn liveness_for(&self, pid: u32, expected: &str) -> PidLiveness {
+        match self.liveness(pid) {
+            PidLiveness::Alive => proc_identity(pid, expected),
+            v => v,
         }
     }
+}
+
+/// Does process `pid` look like the `expected` agent binary? Gathers
+/// comm (`pbsi_comm`, ≤16 chars) and exe basename; either matching is
+/// sufficient. `Dead` only on a PROVABLE non-match — empty/absent
+/// evidence yields `Unknown`, not death.
+fn proc_identity(pid: u32, expected: &str) -> PidLiveness {
+    let i32pid = pid as i32;
+    let mut names: Vec<String> = Vec::new();
+    let mut gone = false;
+
+    match hmcm_macos::proc::pidinfo_shortbsdinfo(i32pid) {
+        Ok(Some(info)) => {
+            if !info.comm.is_empty() {
+                names.push(info.comm);
+            }
+        }
+        // Ok(None) = gone/zombie-zeroed between kill(0) and now.
+        Ok(None) => gone = true,
+        Err(_) => {}
+    }
+    match hmcm_macos::proc::pidinfo_pathinfo(i32pid) {
+        Ok(Some(p)) => {
+            if let Some(b) = p.file_name().and_then(|s| s.to_str()) {
+                names.push(b.to_string());
+            }
+        }
+        Ok(None) if names.is_empty() => gone = true,
+        _ => {}
+    }
+
+    if gone {
+        return PidLiveness::Dead;
+    }
+    if names.is_empty() {
+        return PidLiveness::Unknown;
+    }
+    if names.iter().any(|n| proc_name_matches(n, expected)) {
+        PidLiveness::Alive
+    } else {
+        PidLiveness::Dead
+    }
+}
+
+/// Name match tolerant of comm's 16-char truncation and exe suffixes
+/// (`devin-1.2`, `devin-cli`): exact, prefix-of-have, or have-is-prefix
+/// of want (truncated comm) — case-insensitive.
+fn proc_name_matches(have: &str, want: &str) -> bool {
+    let h = have.trim().to_ascii_lowercase();
+    let w = want.trim().to_ascii_lowercase();
+    if h.is_empty() || w.is_empty() {
+        return false;
+    }
+    h == w || h.starts_with(&w) || (h.len() >= 4 && w.starts_with(&h))
 }
 
 /// Batch consumer seam — the agent layer implements this to feed poller
@@ -285,7 +378,7 @@ pub fn spawn(
 mod tests {
     use super::*;
     use hmcm_core::clock::Timestamp;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn session(agent: &str) -> AgentSession {
         AgentSession {
@@ -364,6 +457,89 @@ mod tests {
         assert_eq!(KillPidProbe.liveness(std::process::id()), PidLiveness::Alive);
         // pid 0 is never a valid session holder.
         assert_eq!(KillPidProbe.liveness(0), PidLiveness::Dead);
+    }
+
+    // ----- ProcPidProbe: PID-reuse identity (bead help_me_clean_my_mac-alm) --
+
+    /// Spawn `sleep` under an arbitrary binary name by copying /bin/sleep
+    /// into `dir/name` — comm/exe basename then read as `name`, standing
+    /// in for an agent process without needing a real agent install.
+    fn spawn_named(dir: &Path, name: &str, secs: u64) -> std::process::Child {
+        let bin = dir.join(name);
+        std::fs::copy("/bin/sleep", &bin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::process::Command::new(&bin)
+            .arg(secs.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn proc_pid_probe_detects_reused_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut unrelated = spawn_named(tmp.path(), "sleep", 30);
+        let mut agentish = spawn_named(tmp.path(), "devin", 30);
+
+        let probe = ProcPidProbe;
+        let unrelated_pid = unrelated.id();
+        let agent_pid = agentish.id();
+
+        // Bare kill(0) cannot tell them apart — both exist.
+        assert_eq!(probe.liveness(unrelated_pid), PidLiveness::Alive);
+        assert_eq!(probe.liveness(agent_pid), PidLiveness::Alive);
+        // KillPidProbe's liveness_for defaults to existence-only too.
+        assert_eq!(
+            KillPidProbe.liveness_for(unrelated_pid, "devin"),
+            PidLiveness::Alive
+        );
+
+        // Identity check: `sleep` is provably NOT the devin agent → Dead.
+        assert_eq!(
+            probe.liveness_for(unrelated_pid, "devin"),
+            PidLiveness::Dead,
+            "reused pid held by unrelated `sleep` must not read as session-alive"
+        );
+        // A process whose comm/exe basename matches → Alive.
+        assert_eq!(probe.liveness_for(agent_pid, "devin"), PidLiveness::Alive);
+        // Matching is per-agent: the same pid is Dead for a different agent.
+        assert_eq!(probe.liveness_for(agent_pid, "claude"), PidLiveness::Dead);
+
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        let _ = agentish.kill();
+        let _ = agentish.wait();
+    }
+
+    #[test]
+    fn proc_pid_probe_dead_and_zero_pids() {
+        let probe = ProcPidProbe;
+        assert_eq!(probe.liveness_for(0, "devin"), PidLiveness::Dead);
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        c.wait().unwrap();
+        assert_eq!(
+            probe.liveness_for(c.id(), "devin"),
+            PidLiveness::Dead,
+            "reaped pid must be dead for every expected name"
+        );
+    }
+
+    #[test]
+    fn proc_name_matches_rules() {
+        assert!(proc_name_matches("devin", "devin"));
+        assert!(proc_name_matches("Devin", "devin"));
+        assert!(proc_name_matches("devin-cli", "devin"));
+        assert!(proc_name_matches("devin", "Devin-1.2")); // truncated comm
+        assert!(!proc_name_matches("sleep", "devin"));
+        assert!(!proc_name_matches("node", "claude"));
+        assert!(!proc_name_matches("", "devin"));
+        assert!(!proc_name_matches("devin", ""));
     }
 
     #[test]

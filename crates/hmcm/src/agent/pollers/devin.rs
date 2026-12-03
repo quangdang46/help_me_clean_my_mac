@@ -346,7 +346,7 @@ impl DevinPoller {
         DevinPoller::new(
             Arc::new(SqliteSessionsDb::new(cli.join("sessions.db"))),
             Arc::new(FsLockSource::new(cli.join("session_locks"))),
-            Arc::new(super::KillPidProbe),
+            Arc::new(super::ProcPidProbe),
         )
     }
 }
@@ -411,7 +411,7 @@ impl SessionPoller for DevinPoller {
 
             let (pid, state) = match lock.and_then(|l| l.pid) {
                 Some(p) => {
-                    let st = match self.pid_probe.liveness(p) {
+                    let st = match self.pid_probe.liveness_for(p, "devin") {
                         PidLiveness::Alive => "active",
                         PidLiveness::Dead => "crashed",
                         PidLiveness::Unknown => "unknown",
@@ -441,7 +441,9 @@ impl SessionPoller for DevinPoller {
             .filter(|l| {
                 !matched_slugs.contains(&l.slug.as_str())
                     && l.pid
-                        .map(|p| self.pid_probe.liveness(p) == PidLiveness::Alive)
+                        .map(|p| {
+                            self.pid_probe.liveness_for(p, "devin") == PidLiveness::Alive
+                        })
                         .unwrap_or(false)
             })
             .count();

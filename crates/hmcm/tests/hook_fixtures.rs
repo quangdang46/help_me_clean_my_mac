@@ -15,10 +15,9 @@
 //!     rusqlite in a tempdir; `DevinPoller` + `SqliteSessionsDb` +
 //!     `FsLockSource` read it exactly as the daemon does.
 //!   stale_lock_pid_reused            → `session_locks/*.lock` whose PID is
-//!     held by an UNRELATED live process. GAP: `KillPidProbe` is `kill(pid,0)`
-//!     only — it cannot distinguish reuse, so the session is reported
-//!     `"active"`. Documented below; the proc-evidence layer is the intended
-//!     disambiguator and is not yet wired into `PidProbe`.
+//!     held by an UNRELATED live process. `ProcPidProbe` verifies process
+//!     IDENTITY (comm/exe basename via hmcm-macos proc pidinfo), so the
+//!     reused PID reports `"crashed"`, not `"active"`.
 //!   hook_stdin_malformed             → malformed / truncated / garbage /
 //!     oversized / never-closing stdin through the REAL `hmcm hook` binary:
 //!     always exit 0, never crash, never hang (T18).
@@ -32,7 +31,9 @@ use std::time::{Duration, Instant};
 
 use hmcm::agent::installer::{self, InstallOptions};
 use hmcm::agent::pollers::devin::{DevinPoller, FsLockSource, SqliteSessionsDb};
-use hmcm::agent::pollers::{KillPidProbe, PidLiveness, PidProbe, SessionPoller};
+use hmcm::agent::pollers::{
+    KillPidProbe, PidLiveness, PidProbe, ProcPidProbe, SessionPoller,
+};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -374,6 +375,26 @@ fn spawn_sleep(secs: u64) -> Child {
         .expect("spawn sleep")
 }
 
+/// Spawn `sleep` under an agent-looking binary name (copy of /bin/sleep in
+/// `dir`): comm/exe basename read as `name`, standing in for the real agent
+/// process that legitimately holds a session lock — no agent install needed.
+fn spawn_agentish(dir: &Path, name: &str, secs: u64) -> Child {
+    let bin = dir.join(name);
+    std::fs::copy("/bin/sleep", &bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    Command::new(&bin)
+        .arg(secs.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn agentish")
+}
+
 /// A guaranteed-dead PID: spawn+reap a child, then confirm Dead.
 fn dead_pid() -> u32 {
     let mut c = Command::new("true").spawn().unwrap();
@@ -391,14 +412,19 @@ fn devin_sessions_db_and_stale_lock_pid_reused() {
     let db = build_sessions_db(&cli);
     let locks = cli.join("session_locks");
 
-    // Live unrelated processes whose PIDs populate the locks.
+    // Live processes whose PIDs populate the locks. `sess-active` and the
+    // orphan lock are held by a process NAMED like the agent (devin) —
+    // ProcPidProbe verifies identity, so only those read as alive.
     let mut live_children: Vec<Child> = Vec::new();
-    let active_child = spawn_sleep(60);
+    let active_child = spawn_agentish(tmp.path(), "devin", 60);
     let reused_child = spawn_sleep(60);
+    let orphan_child = spawn_agentish(tmp.path(), "devin-orphan", 60);
     let active_pid = active_child.id();
     let reused_pid = reused_child.id();
+    let orphan_pid = orphan_child.id();
     live_children.push(active_child);
     live_children.push(reused_child);
+    live_children.push(orphan_child);
 
     write_lock(&locks, "sess-active", &active_pid.to_string());
     write_lock(&locks, "sess-crashed", &dead_pid().to_string());
@@ -406,13 +432,13 @@ fn devin_sessions_db_and_stale_lock_pid_reused() {
     write_lock(&locks, "sess-reused", &reused_pid.to_string());
     // Unparseable lock content → pid None → must degrade, never panic.
     write_lock(&locks, "sess-dbonly", "{\"pid\":\"not-a-number\"}");
-    // Orphan lock (no db row) with a live pid → warning path.
-    write_lock(&locks, "sess-orphan", &std::process::id().to_string());
+    // Orphan lock (no db row) with a live agent-named pid → warning path.
+    write_lock(&locks, "sess-orphan", &orphan_pid.to_string());
 
     let poller = DevinPoller::new(
         Arc::new(SqliteSessionsDb::new(&db)),
         Arc::new(FsLockSource::new(&locks)),
-        Arc::new(KillPidProbe),
+        Arc::new(ProcPidProbe),
     );
     let report = poller.poll();
 
@@ -459,22 +485,21 @@ fn devin_sessions_db_and_stale_lock_pid_reused() {
     );
 
     // --- stale_lock_pid_reused -------------------------------------------
-    // GAP (documented, NOT fixed here — production change belongs to a
-    // dedicated bead): `KillPidProbe::liveness` is `kill(pid, 0)` — it proves
-    // the PID EXISTS, not that it is the session's process. A reused PID
-    // held by an unrelated process is therefore reported "active".
-    // The intended disambiguator is the proc-evidence layer
-    // (hmcm-macos::proc pidinfo: comm/exe match), not yet wired into PidProbe.
+    // FIXED (bead help_me_clean_my_mac-alm): `ProcPidProbe::liveness_for`
+    // runs kill(pid,0) then verifies process IDENTITY — comm/exe basename
+    // must match the expected agent binary ("devin"). The reused pid is
+    // held by an unrelated `sleep`, so it is Dead for session purposes →
+    // the session reports "crashed", not "active".
     let reused = get("sess-reused").expect("sess-reused emitted");
     eprintln!(
-        "[stale_lock_pid_reused] GAP: reused pid {} (unrelated `sleep`) reported state={}",
+        "[stale_lock_pid_reused] reused pid {} (unrelated `sleep`) reported state={}",
         reused_pid, reused.state
     );
     assert_eq!(reused.pid, Some(reused_pid));
     assert_eq!(
-        reused.state, "active",
-        "CURRENT BEHAVIOR (gap): kill(pid,0) cannot detect PID reuse — \
-         an unrelated live process is misread as session liveness"
+        reused.state, "crashed",
+        "reused pid held by an unrelated process must report crashed, \
+         not active — kill(pid,0) alone cannot detect PID reuse"
     );
 
     for mut c in live_children.drain(..) {
