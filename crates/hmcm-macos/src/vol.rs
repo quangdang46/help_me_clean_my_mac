@@ -126,25 +126,39 @@ fn fixed_str<const N: usize>(raw: &[libc::c_char; N]) -> String {
         .into_owned()
 }
 
-/// `getmntinfo(&mntbuf, MNT_NOWAIT)` → owned `Vec<MountEntry>`.
+/// Mount list via `getfsstat` into a caller-allocated buffer.
 ///
-/// # Safety
-/// `getmntinfo` returns a malloc'd array owned by the caller; we copy all
-/// fields into Rust values and `libc::free` the buffer before returning,
-/// so no kernel pointer escapes this function.
+/// NOT `getmntinfo`: on macOS 26.4 the kernel/libsystem caches the
+/// getmntinfo result buffer internally and returns the SAME pointer on
+/// repeat calls — a second `free(3)` aborts the process
+/// (`_xzm_free_abort`, verified empirically; see
+/// `tests/debug_attrs.rs::raw_getmntinfo_twice`). `getfsstat` takes a
+/// caller buffer, has no hidden ownership, and behaves identically.
 pub fn list_mounts() -> Result<Vec<MountEntry>> {
-    let mut mntbuf: *mut libc::statfs = std::ptr::null_mut();
-    // SAFETY: getmntinfo allocates *mntbuf on success; we free it below.
-    let n = unsafe { libc::getmntinfo(&mut mntbuf, libc::MNT_NOWAIT) };
+    // probe count
+    let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, 0) };
     if n < 0 {
-        return Err(last_errno("getmntinfo"));
+        return Err(last_errno("getfsstat"));
     }
-    if n == 0 || mntbuf.is_null() {
+    if n == 0 {
         return Ok(Vec::new());
     }
-    // SAFETY: mntbuf points to n valid statfs entries until we free it.
-    let slice = unsafe { std::slice::from_raw_parts(mntbuf, n as usize) };
-    let mut out = Vec::with_capacity(n as usize);
+    let sz = std::mem::size_of::<libc::statfs>();
+    let bufsize = (n as usize) * sz;
+    let mntbuf = unsafe { libc::malloc(bufsize) } as *mut libc::statfs;
+    if mntbuf.is_null() {
+        return Err(last_errno("malloc"));
+    }
+    // SAFETY: mntbuf is a valid allocation of bufsize bytes; getfsstat
+    // writes at most bufsize bytes of statfs entries.
+    let filled = unsafe { libc::getfsstat(mntbuf, bufsize as libc::c_int, 0) };
+    if filled < 0 {
+        unsafe { libc::free(mntbuf as *mut libc::c_void) };
+        return Err(last_errno("getfsstat"));
+    }
+    // SAFETY: mntbuf points to `filled` valid statfs entries.
+    let slice = unsafe { std::slice::from_raw_parts(mntbuf, filled as usize) };
+    let mut out = Vec::with_capacity(filled as usize);
     for st in slice {
         out.push(MountEntry {
             mount_point: path_from_cstr_array(&st.f_mntonname),
@@ -157,7 +171,7 @@ pub fn list_mounts() -> Result<Vec<MountEntry>> {
             bavail: st.f_bavail,
         });
     }
-    // SAFETY: mntbuf was allocated by getmntinfo; free exactly once.
+    // SAFETY: mntbuf was allocated by malloc above; free exactly once.
     unsafe { libc::free(mntbuf as *mut libc::c_void) };
     Ok(out)
 }

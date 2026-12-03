@@ -82,7 +82,7 @@ pub(crate) const NONE: u32 = u32::MAX;
 // ---------------------------------------------------------------------------
 
 /// Which budget fired — carried inside `WalkEventKind::BudgetExhausted`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BudgetKind {
     /// `max_depth` (or the fd-budget-derived depth cap) reached.
     MaxDepth,
@@ -205,7 +205,6 @@ pub(crate) struct WalkedEntry {
     pub parent: u32,
     pub depth: u32,
     pub kind: EntryKind,
-    pub is_symlink: bool,
     // ---- self metadata (BulkEntry / root FsMeta)
     pub fs_flags: FsFlags,
     pub ext_flags: Option<u64>,
@@ -310,7 +309,6 @@ impl WalkedEntry {
             parent,
             depth,
             kind,
-            is_symlink: e.is_symlink,
             fs_flags: e.fs_flags,
             ext_flags: e.ext_flags,
             logical_data_bytes: e.logical_data_bytes,
@@ -357,7 +355,6 @@ impl WalkedEntry {
             parent: NONE,
             depth: 0,
             kind,
-            is_symlink: false,
             fs_flags: meta.fs_flags,
             ext_flags: meta.ext_flags,
             logical_data_bytes: meta.logical_data_bytes,
@@ -407,8 +404,10 @@ pub(crate) fn aggregate(entries: &mut [WalkedEntry]) {
         }
         let pi = p as usize;
         debug_assert!(pi < i, "parent must precede child in preorder");
-        let e = &entries[i];
-        let pe = &mut entries[pi];
+        // pi < i ⇒ disjoint slices via split_at_mut.
+        let (head, tail) = entries.split_at_mut(i);
+        let e = &tail[0];
+        let pe = &mut head[pi];
         pe.agg_size += e.agg_size;
         pe.agg_alloc += e.agg_alloc;
         pe.agg_entries += e.agg_entries;
@@ -429,36 +428,56 @@ pub(crate) fn aggregate(entries: &mut [WalkedEntry]) {
 // fd accounting — live dir-fd counter for `fd_budget` enforcement
 // ---------------------------------------------------------------------------
 
-/// RAII wrapper: increments `live` on wrap, decrements on drop. `Clone`
-/// re-wraps (increments) so pending `OpenChild` tasks keep the parent fd
-/// alive exactly as long as needed (§23.2 fd discipline).
+/// RAII wrapper counting DISTINCT open dir fds in `live`. `Clone`
+/// shares the same underlying fd — it bumps a per-fd refcount, NOT
+/// `live`, so N pending `OpenChild` tasks on one parent still count as
+/// ONE open fd (the OS reality `fd_budget` bounds). `live` decrements
+/// only when the last clone drops.
+struct FdState {
+    refs: AtomicUsize,
+}
+
 struct CountedFd {
     inner: SharedFd,
+    state: Arc<FdState>,
     live: Arc<AtomicUsize>,
 }
 
 impl CountedFd {
     fn wrap(inner: SharedFd, live: Arc<AtomicUsize>) -> Self {
         live.fetch_add(1, Ordering::SeqCst);
-        CountedFd { inner, live }
+        CountedFd {
+            inner,
+            state: Arc::new(FdState {
+                refs: AtomicUsize::new(1),
+            }),
+            live,
+        }
     }
 }
 
 impl Clone for CountedFd {
     fn clone(&self) -> Self {
-        CountedFd::wrap(self.inner.clone(), self.live.clone())
+        self.state.refs.fetch_add(1, Ordering::SeqCst);
+        CountedFd {
+            inner: self.inner.clone(),
+            state: self.state.clone(),
+            live: self.live.clone(),
+        }
     }
 }
 
 impl Drop for CountedFd {
     fn drop(&mut self) {
-        self.live.fetch_sub(1, Ordering::SeqCst);
+        if self.state.refs.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
 impl std::ops::Deref for CountedFd {
-    type Target = dyn Fd;
-    fn deref(&self) -> &dyn Fd {
+    type Target = dyn Fd + 'static;
+    fn deref(&self) -> &Self::Target {
         &*self.inner
     }
 }
@@ -513,7 +532,6 @@ pub(crate) struct WalkTree {
     /// context only — collected via `open_dir_pinned` + one bounded
     /// `bulk_entries` each; failures yield empty lists + event.
     pub above_root_names: Vec<Arc<Vec<OsString>>>,
-    pub stats: WalkStats,
 }
 
 fn emit(
@@ -639,9 +657,11 @@ pub(crate) fn walk_tree(
     // -- root fd -------------------------------------------------------------
     let root_fd = CountedFd::wrap(fs.open_dir_pinned(canon_root)?, live.clone());
     stats.dirs_opened += 1;
-    stats.fd_peak = stats.fd_peak.max(live.load() as u32);
+    stats.fd_peak = stats.fd_peak.max(live.load(Ordering::SeqCst) as u32);
     stack.push(Task::Enumerate { fd: root_fd, dir: 0 });
 
+    // Tree links are u32 indices — hard ceiling regardless of config.
+    let entry_cap = cfg.max_entries_total.min(u32::MAX as u64 - 1);
     let mut stop: Option<BudgetKind> = None;
     // Set `stop` once and emit the BudgetExhausted event exactly once per kind.
     macro_rules! set_stop {
@@ -705,7 +725,7 @@ pub(crate) fn walk_tree(
                 continue;
             }
         }
-        stats.fd_peak = stats.fd_peak.max(live.load() as u32);
+        stats.fd_peak = stats.fd_peak.max(live.load(Ordering::SeqCst) as u32);
 
         match task {
             Task::OpenChild { parent, name, child } => {
@@ -718,7 +738,7 @@ pub(crate) fn walk_tree(
                     Ok(raw) => {
                         let fd = CountedFd::wrap(raw, live.clone());
                         stats.dirs_opened += 1;
-                        stats.fd_peak = stats.fd_peak.max(live.load() as u32);
+                        stats.fd_peak = stats.fd_peak.max(live.load(Ordering::SeqCst) as u32);
                         // Escape verification: re-stat (dirfd,name); the
                         // CURRENT dirent must still be the same (dev,ino) dir
                         // the bulk enumeration reported.
@@ -798,7 +818,6 @@ pub(crate) fn walk_tree(
                     (e.canon.clone(), e.depth, entries.len())
                 };
                 let mut dir_recorded = 0usize;
-                let mut cap_notified = false;
                 let mut pages = 0usize;
                 // Lazy dedup set — only built if a SECOND page arrives
                 // (guards restart-style impls; normal case pays nothing).
@@ -811,18 +830,17 @@ pub(crate) fn walk_tree(
                 'pages: loop {
                     pages += 1;
                     if pages > MAX_BULK_PAGES_PER_DIR {
-                        if !cap_notified {
-                            cap_notified = true;
-                            emit(
-                                events,
-                                stats,
-                                WalkEventKind::DirEntryCap {
-                                    limit: cfg.max_entries_per_dir,
-                                },
-                                &dir_canon,
-                                dir_depth,
-                            );
-                        }
+                        // Each cap site breaks immediately ⇒ at most one
+                        // DirEntryCap per directory.
+                        emit(
+                            events,
+                            stats,
+                            WalkEventKind::DirEntryCap {
+                                limit: cfg.max_entries_per_dir,
+                            },
+                            &dir_canon,
+                            dir_depth,
+                        );
                         break;
                     }
                     if stop.is_some() {
@@ -832,18 +850,15 @@ pub(crate) fn walk_tree(
                     let remaining_dir =
                         cfg.max_entries_per_dir.saturating_sub(dir_recorded);
                     if remaining_dir == 0 {
-                        if !cap_notified {
-                            cap_notified = true;
-                            emit(
-                                events,
-                                stats,
-                                WalkEventKind::DirEntryCap {
-                                    limit: cfg.max_entries_per_dir,
-                                },
-                                &dir_canon,
-                                dir_depth,
-                            );
-                        }
+                        emit(
+                            events,
+                            stats,
+                            WalkEventKind::DirEntryCap {
+                                limit: cfg.max_entries_per_dir,
+                            },
+                            &dir_canon,
+                            dir_depth,
+                        );
                         break;
                     }
                     let want = remaining_dir;
@@ -891,7 +906,7 @@ pub(crate) fn walk_tree(
                             }
                         }
                         // Global per-pass entry budget.
-                        if stats.entries_seen >= cfg.max_entries_total {
+                        if stats.entries_seen >= entry_cap {
                             set_stop!(
                                 BudgetKind::MaxEntriesTotal,
                                 &dir_canon,
@@ -1025,6 +1040,5 @@ pub(crate) fn walk_tree(
     Ok(WalkTree {
         entries,
         above_root_names,
-        stats: std::mem::take(stats),
     })
 }

@@ -43,7 +43,8 @@ use hmcm_core::fingerprint::PathFingerprint;
 use hmcm_core::traits::{FsOps, ProcOps, ProcPathRef, VolumeOps};
 use hmcm_core::types::{EntryKind, FsFlags, FsMeta};
 use hmcm_core::verdict::StructuralSignals;
-use hmcm_core::volume::{MountInfo, VolumeKey};
+use hmcm_core::traits::MountInfo;
+use hmcm_core::volume::VolumeKey;
 
 use crate::classify::{AuditReport, ClassifyInput};
 use crate::evidence::CandidateWalk;
@@ -649,7 +650,7 @@ mod tests {
     use hmcm_core::clock::Clock;
     use hmcm_core::traits::FsOps;
     use hmcm_core::types::FsMeta;
-    use hmcm_core::{ProcInfo, ProcRelation};
+    use hmcm_core::ProcInfo;
     use hmcm_testkit::fakeclock::ManualClock;
     use hmcm_testkit::fakefs::FakeFs;
     use hmcm_testkit::mocks::{MockProcOps, MockVolumeOps};
@@ -904,7 +905,7 @@ mod tests {
                     canonical: Some(PathBuf::from("/scan/proj/target/a.o")),
                     dev: 1,
                     ino: 0, // unknown ino → path-prefix match only
-                    relation: ProcRelation::Fd,
+                    relation: hmcm_core::traits::ProcRelation::Fd,
                 }],
             );
         let clk = clock();
