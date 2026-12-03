@@ -1,5 +1,6 @@
 //! Live smoke test — real macOS syscalls through `MacOsPal`.
-//! Run: `HMCM_LIVE_MACOS=1 cargo test -p hmcm-macos --test live_smoke -- --nocapture`
+//! All tests are `#[ignore]` + gated on `HMCM_LIVE_MACOS=1` (bead 158).
+//! Run: `HMCM_LIVE_MACOS=1 cargo test -p hmcm-macos --test live_smoke -- --ignored --nocapture`
 
 #![cfg(target_os = "macos")]
 
@@ -14,6 +15,7 @@ fn live() -> bool {
 }
 
 #[test]
+#[ignore = "live macOS FFI: HMCM_LIVE_MACOS=1 cargo test -- --ignored"]
 fn pal_fs_ops_smoke() {
     if !live() {
         return;
@@ -45,6 +47,7 @@ fn pal_fs_ops_smoke() {
 }
 
 #[test]
+#[ignore = "live macOS FFI: HMCM_LIVE_MACOS=1 cargo test -- --ignored"]
 fn pal_volume_ops_smoke() {
     if !live() {
         return;
@@ -68,6 +71,7 @@ fn pal_volume_ops_smoke() {
 }
 
 #[test]
+#[ignore = "live macOS FFI: HMCM_LIVE_MACOS=1 cargo test -- --ignored"]
 fn pal_proc_ops_smoke() {
     if !live() {
         return;
@@ -90,6 +94,7 @@ fn pal_proc_ops_smoke() {
 }
 
 #[test]
+#[ignore = "live macOS FFI: HMCM_LIVE_MACOS=1 cargo test -- --ignored"]
 fn pal_canonicalize_and_exists() {
     if !live() {
         return;
@@ -103,6 +108,7 @@ fn pal_canonicalize_and_exists() {
 }
 
 #[test]
+#[ignore = "live macOS FFI: HMCM_LIVE_MACOS=1 cargo test -- --ignored"]
 fn vol_attrs_bisect() {
     if !live() {
         return;
@@ -145,6 +151,7 @@ fn vol_attrs_bisect() {
 }
 
 #[test]
+#[ignore = "live macOS FFI: HMCM_LIVE_MACOS=1 cargo test -- --ignored"]
 fn vol_attrs_hexdump() {
     if !live() {
         return;

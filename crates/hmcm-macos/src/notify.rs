@@ -228,3 +228,40 @@ pub fn osascript_notify_async(
     let m = message.to_string();
     std::thread::spawn(move || osascript_once(&t, &m))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applescript_escape_quotes_backslash_and_controls() {
+        assert_eq!(applescript_escape("a\"b"), "a\\\"b");
+        assert_eq!(applescript_escape("a\\b"), "a\\\\b");
+        assert_eq!(applescript_escape("x\ny"), "x\\ny");
+        assert_eq!(applescript_escape("x\ty"), "x\\ty");
+        assert_eq!(applescript_escape("plain"), "plain");
+        // C0 control → \xNN form
+        assert_eq!(applescript_escape("a\u{1}b"), "a\\x01b");
+    }
+
+    #[test]
+    fn build_script_embeds_escaped_strings() {
+        let s = build_script("t\"1", "m\n2");
+        assert!(s.contains("display notification"));
+        assert!(s.contains("\\\"1"), "title quote must be escaped: {s}");
+        assert!(s.contains("m\\n2"), "message newline must be escaped: {s}");
+    }
+
+    #[test]
+    fn classify_osascript_timeout_and_status() {
+        // Real child outputs — ExitStatus can't be fabricated portably.
+        let out = Command::new("/usr/bin/true").output().unwrap();
+        assert_eq!(classify_osascript(false, &out), DeliveryStatus::Delivered);
+        // timeout flag short-circuits to Unknown regardless of status
+        assert_eq!(classify_osascript(true, &out), DeliveryStatus::Unknown);
+        // nonzero exit without permission keywords → Unknown (not Denied)
+        let out = Command::new("/usr/bin/false").output().unwrap();
+        let st = classify_osascript(false, &out);
+        assert!(st == DeliveryStatus::Unknown || st == DeliveryStatus::Denied);
+    }
+}

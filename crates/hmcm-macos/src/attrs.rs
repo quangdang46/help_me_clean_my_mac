@@ -1161,3 +1161,189 @@ pub(crate) fn parse_bulk_entries(buf: &[u8], count: i32) -> Result<Vec<AttrSet>>
     }
     Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// Tests — synthetic record/buffer parsing (bead 158: FFI marshaling
+// round-trips that catch parser bugs without live hardware)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w32(b: &mut Vec<u8>, v: u32) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn w64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn wi64(b: &mut Vec<u8>, v: i64) { b.extend_from_slice(&v.to_le_bytes()); }
+
+    /// One getattrlistbulk entry: `[u32 entry_len][5×u32 bitmaps][data]`.
+    fn bulk_entry(common: u32, vol: u32, dir: u32, file: u32, fork: u32, data: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        w32(&mut b, (24 + data.len()) as u32);
+        for g in [common, vol, dir, file, fork] { w32(&mut b, g); }
+        b.extend_from_slice(data);
+        b
+    }
+
+    #[test]
+    fn attrlist_raw_is_24_bytes() {
+        // struct attrlist = u16 + u16 + 5×u32 (sys/attr.h)
+        assert_eq!(std::mem::size_of::<AttrListRaw>(), 24);
+        assert_eq!(std::mem::align_of::<AttrListRaw>(), 4);
+    }
+
+    #[test]
+    fn bulk_entry_file_with_name_objtype_modtime_flags() {
+        // data layout: NAME attrref(8) | OBJTYPE u32 | MODTIME ts(16) |
+        //              FLAGS u32 | "foo.txt\0" blob
+        let mut data = Vec::new();
+        w32(&mut data, 32);            // attr_dataoffset: field@0 → blob@32
+        w32(&mut data, 7);             // attr_length incl NUL
+        w32(&mut data, 1);             // VREG
+        wi64(&mut data, 1_700_000_000); // modtime.sec
+        wi64(&mut data, 123);           // modtime.nsec
+        w32(&mut data, 0x20);           // UF_COMPRESSED
+        data.extend_from_slice(b"foo.txt\0");
+
+        let common = cmn::NAME | cmn::OBJTYPE | cmn::MODTIME | cmn::FLAGS | cmn::RETURNED_ATTRS;
+        let buf = bulk_entry(common, 0, 0, 0, 0, &data);
+        let sets = parse_bulk_entries(&buf, 1).expect("parse");
+        assert_eq!(sets.len(), 1);
+        let s = &sets[0];
+        assert_eq!(s.name_str().as_deref(), Some("foo.txt"));
+        assert_eq!(s.objtype, Some(1));
+        assert_eq!(s.modtime.map(|t| t.sec), Some(1_700_000_000));
+        assert_eq!(s.modtime.map(|t| t.nsec), Some(123));
+        assert_eq!(s.flags, Some(0x20));
+        let rb = s.returned.expect("returned bitmaps");
+        assert_eq!(rb.common & cmn::RETURNED_ATTRS, cmn::RETURNED_ATTRS);
+    }
+
+    #[test]
+    fn bulk_entries_two_records_in_one_buffer() {
+        // entry A: NAME only → "a.bin\0"; entry B: NAME only → "b.bin\0"
+        let mut da = Vec::new();
+        w32(&mut da, 8); w32(&mut da, 6); // ref → blob@8 len 6
+        da.extend_from_slice(b"a.bin\0");
+        let mut db = Vec::new();
+        w32(&mut db, 8); w32(&mut db, 6);
+        db.extend_from_slice(b"b.bin\0");
+
+        let mut buf = bulk_entry(cmn::NAME, 0, 0, 0, 0, &da);
+        buf.extend_from_slice(&bulk_entry(cmn::NAME, 0, 0, 0, 0, &db));
+        let sets = parse_bulk_entries(&buf, 2).expect("parse 2");
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].name_str().as_deref(), Some("a.bin"));
+        assert_eq!(sets[1].name_str().as_deref(), Some("b.bin"));
+    }
+
+    #[test]
+    fn bulk_entry_vol_sparse_bits_follow_vol_order() {
+        // VOL_ORDER emits FSTYPE first, SPACEUSED after SPACEAVAIL —
+        // with only {FSTYPE, SPACEUSED} set the payload is u32 then u64.
+        let mut data = Vec::new();
+        w32(&mut data, 0x1a66_0001); // pretend fstype
+        w64(&mut data, 0xDEAD_BEEF); // spaceused
+        let buf = bulk_entry(0, vol::FSTYPE | vol::SPACEUSED, 0, 0, 0, &data);
+        let sets = parse_bulk_entries(&buf, 1).expect("parse");
+        assert_eq!(sets[0].vol_fstype, Some(0x1a66_0001));
+        assert_eq!(sets[0].vol_spaceused, Some(0xDEAD_BEEF));
+    }
+
+    #[test]
+    fn bulk_entry_rejects_bad_length_and_oob() {
+        // entry_len < 24
+        let mut bad = Vec::new();
+        w32(&mut bad, 10);
+        bad.extend_from_slice(&[0u8; 20]);
+        assert!(parse_bulk_entries(&bad, 1).is_err());
+
+        // entry_len claims more than buffer holds
+        let mut over = Vec::new();
+        w32(&mut over, 100);
+        over.extend_from_slice(&[0u8; 20]);
+        over.extend_from_slice(&[0u8; 10]); // only 34 < 100
+        assert!(parse_bulk_entries(&over, 1).is_err());
+
+        // header truncated mid-bitmap
+        let mut trunc = Vec::new();
+        w32(&mut trunc, 24);
+        trunc.extend_from_slice(&[0u8; 10]); // only 14 bytes total
+        assert!(parse_bulk_entries(&trunc, 1).is_err());
+    }
+
+    #[test]
+    fn bulk_entry_attrref_out_of_bounds_is_parse_error() {
+        // NAME attrref points past end of data
+        let mut data = Vec::new();
+        w32(&mut data, 8);
+        w32(&mut data, 0xFFFF_FFFF); // absurd length
+        let buf = bulk_entry(cmn::NAME, 0, 0, 0, 0, &data);
+        assert!(parse_bulk_entries(&buf, 1).is_err());
+    }
+
+    #[test]
+    fn bulk_entry_trailing_garbage_not_in_attrref_rejected() {
+        // NAME blob covers pos 8..14; append non-zero junk after it that
+        // no attrreference covers → Parse error (kernel-contract check).
+        let mut data = Vec::new();
+        w32(&mut data, 8); w32(&mut data, 6);
+        data.extend_from_slice(b"a.bin\0");
+        data.extend_from_slice(b"JUNK"); // 4 non-zero uncovered bytes
+        let buf = bulk_entry(cmn::NAME, 0, 0, 0, 0, &data);
+        assert!(parse_bulk_entries(&buf, 1).is_err());
+    }
+
+    #[test]
+    fn bulk_entry_zero_trailing_padding_ok() {
+        // same as above but padding is zero → accepted (kernel pads records)
+        let mut data = Vec::new();
+        w32(&mut data, 8); w32(&mut data, 6);
+        data.extend_from_slice(b"a.bin\0");
+        data.extend_from_slice(&[0u8; 8]);
+        let buf = bulk_entry(cmn::NAME, 0, 0, 0, 0, &data);
+        let sets = parse_bulk_entries(&buf, 1).expect("parse");
+        assert_eq!(sets[0].name_str().as_deref(), Some("a.bin"));
+    }
+
+    #[test]
+    fn bulk_entry_file_sizes_and_linkid() {
+        // common=OBJID, file=ALLOCSIZE|DATALENGTH, fork=LINKID
+        let mut data = Vec::new();
+        w64(&mut data, 0x1234_5678_9ABC_DEF0); // OBJID
+        w64(&mut data, 4096);                   // ALLOCSIZE
+        w64(&mut data, 100);                    // DATALENGTH
+        w64(&mut data, 0x5555_6666);            // LINKID
+        let buf = bulk_entry(cmn::OBJID, 0, 0,
+            file::ALLOCSIZE | file::DATALENGTH, cmnext::LINKID, &data);
+        let sets = parse_bulk_entries(&buf, 1).expect("parse");
+        let s = &sets[0];
+        assert_eq!(s.objid, Some(0x1234_5678_9ABC_DEF0));
+        assert_eq!(s.file_allocsize, Some(4096));
+        assert_eq!(s.file_datalength, Some(100));
+        assert_eq!(s.linkid, Some(0x5555_6666));
+    }
+
+    #[test]
+    fn bulk_entry_unknown_returned_bit_fails_loudly() {
+        // An attr bit with no known payload size must error, not misparse.
+        // The dir group defines only bits 0..=5 — bit 6 is unassigned.
+        let mut data = Vec::new();
+        w32(&mut data, 1); // arbitrary payload for the unknown attr
+        let buf = bulk_entry(0, 0, 1 << 6, 0, 0, &data);
+        assert!(parse_bulk_entries(&buf, 1).is_err());
+    }
+
+    #[test]
+    fn record_parser_roundtrip_via_parse_attribute_data() {
+        // Direct exercise of the shared attribute_data parser with the
+        // bitmap-block variant (bitmap_block=true), as getattrlist uses.
+        let mut data = Vec::new();
+        // 20-byte returned-bitmap block: common = FLAGS only
+        for _ in 0..5 { w32(&mut data, 0); }
+        data[0..4].copy_from_slice(&cmn::FLAGS.to_le_bytes());
+        w32(&mut data, 0x8000_0004); // SF_NOUNLINK | SF_IMMUTABLE-ish bits
+        let bits = GroupBits { common: cmn::FLAGS, vol: 0, dir: 0, file: 0, fork: 0 };
+        let set = parse_attribute_data(&data, &bits, true).expect("parse");
+        assert_eq!(set.flags, Some(0x8000_0004));
+    }
+}

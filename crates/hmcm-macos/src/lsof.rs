@@ -339,12 +339,22 @@ pub fn lsof_dir_users(dir: &Path, timeout: Duration) -> Result<LsofUsersReport> 
     ];
     let (timed_out, out) = run_lsof(&args, timeout)?;
     if !out.status.success() && !timed_out && out.stdout.is_empty() {
+        // lsof exits 1 when nothing matches under +D (empty dir / no open
+        // files) — same "empty coverage, not failure" rule as -p above.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains("can't identify") {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Ok(LsofUsersReport {
+                users: parse_user_fields(&stdout),
+                timed_out,
+            });
+        }
         return Err(MacOsError::Process {
             context: "lsof +D",
             source: io::Error::new(io::ErrorKind::Other, format!(
                 "exit {:?}: {}",
                 out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                stderr.trim()
             )),
         });
     }
@@ -358,4 +368,48 @@ pub fn lsof_dir_users(dir: &Path, timeout: Duration) -> Result<LsofUsersReport> 
 /// Convenience: [`lsof_dir_users`] with the spec 10s default.
 pub fn lsof_dir_users_default(dir: &Path) -> Result<LsofUsersReport> {
     lsof_dir_users(dir, DEFAULT_LSOF_TIMEOUT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pid_fields_collects_fd_type_path() {
+        // lsof -F pftn output: p<pid>, f<fd>, t<type>, n<name>
+        let out = "p123\nfcwd\ntDIR\nn/private/tmp\nftxt\ntREG\nn/etc/hosts\nfmem\ntREG\nn/usr/lib/libSystem.B.dylib\n";
+        let entries = parse_pid_fields(out);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].fd, "cwd");
+        assert_eq!(entries[0].fd_type, "DIR");
+        assert_eq!(entries[0].path, PathBuf::from("/private/tmp"));
+        assert_eq!(entries[1].fd, "txt");
+        assert_eq!(entries[1].path, PathBuf::from("/etc/hosts"));
+        assert_eq!(entries[2].fd, "mem");
+    }
+
+    #[test]
+    fn parse_pid_fields_ignores_orphan_name_and_blank() {
+        let out = "p1\nn/orphan-no-fd\n\nfcwd\n";
+        let entries = parse_pid_fields(out);
+        assert!(entries.is_empty(), "n without preceding f must be dropped");
+    }
+
+    #[test]
+    fn parse_user_fields_dedups_and_captures_pcu() {
+        // lsof -F pcu: p<pid> u<user> c<command>
+        let out = "p100\nualice\ncvim\np100\nualice\ncvim\np200\nubob\nczsh\n";
+        let users = parse_user_fields(out);
+        assert_eq!(users.len(), 2, "same (pid,user,cmd) dedups");
+        assert!(users.contains(&LsofUser { pid: 100, user: "alice".into(), command: "vim".into() }));
+        assert!(users.contains(&LsofUser { pid: 200, user: "bob".into(), command: "zsh".into() }));
+    }
+
+    #[test]
+    fn parse_user_fields_flushes_last_block() {
+        let out = "p42\nuroot\ndaemon\n";
+        let users = parse_user_fields(out);
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].pid, 42);
+    }
 }

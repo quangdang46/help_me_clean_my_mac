@@ -1,12 +1,11 @@
 //! Live platform tests for hmcm-macos (bead 158).
 //!
-//! Gated on `HMCM_LIVE_MACOS=1` — these exercise REAL kernel FFI on the
-//! host (getattrlistbulk, proc_pidinfo, FSEvents support probe, TCC,
-//! fd-relative mutation). They must never run in CI sandboxes.
-//!
-//! Complements `live_smoke.rs` (PAL-contract level) with module-level
-//! coverage of the raw FFI wrappers. Run:
-//! `HMCM_LIVE_MACOS=1 cargo test -p hmcm-macos --test live_macos -- --nocapture`
+//! Every test is `#[ignore]` AND gated on `HMCM_LIVE_MACOS=1` — double
+//! safety so they can never run in CI sandboxes or plain `cargo test`.
+//! They exercise REAL kernel FFI on the host (getattrlistbulk,
+//! proc_pidinfo, FSEvents support probe, TCC, fd-relative mutation,
+//! lsof, osascript). Run:
+//! `HMCM_LIVE_MACOS=1 cargo test -p hmcm-macos --test live_macos -- --ignored --nocapture`
 
 #![cfg(target_os = "macos")]
 
@@ -19,7 +18,7 @@ use std::path::Path;
 use std::process;
 
 use hmcm_macos::attrs::{self, AttrSpec};
-use hmcm_macos::{bulk, caps, fdops, fullfsync, proc, tcc, vol};
+use hmcm_macos::{bulk, caps, fdops, fullfsync, lsof, notify, proc, tcc, vol};
 
 fn live() -> bool {
     std::env::var("HMCM_LIVE_MACOS").as_deref() == Ok("1")
@@ -28,6 +27,7 @@ fn live() -> bool {
 macro_rules! live_test {
     ($name:ident, $body:block) => {
         #[test]
+        #[ignore = "live macOS FFI: HMCM_LIVE_MACOS=1 cargo test -- --ignored"]
         fn $name() {
             if !live() {
                 eprintln!("skip: set HMCM_LIVE_MACOS=1 to run live FFI tests");
@@ -320,4 +320,55 @@ live_test!(fsevents_supported_on_tmp, {
     let ok = hmcm_macos::fsevents::fsevents_supported(d.path());
     eprintln!("fsevents_supported(tmpdir) = {ok}");
     assert!(ok, "FSEvents unsupported on APFS tempdir");
+});
+
+// ---------- lsof fallback ----------
+
+live_test!(lsof_self_pid_paths, {
+    let pid = process::id();
+    let report = lsof::lsof_pid_paths(pid).expect("lsof_pid_paths self");
+    eprintln!(
+        "lsof self: {} entries, timed_out={}",
+        report.entries.len(), report.timed_out
+    );
+    for e in report.entries.iter().take(8) {
+        eprintln!("  fd={:?} type={} path={}", e.fd, e.fd_type, e.path.display());
+    }
+    // Self must have at least cwd/exe/txt refs (lsof sees our own proc)
+    assert!(!report.entries.is_empty(), "lsof returned nothing for self");
+    assert!(
+        report.entries.iter().any(|e| e.fd == "cwd" || e.fd_type == "txt" || e.fd_type == "REG"),
+        "no recognizable fd entries for self"
+    );
+});
+
+live_test!(lsof_dir_users_on_tmpdir, {
+    let d = tempfile::tempdir().unwrap();
+    // +D walks the tree — use a 15s budget; empty tempdir should be fast
+    let report = lsof::lsof_dir_users(d.path(), std::time::Duration::from_secs(15))
+        .expect("lsof_dir_users");
+    eprintln!(
+        "lsof +D {}: {} users, timed_out={}",
+        d.path().display(), report.users.len(), report.timed_out
+    );
+    // An empty private tempdir may legitimately have zero users
+});
+
+// ---------- notify ----------
+
+live_test!(notify_oslog_write_and_osascript_status, {
+    // os_log baseline: must never fail, never block
+    notify::hmcm_log(notify::OsLogLevel::Info, notify::categories::NOTIFY,
+        "hmcm live test: os_log baseline write");
+    eprintln!("os_log_write: ok (mirrored to tracing target hmcm.oslog)");
+
+    // osascript banner: shows ONE real notification — acceptable for a
+    // live probe; result is a DeliveryStatus, never an error.
+    let status = notify::osascript_notify(
+        "HMCM live test",
+        "hmcm-macos notify probe — safe to dismiss",
+    );
+    eprintln!("osascript_notify → {}", status.as_str());
+    // Delivered or Denied are both informative; Unknown means spawn/timeout
+    // issue. None are fatal — assert only that the call completed.
 });
