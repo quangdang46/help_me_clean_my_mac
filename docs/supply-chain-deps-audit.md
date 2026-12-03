@@ -174,3 +174,21 @@ whole crate — pre-existing, unrelated.
    paths or leave absent.
 7. Clean: no `walkdir`, `ignore`, `nix`, `chrono`, `time`, `parking_lot`,
    `regex-lite`, `smallvec` anywhere. `uuid` v7 + serde used as spec'd.
+
+---
+
+## Resolution status (post-audit fixes, commits 4da1168 / 6803b91 / 1b4b156)
+
+- **libc outside hmcm-macos**: RESOLVED — `hmcm_macos::sys` now owns all raw
+  FFI call sites (ipc peer creds, quarantine euid, pollers kill(0), exec
+  toolprune, monitor/benchutil rusage, instance flock, doctor statfs, store
+  F_FULLFSYNC). `libc` remains only in `hmcm-macos` (allowed) and
+  `hmcm-probe` (standalone Phase-0 probe crate, not shipped).
+- **tempfile in hmcm deps**: RESOLVED — moved to `[dev-dependencies]`.
+- **rusqlite CVE**: RESOLVED — upgraded 0.32→0.41.1 (RUSTSEC-2026-0459
+  cleared; `deny.toml`/`ci.yml` ignore flags can be dropped on next pass).
+- **rusqlite `backup`+`hooks` features**: OPEN — not yet enabled; no code
+  uses them. Add to workspace dep when backup/restore lands (Phase 3+).
+- **tokio extra features / bitflags / anyhow**: documented accepted —
+  tokio io-util/macros/process/signal required by daemon IPC/hooks;
+  bitflags serde-gated low-risk; anyhow allowed-but-unused (bin-only).
