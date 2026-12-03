@@ -277,6 +277,15 @@ pub enum LedgerCmd {
         n: Option<u64>,
     },
     Stats,
+    /// Phase-1 soak gate (S52.3/E13): candidates+verdicts+coverage over
+    /// ≥N days with zero mutating clean_ops.
+    Soak {
+        /// Required soak span in days (default 7).
+        days: Option<u64>,
+    },
+    /// Phase-2 exit gate (S52.3/E13): ≥50 verified ops, restore
+    /// roundtrip, reclaim confirmed, regret=0, no unexplained outcomes.
+    Phase2,
     Replay {
         from: Option<String>,
         to: Option<String>,
@@ -979,6 +988,8 @@ async fn run_ledger(cli: &Cli, cmd: &LedgerCmd) -> i32 {
     let (ipc_cmd, args) = match cmd {
         LedgerCmd::Tail { n } => ("ledger_tail", json!({"n": n})),
         LedgerCmd::Stats => ("ledger_stats", json!({})),
+        LedgerCmd::Soak { days } => ("soak_report", json!({"days": days})),
+        LedgerCmd::Phase2 => ("phase2_report", json!({})),
         LedgerCmd::Replay { from, to } => ("replay", json!({"from": from, "to": to})),
     };
     match ipc_call(cli, ipc_cmd, args).await {

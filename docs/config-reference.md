@@ -169,6 +169,17 @@ Beta(1,1) posterior per cell; suspend iff `P(rate>alpha|data) > 0.95` **and**
 | `fallback_safe` | true | — |
 | `auto_recover_to` | `observe` | fallback_safe → observe only; **never** auto to enforce |
 
+## `canary`
+
+`mode: canary` is a separate explicit opt-in rollout on real caches —
+never a test activity (tests use tempdirs/FakeFs only). Canary ops may
+mutate ONLY paths under `canary.roots`; an empty list is fail-closed
+(canary mutates nothing).
+
+| Key | Default | Notes |
+|---|---|---|
+| `roots` | `[]` | allowlist of real-cache roots canary ops may touch; templates expanded + canonicalized like `roots` |
+
 ## `notify`
 
 | Key | Default | Range/constraint |

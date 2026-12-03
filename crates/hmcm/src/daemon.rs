@@ -49,7 +49,7 @@
 //! - Exec `QuarantineTxn` port is `NoQuarantine` — QuarantineMove ops
 //!   fail closed at dispatch until the exec↔quarantine adapter lands.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1548,6 +1548,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     let mut plan_items: Vec<PlanItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut proc_seen = 0u64;
+    let mut entries_seen_total = 0u64;
 
     for root in &roots {
         let wr = match scan_root(
@@ -1565,6 +1566,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             }
         };
         wr.merge_into_coverage(&mut coverage);
+        entries_seen_total = entries_seen_total.saturating_add(wr.stats.entries_seen);
         proc_seen = proc_seen.saturating_add(wr.proc.refs.len() as u64);
         for r in wr.proc.refs.iter() {
             if all_open_files.len() >= 50_000 {
@@ -1887,6 +1889,32 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 .map(|v| v.as_str().to_string())
                 .collect(),
         });
+        // §22.3 `decision` ledger record — the authoritative verdict
+        // trail the S52.3 soak report counts (sqlite row is rebuildable;
+        // the ledger record is not).
+        let mut dm = Map::new();
+        dm.insert("candidate_id".into(), json!(cid));
+        dm.insert("cycle_id".into(), json!(ctx.cycle_id));
+        dm.insert("tier".into(), json!(verdict.tier.as_str()));
+        dm.insert(
+            "action".into(),
+            json!(if verdict.safe_eligible {
+                "plan"
+            } else {
+                "skip"
+            }),
+        );
+        dm.insert("policy_version".into(), json!(policy_version));
+        dm.insert("mode".into(), json!(mode.as_str()));
+        dm.insert(
+            "reason_codes".into(),
+            json!(verdict
+                .vetoes
+                .iter()
+                .map(|v| v.as_str().to_string())
+                .collect::<Vec<_>>()),
+        );
+        let _ = ctx.store.ledger_append("decision", dm, true);
     }
     if let Some(p) = &plan {
         let mut m = Map::new();
@@ -1980,6 +2008,37 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             .unwrap_or(Value::Null),
     );
     let _ = ctx.store.ledger_append("heartbeat", hb, false);
+
+    // §22.3 `scan_cycle` record — cycle_id/trigger/roots/entries_seen/
+    // candidates/veto_histogram/coverage/wall_ms. This is the coverage
+    // evidence the S52.3 Phase-1 soak gate counts (a heartbeat alone
+    // proves nothing was scanned).
+    let mut veto_hist: BTreeMap<String, u64> = BTreeMap::new();
+    for (_b, v, _cid) in &candidates_out {
+        for veto in &v.vetoes {
+            *veto_hist.entry(veto.as_str().to_string()).or_insert(0) += 1;
+        }
+    }
+    let mut sc = Map::new();
+    sc.insert("cycle_id".into(), json!(ctx.cycle_id));
+    sc.insert("trigger".into(), json!(format!("{:?}", ctx.kind)));
+    sc.insert("roots".into(), json!(roots.len()));
+    sc.insert("entries_seen".into(), json!(entries_seen_total));
+    sc.insert("candidates".into(), json!(candidates_out.len()));
+    sc.insert("skipped".into(), json!(skipped.len()));
+    sc.insert(
+        "veto_histogram".into(),
+        serde_json::to_value(&veto_hist).unwrap_or(Value::Null),
+    );
+    sc.insert(
+        "coverage".into(),
+        serde_json::to_value(&coverage).unwrap_or(Value::Null),
+    );
+    sc.insert(
+        "wall_ms".into(),
+        json!(ctx.clock.wall().as_millis() - collected_at.as_millis()),
+    );
+    let _ = ctx.store.ledger_append("scan_cycle", sc, false);
 
     Ok(summary)
 }
@@ -2173,6 +2232,23 @@ fn pressure_level_from_snapshot(shared: &Arc<Mutex<DaemonShared>>) -> PressureLe
         .unwrap_or(PressureLevel::Unknown)
 }
 
+/// S52.3 canary scope: `mode: canary` mutates ONLY inside the
+/// `canary.roots` allowlist — a separate explicit opt-in, NEVER a test
+/// activity (tests use tempdirs/FakeFs only; see hmcm_testkit::guard).
+/// Fail-closed: empty allowlist admits nothing, and an op without a
+/// single primary path can't be proven in-scope ⇒ denied. Other modes
+/// are unaffected (observe never reaches here — exec_admitted=false;
+/// enforce uses the full admitted-roots set).
+fn canary_scope_admits(mode: Mode, canary_roots: &[PathBuf], op: &CleanOp) -> bool {
+    if mode != Mode::Canary {
+        return true;
+    }
+    match op.primary_path() {
+        Some(p) => policy::rollout::canary_scope_allows(canary_roots, p),
+        None => false,
+    }
+}
+
 fn plan_fingerprint(items: &[PlanItem]) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
@@ -2351,6 +2427,9 @@ impl CommandHandler for DaemonDispatcher {
             )),
             "ledger_tail" => self.ledger_tail(req),
             "ledger_stats" => self.ledger_stats(),
+            // S52.3 rollout gates — read-only reports over the ledger.
+            "soak_report" => self.soak_report(req),
+            "phase2_report" => self.phase2_report(req),
             "journal_tail" => self.journal_tail(req),
             "config_get" => self.config_get(req),
             "policy_get" => self.policy_get(),
@@ -2457,12 +2536,19 @@ impl DaemonDispatcher {
         dry_run: bool,
     ) -> Result<usize, IpcError> {
         let d = &self.daemon;
-        let (mode, view, admitted_roots) = {
+        let (mode, view, admitted_roots, canary_roots) = {
             let s = d.shared.lock().unwrap();
             (
                 s.policy.mode(),
                 s.policy.policy_view(),
                 s.admitted_roots.clone(),
+                // S52.3: canary.roots allowlist (empty ⇒ canary mutates
+                // nothing — fail-closed).
+                s.policy
+                    .loaded
+                    .as_ref()
+                    .map(|l| l.paths.canary_roots.clone())
+                    .unwrap_or_default(),
             )
         };
         if !scheduler::mode_allows(mode, Capability::Exec) {
@@ -2476,7 +2562,9 @@ impl DaemonDispatcher {
             if !only.is_empty() && !only.contains(&item.candidate_id) {
                 continue;
             }
-            if scheduler::exec_admitted(mode, item.op.kind_name(), view.as_ref()) {
+            if scheduler::exec_admitted(mode, item.op.kind_name(), view.as_ref())
+                && canary_scope_admits(mode, &canary_roots, &item.op)
+            {
                 admitted_ops.push(item.clone());
             }
         }
@@ -3166,6 +3254,36 @@ impl DaemonDispatcher {
             "segments": segments,
             "health": format!("{:?}", self.daemon.store.health()),
         }))
+    }
+
+    /// Phase-1 gate (E13): ≥`days` (default 7) of candidates+verdicts+
+    /// coverage with ZERO mutating clean_ops. args.days overrides.
+    fn soak_report(&self, req: &Request) -> Result<Value, IpcError> {
+        let days = req
+            .args
+            .get("days")
+            .and_then(Value::as_u64)
+            .unwrap_or(policy::SOAK_REQUIRED_DAYS);
+        let dir = self.daemon.store.ledger_dir().clone();
+        let report = policy::rollout::soak_report(&dir, days)
+            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("soak_report: {e}")))?;
+        serde_json::to_value(&report)
+            .map_err(|e| IpcError::Frame(format!("soak_report serialize: {e}")))
+    }
+
+    /// Phase-2 gate (E13): ≥50 verified ops, restore roundtrip, reclaim
+    /// confirmed, regret=0 AND zero unexplained bad outcomes.
+    /// args.min_verified_ops overrides the default threshold.
+    fn phase2_report(&self, req: &Request) -> Result<Value, IpcError> {
+        let mut criteria = policy::Phase2Criteria::default();
+        if let Some(n) = req.args.get("min_verified_ops").and_then(Value::as_u64) {
+            criteria.min_verified_ops = n;
+        }
+        let dir = self.daemon.store.ledger_dir().clone();
+        let report = policy::rollout::phase2_exit_report(&dir, &criteria)
+            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("phase2_report: {e}")))?;
+        serde_json::to_value(&report)
+            .map_err(|e| IpcError::Frame(format!("phase2_report serialize: {e}")))
     }
 
     fn journal_tail(&self, req: &Request) -> Result<Value, IpcError> {

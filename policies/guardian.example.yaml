@@ -227,6 +227,15 @@ modes:
   fallback_safe: true
   auto_recover_to: observe       # fallback_safe → observe only; NEVER auto to enforce
 
+# --- Canary scope (S52.3) -----------------------------------------------------
+# `mode: canary` is a SEPARATE explicit opt-in rollout on REAL caches —
+# NEVER a test activity (tests use tempdirs/FakeFs only). Canary ops may
+# mutate ONLY paths under `canary.roots`; empty ⇒ canary mutates nothing
+# (fail-closed).
+
+canary:
+  roots: []                      # e.g. ["~/Library/Caches/npm", "~/.npm"]
+
 # --- Notifications -------------------------------------------------------------------------
 # Catalog of categories/channels/throttles: spec §45.
 

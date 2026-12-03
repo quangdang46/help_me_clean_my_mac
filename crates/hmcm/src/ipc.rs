@@ -92,6 +92,10 @@ pub const COMMANDS: &[&str] = &[
     "regret_report",
     "ledger_tail",
     "ledger_stats",
+    // S52.3 rollout gates (read-only ledger reports — Phase-1 soak /
+    // Phase-2 exit criteria; never mutate).
+    "soak_report",
+    "phase2_report",
     "replay",
     "shutdown",
     // §39 example commands

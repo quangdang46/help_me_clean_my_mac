@@ -21,6 +21,7 @@
             "lease_release_candidate", "lease_list", "agent_sessions",
             "review_request", "review_status", "policy_get", "policy_set_mode",
             "doctor", "regret_report", "ledger_tail", "ledger_stats",
+            "soak_report", "phase2_report",
             "replay", "shutdown",
             "list", "show", "restore", "pause", "resume", "mode", "leases",
             "journal_tail", "config_get"

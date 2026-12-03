@@ -169,7 +169,7 @@ fn opts() -> ReplayOptions {
 
 #[test]
 fn record_replay_identical_verdicts() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hmcm_testkit::isolated_temp_root();
     let fixture_path = dir.path().join("cycle1.jsonl");
     let fs = fake_tree();
     let clock = manual_clock();
@@ -195,7 +195,7 @@ fn record_replay_identical_verdicts() {
 
 #[test]
 fn fixture_jsonl_envelope_shape() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hmcm_testkit::isolated_temp_root();
     let p = dir.path().join("f.jsonl");
     let fs = fake_tree();
     let clock = manual_clock();
@@ -213,7 +213,7 @@ fn fixture_jsonl_envelope_shape() {
 
 #[test]
 fn mutated_input_detects_safe_to_protected() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hmcm_testkit::isolated_temp_root();
     let p = dir.path().join("f.jsonl");
     let fs = fake_tree();
     let clock = manual_clock();
@@ -250,7 +250,7 @@ fn mutated_input_detects_safe_to_protected() {
 
 #[test]
 fn protected_to_safe_is_flagged_dangerous_direction() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hmcm_testkit::isolated_temp_root();
     let p = dir.path().join("f.jsonl");
     let fs = fake_tree();
     let clock = manual_clock();
@@ -272,7 +272,7 @@ fn protected_to_safe_is_flagged_dangerous_direction() {
 
 #[test]
 fn decider_error_is_unexplained_regression() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hmcm_testkit::isolated_temp_root();
     let p = dir.path().join("f.jsonl");
     let fs = fake_tree();
     let clock = manual_clock();
@@ -287,7 +287,7 @@ fn decider_error_is_unexplained_regression() {
 
 #[test]
 fn ledger_records_become_fixture() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hmcm_testkit::isolated_temp_root();
     let clock = manual_clock();
     let ledger_dir = dir.path().join("ledger");
     let mut ledger = Ledger::open(&ledger_dir).unwrap();
@@ -379,7 +379,7 @@ fn ledger_records_become_fixture() {
 
 #[test]
 fn load_fixture_rejects_missing_header() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hmcm_testkit::isolated_temp_root();
     let p = dir.path().join("bad.jsonl");
     std::fs::write(
         &p,
@@ -392,7 +392,7 @@ fn load_fixture_rejects_missing_header() {
 
 #[test]
 fn report_renders_gate_verdict() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hmcm_testkit::isolated_temp_root();
     let p = dir.path().join("f.jsonl");
     let fs = fake_tree();
     let clock = manual_clock();
