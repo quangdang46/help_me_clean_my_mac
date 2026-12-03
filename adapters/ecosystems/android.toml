@@ -68,3 +68,17 @@ deterministic = false
 action = "delete_tree"
 active_process_names = ["studio","studio64","java"]
 note = "§11: IDE caches AUTO-SAFE; gate on no studio/java procs"
+
+# §11 tool-prune argv table for gradle (bead r8z): `~/.gradle/caches` +
+# `wrapper/dists` are POLICY-SCOPED — deletion itself is artifact-scoped
+# (rules above) and only after daemons/IDE sync are stopped; this table
+# carries the tool-native argv rows. properties/init.d/jdks/notifications
+# are NEVER (GradleProps — artifact above).
+[[tool_prune]]
+tool = "gradle"
+commands = [
+  { args = ["gradle","--stop"],    cls = "policy_scoped" },
+  { args = ["gradle","--version"], cls = "report_only" },
+]
+requires = "no_running_procs:gradle,GradleDaemon,java,studio,studio64;no_ide_sync"
+note = "§11: caches+wrapper/dists POLICY-SCOPED; keep properties/init.d/jdks untouched"

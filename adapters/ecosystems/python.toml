@@ -1,0 +1,54 @@
+# adapters/ecosystems/python.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §11 pip + uv rows (bead r8z):
+# pip `cache purge` AUTO-SAFE (wheels+http only); uv `cache prune`
+# POLICY-SCOPED (link-mode!=symlink check first — symlink mode means the
+# cache IS the venv's files; prefer prune over clean; never --force
+# while uv runs). §3.2 SAFE allowlist.
+
+id = "python"
+kind = "ecosystem"
+
+# pip HTTP/wheel cache — AUTO-SAFE via `pip cache purge` (§11).
+[[artifact]]
+name = "pip"
+under = ["{home}/Library/Caches", "{home}/.cache"]
+class = "download"
+deterministic = false
+action = "tool_prune"
+tool = "pip"
+argv_template = ["pip","cache","purge"]
+cls = "auto_safe"
+note = "§11: wheels+http cache only — never touches installed packages"
+
+# uv cache — POLICY-SCOPED via `uv cache prune` (§11): with
+# link-mode=symlink the cache IS the venv's actual files, so project
+# configs must be checked first (carried in `requires` below).
+[[artifact]]
+name = "uv"
+under = ["{home}/Library/Caches", "{home}/.cache"]
+class = "download"
+deterministic = false
+action = "tool_prune"
+tool = "uv"
+argv_template = ["uv","cache","prune"]
+cls = "policy_scoped"
+note = "§11: check link-mode!=symlink in project configs FIRST; prefer prune over clean; never --force while uv runs"
+
+[[tool_prune]]
+tool = "pip"
+commands = [
+  { args = ["pip","cache","purge"], cls = "auto_safe" },
+  { args = ["pip","cache","info"],  cls = "report_only" },
+]
+requires = "no_running_procs:pip"
+note = "§11: wheels+http cache only"
+
+[[tool_prune]]
+tool = "uv"
+commands = [
+  { args = ["uv","cache","prune"], cls = "policy_scoped" },
+  { args = ["uv","cache","clean"], cls = "policy_scoped" },
+  { args = ["uv","cache","dir"],   cls = "report_only" },
+]
+requires = "link_mode_not_symlink;no_running_procs:uv;no_uv_force_while_running"
+note = "§11: prefer prune over clean; link-mode=symlink ⇒ cache is venv content — verify project configs before any prune"

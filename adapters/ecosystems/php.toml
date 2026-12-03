@@ -1,0 +1,29 @@
+# adapters/ecosystems/php.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §11 composer row (bead r8z):
+# `composer clear-cache --gc` AUTO-SAFE (prefer --gc; full clear
+# acceptable — both rows below). `vendor/` dirs are project dependencies
+# and are NEVER touched by cache prunes. §3.2 SAFE allowlist.
+
+id = "php"
+kind = "ecosystem"
+
+# composer download cache — AUTO-SAFE via `clear-cache --gc` (§11).
+[[artifact]]
+name = "composer"
+under = ["{home}/Library/Caches", "{home}/.cache"]
+class = "download"
+deterministic = false
+action = "tool_prune"
+tool = "composer"
+argv_template = ["composer","clear-cache","--gc"]
+cls = "auto_safe"
+note = "§11: prefer --gc; full clear acceptable; dist cache only — vendor/ NEVER"
+
+[[tool_prune]]
+tool = "composer"
+commands = [
+  { args = ["composer","clear-cache","--gc"], cls = "auto_safe" },
+  { args = ["composer","clear-cache"],      cls = "auto_safe" },
+  { args = ["composer","config","--list"],  cls = "report_only" },
+]
+note = "§11: prefer --gc; full clear acceptable. vendor/ is project deps — out of scope for cache prunes."

@@ -66,3 +66,17 @@ under = ["{home}/Library/Developer/Xcode"]
 class = "mixed"
 action = "report_only"
 note = "same age-split rule as iOS DeviceSupport"
+
+# §11 tool-prune argv table (bead r8z): CoreSimulator/Caches via simctl
+# ONLY — AUTO-SAFE w/ process gate (no xcodebuild/swift-frontend/
+# indexbuild/Simulator procs). Raw device dirs are NEVER (SimDevices);
+# `simctl erase` wipes device state → never-fragment below.
+[[tool_prune]]
+tool = "xcrun"
+commands = [
+  { args = ["xcrun","simctl","delete","unavailable"], cls = "auto_safe" },
+  { args = ["xcrun","simctl","list","devices"],       cls = "report_only" },
+]
+requires = "no_running_procs:xcodebuild,swift-frontend,indexbuild,Simulator,CoreSimulatorService,simctl"
+never = ["erase"]
+note = "§11/§42: simctl-only — never raw rm of device dirs; Archives/iOS DeviceSupport-current/Devices NEVER"

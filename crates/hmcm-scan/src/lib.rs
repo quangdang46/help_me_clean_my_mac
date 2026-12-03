@@ -13,3 +13,4 @@ pub mod pressure;
 pub mod quarantine;
 pub mod worktree;
 pub mod worktree_fsm;
+pub mod stowaway;

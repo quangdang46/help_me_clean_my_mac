@@ -356,6 +356,12 @@ pub struct ToolPruneToml {
     pub tool: String,
     #[serde(default)]
     pub min_version: Option<String>,
+    /// EXCLUSIVE upper bound ("detected < max_version" required), e.g.
+    /// yarn v1 rows use `max_version = "2.0"` while berry rows use
+    /// `min_version = "2.0"` — one shared argv, two version-disjoint
+    /// classes (§11 yarn row). Exec-side gate: hmcm-exec `version_gate`.
+    #[serde(default)]
+    pub max_version: Option<String>,
     #[serde(default)]
     pub optional: bool,
     #[serde(default)]
@@ -394,6 +400,14 @@ impl ToolPruneToml {
                 "file '{}': [[tool_prune]] '{}' has no commands",
                 file.id, self.tool
             )));
+        }
+        for v in [&self.min_version, &self.max_version].into_iter().flatten() {
+            if v.trim().is_empty() {
+                return Err(invalid(format!(
+                    "file '{}': [[tool_prune]] '{}' has empty version bound",
+                    file.id, self.tool
+                )));
+            }
         }
         for c in &self.commands {
             c.validate(file)?;

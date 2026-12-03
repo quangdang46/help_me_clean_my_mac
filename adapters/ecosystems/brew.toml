@@ -1,0 +1,48 @@
+# adapters/ecosystems/brew.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §11 brew row + S52.2 P1.8 (v2.1
+# DOWNGRADE): `brew cleanup --prune=all` is POLICY-SCOPED — it removes
+# OLD VERSIONS of installed formulae + stale locks, not just downloads.
+# `brew autoremove` is NEVER (can drop in-use deps). §3.2 SAFE allowlist.
+
+id = "brew"
+kind = "ecosystem"
+
+# Homebrew downloads cache — regenerable, but ONLY via the tool-native
+# POLICY-SCOPED cleanup (v2.1: not a plain delete_tree).
+[[artifact]]
+name = "Homebrew"
+under = ["{home}/Library/Caches"]
+class = "download"
+deterministic = false
+action = "tool_prune"
+tool = "brew"
+argv_template = ["brew","cleanup","--prune=all"]
+cls = "policy_scoped"
+note = "§11 v2.1/P1.8: POLICY-SCOPED — explicit policy opt-in + no-brew-procs gate; also drops old installed-formula versions + stale locks"
+
+# Installed formulae/casks — NEVER manual delete; old-version pruning is
+# exclusively the tool's job under explicit policy opt-in.
+[[artifact]]
+name = "{Cellar,Caskroom}"
+under = [
+  "/opt/homebrew",
+  "/usr/local",
+  "{home}/homebrew",
+  "{home}/.homebrew",
+  "/home/linuxbrew/.linuxbrew",
+]
+class = "protected"
+action = "preserve"
+note = "NEVER manual delete; `brew cleanup --prune=all` version pruning is POLICY-SCOPED tool-native only"
+
+# §11 tool-prune argv table. `autoremove` is NEVER — it can drop deps
+# that are still in use (enforced by `never` at load AND dispatch).
+[[tool_prune]]
+tool = "brew"
+commands = [
+  { args = ["brew","cleanup","--prune=all"],          cls = "policy_scoped" },
+  { args = ["brew","cleanup","--dry-run","--prune=all"], cls = "report_only" },
+]
+requires = "explicit_policy_opt_in;no_running_procs:brew"
+never = ["autoremove"]
+note = "§11 v2.1/P1.8: cleanup --prune=all removes old versions of INSTALLED formulae + stale locks — opt-in only. NEVER `autoremove`."

@@ -1,0 +1,45 @@
+# adapters/ecosystems/ruby.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §11 gem row (bead r8z): the
+# AUTO-SAFE primitive is FILE deletion of `cache/*.gem` (cached packages
+# re-download on demand) — NOT a gem subcommand. `gem cleanup` /
+# `bundle clean` are NEVER as tool argv (they UNINSTALL gems —
+# POLICY-SCOPED at best, banned here outright). §3.2 SAFE allowlist.
+
+id = "ruby"
+kind = "ecosystem"
+
+# gem cache dirs — `cache/*.gem` file deletion AUTO-SAFE (§11). Covers
+# rbenv/rvm-style versioned gem homes and system gem dirs.
+[[artifact]]
+name = "cache"
+under = [
+  "{home}/.gem",
+  "{home}/.rbenv/versions",
+  "{home}/.rvm/gems",
+  "/Library/Ruby/Gems",
+  "/opt/homebrew/lib/ruby/gems",
+]
+class = "regenerable"
+deterministic = false
+action = "delete_tree"
+note = "§11: cache/*.gem file deletion AUTO-SAFE; installed gems/specifications NEVER touched"
+
+# Gem/bundle state that is user work or uninstall-capable — NEVER.
+[[artifact]]
+name = "{gems,specifications,doc,extensions}"
+under = ["{home}/.gem", "{home}/.rbenv/versions", "{home}/.rvm/gems"]
+class = "protected"
+action = "preserve"
+note = "NEVER: installed gems — `gem cleanup`/`bundle clean` would uninstall them"
+
+# Audit-only tool table: gem has NO safe prune subcommand (§11 AUTO-SAFE
+# row is file deletion, handled by the artifact above). `cleanup`,
+# `bundle clean` and `uninstall` argv are NEVER — enforced by `never`.
+[[tool_prune]]
+tool = "gem"
+commands = [
+  { args = ["gem","list"], cls = "report_only" },
+]
+requires = "audit_only_no_native_prune_argv"
+never = ["cleanup", "bundle clean", "uninstall"]
+note = "§11: AUTO-SAFE = file deletion of cache/*.gem, NOT `gem cleanup` (uninstalls gems)"

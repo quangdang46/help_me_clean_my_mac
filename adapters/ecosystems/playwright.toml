@@ -1,0 +1,42 @@
+# adapters/ecosystems/playwright.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §11 playwright row (bead r8z):
+# `playwright uninstall`/GC POLICY-SCOPED on version-pinned browser dirs.
+# Hermetic installs (PLAYWRIGHT_BROWSERS_PATH=0 → project-local
+# node_modules) are PROJECT FILES, not cache — NEVER treated as prunable
+# (PlaywrightHermetic NEVER-list). §3.2 SAFE allowlist.
+
+id = "playwright"
+kind = "ecosystem"
+
+# Playwright browser cache — version-pinned dirs under the shared cache
+# root; regenerable via `playwright install`, but POLICY-SCOPED per §11.
+[[artifact]]
+name = "ms-playwright"
+under = ["{home}/Library/Caches", "{home}/.cache"]
+class = "download"
+deterministic = false
+action = "tool_prune"
+tool = "playwright"
+argv_template = ["playwright","uninstall"]
+cls = "policy_scoped"
+note = "§11: version-pinned browser dirs; hermetic PLAYWRIGHT_BROWSERS_PATH=0 installs are project files — NEVER cache"
+
+# Project-local playwright browsers (hermetic / zero-install style) —
+# these live inside project trees and are user/project content.
+[[artifact]]
+name = "ms-playwright"
+markers = ["package.json"]
+required_markers = 1
+class = "protected"
+action = "preserve"
+project_only = true
+note = "NEVER (PlaywrightHermetic): PLAYWRIGHT_BROWSERS_PATH=0 / project-local browser installs are project files"
+
+[[tool_prune]]
+tool = "playwright"
+commands = [
+  { args = ["playwright","uninstall"],           cls = "policy_scoped" },
+  { args = ["playwright","install","--dry-run"], cls = "report_only" },
+]
+requires = "explicit_policy_opt_in;no_hermetic_project_installs"
+note = "§11: uninstall/GC only; PLAYWRIGHT_BROWSERS_PATH=0 installs = project files, not cache — do not treat as prunable"

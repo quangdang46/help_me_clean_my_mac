@@ -194,24 +194,45 @@ pub enum VersionGate {
 /// Hard version gate (§11: "Unknown tool version → REPORT_ONLY until
 /// adapter updated"; §24.2 dispatch row: "version gate").
 ///
+/// `min_version` is INCLUSIVE (`detected >= min` required);
+/// `max_version` is EXCLUSIVE (`detected < max` required) — together they
+/// express major-version splits like yarn v1 (<2.0) vs berry (>=2.0)
+/// over a shared argv (bead r8z, §11 yarn row).
+///
 /// Rules (fail-closed):
 /// - `detected` empty or unparseable → ReportOnly(`tool_version_unknown`).
-/// - adapter `min_version` present but unparseable → ReportOnly
-///   (`adapter_min_version_unparseable`) — a broken adapter must not
-///   silently widen the gate.
+/// - adapter `min_version`/`max_version` present but unparseable →
+///   ReportOnly(`adapter_*_version_unparseable`) — a broken adapter must
+///   not silently widen the gate.
 /// - `detected < min_version` → ReportOnly(`tool_version_below_min`).
-pub fn version_gate(detected: &str, min_version: Option<&str>) -> VersionGate {
+/// - `detected >= max_version` → ReportOnly(`tool_version_above_max`).
+pub fn version_gate(
+    detected: &str,
+    min_version: Option<&str>,
+    max_version: Option<&str>,
+) -> VersionGate {
     let Some(det) = parse_tool_version(detected) else {
         return VersionGate::ReportOnly("tool_version_unknown");
     };
-    match min_version {
-        None => VersionGate::Execute,
-        Some(min_s) => match parse_tool_version(min_s) {
-            None => VersionGate::ReportOnly("adapter_min_version_unparseable"),
-            Some(min) if det >= min => VersionGate::Execute,
-            Some(_) => VersionGate::ReportOnly("tool_version_below_min"),
-        },
+    if let Some(min_s) = min_version {
+        match parse_tool_version(min_s) {
+            None => return VersionGate::ReportOnly("adapter_min_version_unparseable"),
+            Some(min) if det < min => {
+                return VersionGate::ReportOnly("tool_version_below_min")
+            }
+            Some(_) => {}
+        }
     }
+    if let Some(max_s) = max_version {
+        match parse_tool_version(max_s) {
+            None => return VersionGate::ReportOnly("adapter_max_version_unparseable"),
+            Some(max) if det >= max => {
+                return VersionGate::ReportOnly("tool_version_above_max")
+            }
+            Some(_) => {}
+        }
+    }
+    VersionGate::Execute
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +287,8 @@ pub struct ToolPruneEntry {
     /// [`normalize_tool_key`] of `tool` — the comparison key.
     pub tool_key: String,
     pub min_version: Option<String>,
+    /// EXCLUSIVE upper bound — see [`version_gate`].
+    pub max_version: Option<String>,
     pub optional: bool,
     /// Declared precondition string (e.g. "no_active_containers_for_scoped",
     /// "explicit_model_list"). Evaluated UPSTREAM by policy/planner — exec
@@ -331,8 +354,10 @@ pub struct ResolvedPrune {
     pub argv: Vec<String>,
     /// §11 class of the matched command row.
     pub cls: PruneClass,
-    /// Adapter `min_version` gate input.
+    /// Adapter `min_version` gate input (inclusive).
     pub min_version: Option<String>,
+    /// Adapter `max_version` gate input (exclusive).
+    pub max_version: Option<String>,
     /// Declared precondition (audit only — see [`ToolPruneEntry::requires`]).
     pub requires: Option<String>,
     /// Adapter NEVER fragments for this tool (re-checked at dispatch).
@@ -362,6 +387,7 @@ impl ToolPruneRegistry {
                     tool: t.tool.clone(),
                     tool_key: normalize_tool_key(&t.tool),
                     min_version: t.min_version.clone(),
+                    max_version: t.max_version.clone(),
                     optional: t.optional,
                     requires: t.requires.clone().or_else(|| t.notes.clone()),
                     never: t.never.clone(),
@@ -411,7 +437,29 @@ impl ToolPruneRegistry {
     ///    names (kind/table pairing)
     /// 6. argv must byte-equal a `commands[].args` row
     /// 7. argv must not contain a contiguous `never` fragment
+    ///
+    /// When SEVERAL tables/rows match the same argv (version-disjoint
+    /// splits like yarn v1 vs berry share `yarn cache clean`), the FIRST
+    /// match in document order wins — callers needing version-aware
+    /// selection use [`ToolPruneRegistry::resolve_candidates`] +
+    /// [`select_versioned`].
     pub fn resolve(&self, kind: ToolKind, argv: &[String]) -> Result<ResolvedPrune, PruneReject> {
+        self.resolve_candidates(kind, argv)?
+            .into_iter()
+            .next()
+            .ok_or(PruneReject::ArgvNotInFixedTable)
+    }
+
+    /// Every fixed-table row matching (kind, argv), in document order.
+    /// Same fail-closed preamble as [`ToolPruneRegistry::resolve`]
+    /// (steps 1–5 + never-fragment check on EVERY matched row — any hit
+    /// rejects the whole resolution). An empty `Ok` vec means the argv
+    /// is well-formed and paired but matches no `commands[].args` row.
+    pub fn resolve_candidates(
+        &self,
+        kind: ToolKind,
+        argv: &[String],
+    ) -> Result<Vec<ResolvedPrune>, PruneReject> {
         // 1. argv shape
         if argv.is_empty()
             || argv.iter().any(|a| a.is_empty() || a.contains('\0'))
@@ -446,29 +494,63 @@ impl ToolPruneRegistry {
         if kind_entries.is_empty() {
             return Err(PruneReject::ToolKindMismatch);
         }
-        // 6. exact argv match against fixed table rows
+        // 6+7. exact argv match against fixed table rows + never check.
+        // A never-fragment hit on ANY matching row fails the whole
+        // resolution (fail closed — identical argv must not smuggle a
+        // forbidden run past a sibling table's narrower `never` list).
+        let mut out = Vec::new();
         for e in &kind_entries {
             for c in &e.commands {
                 if c.args == argv {
-                    // 7. never-fragment runtime check
                     if let Some(frag) = never_fragment_hit(&c.args, &e.never) {
                         return Err(PruneReject::NeverArgv(frag));
                     }
-                    return Ok(ResolvedPrune {
+                    out.push(ResolvedPrune {
                         kind,
                         adapter_id: e.adapter_id.clone(),
                         adapter_tool: e.tool.clone(),
                         argv: c.args.clone(),
                         cls: c.cls,
                         min_version: e.min_version.clone(),
+                        max_version: e.max_version.clone(),
                         requires: e.requires.clone(),
                         never: e.never.clone(),
                     });
                 }
             }
         }
-        Err(PruneReject::ArgvNotInFixedTable)
+        Ok(out)
     }
+}
+
+/// Pick the candidate whose [`version_gate`] outcome is `Execute`.
+///
+/// Version-disjoint tables (yarn v1 `max_version="2.0"` auto_safe vs
+/// berry `min_version="2.0"` policy_scoped share `yarn cache clean`)
+/// legitimately produce several candidates for one argv; the detected
+/// `tool_version_detected` decides which row applies. When NO candidate
+/// gates `Execute`, the FIRST candidate is returned with its
+/// ReportOnly gate so the ledger records an honest reason (below-min /
+/// above-max / unknown) instead of silently widening.
+fn select_versioned(
+    candidates: Vec<ResolvedPrune>,
+    version: &str,
+) -> (ResolvedPrune, VersionGate) {
+    let mut first: Option<(ResolvedPrune, VersionGate)> = None;
+    for c in candidates {
+        let gate = version_gate(
+            version,
+            c.min_version.as_deref(),
+            c.max_version.as_deref(),
+        );
+        if gate == VersionGate::Execute {
+            return (c, gate);
+        }
+        if first.is_none() {
+            first = Some((c, gate));
+        }
+    }
+    first.expect("select_versioned called with non-empty candidates")
 }
 
 // ---------------------------------------------------------------------------
@@ -747,18 +829,30 @@ impl ToolPruneHooks {
         argv: &[String],
         version: &str,
     ) -> Result<(ResolvedPrune, VersionGate), SkipReason> {
-        let resolved = self.registry.resolve(kind, argv).map_err(|r| match r {
-            // NEVER-list violations are refusals, not "tool broke".
-            PruneReject::NeverTool(_) | PruneReject::NeverArgv(_) => {
-                SkipReason::ToolNeverAllowed
-            }
-            // kind/table mismatch or argv outside the fixed table = the
-            // op was not planner-admitted — fail closed.
-            PruneReject::ToolKindMismatch
-            | PruneReject::ArgvNotInFixedTable
-            | PruneReject::NoAdapterTable
-            | PruneReject::BadArgv => SkipReason::ToolNeverAllowed,
-        })?;
+        let candidates = self
+            .registry
+            .resolve_candidates(kind, argv)
+            .map_err(|r| match r {
+                // NEVER-list violations are refusals, not "tool broke".
+                PruneReject::NeverTool(_) | PruneReject::NeverArgv(_) => {
+                    SkipReason::ToolNeverAllowed
+                }
+                // kind/table mismatch or argv outside the fixed table = the
+                // op was not planner-admitted — fail closed.
+                PruneReject::ToolKindMismatch
+                | PruneReject::ArgvNotInFixedTable
+                | PruneReject::NoAdapterTable
+                | PruneReject::BadArgv => SkipReason::ToolNeverAllowed,
+            })?;
+        if candidates.is_empty() {
+            // argv matched no commands[].args row — same refusal class
+            // as ArgvNotInFixedTable (op not planner-admitted).
+            return Err(SkipReason::ToolNeverAllowed);
+        }
+        // Version-disjoint rows (same argv, different version ranges —
+        // e.g. yarn v1 auto_safe vs berry policy_scoped) resolve to the
+        // row whose gate passes for tool_version_detected.
+        let (resolved, gate) = select_versioned(candidates, version);
         // Defense in depth: NEVER-fragment check again on the RESOLVED
         // argv (registry already checked the table row; argv is identical
         // by construction, but the op-supplied slice is what we gate).
@@ -766,7 +860,6 @@ impl ToolPruneHooks {
             let _ = frag;
             return Err(SkipReason::ToolNeverAllowed);
         }
-        let gate = version_gate(version, resolved.min_version.as_deref());
         if gate == VersionGate::ReportOnly("tool_version_unknown") {
             // unknown/unparseable detected version → REPORT_ONLY (§11)
             return Err(SkipReason::ToolVersionUnknown);
@@ -1107,6 +1200,7 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             tool: "Rustup".into(),
             tool_key: normalize_tool_key("Rustup"),
             min_version: None,
+            max_version: None,
             optional: false,
             requires: None,
             never: vec![],
@@ -1131,6 +1225,7 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             tool: "docker".into(),
             tool_key: normalize_tool_key("docker"),
             min_version: None,
+            max_version: None,
             optional: false,
             requires: None,
             never: vec!["--volumes".into(), "system prune --volumes".into()],
@@ -1169,34 +1264,34 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
     #[test]
     fn version_gate_matrix() {
         // happy path
-        assert_eq!(version_gate("24.0.7", Some("23.0")), VersionGate::Execute);
-        assert_eq!(version_gate("23.0", Some("23.0")), VersionGate::Execute);
-        assert_eq!(version_gate("24.0", Some("23.0.1")), VersionGate::Execute);
+        assert_eq!(version_gate("24.0.7", Some("23.0"), None), VersionGate::Execute);
+        assert_eq!(version_gate("23.0", Some("23.0"), None), VersionGate::Execute);
+        assert_eq!(version_gate("24.0", Some("23.0.1"), None), VersionGate::Execute);
         // below min → REPORT_ONLY
         assert_eq!(
-            version_gate("22.9.9", Some("23.0")),
+            version_gate("22.9.9", Some("23.0"), None),
             VersionGate::ReportOnly("tool_version_below_min")
         );
         // unknown/unparseable detected → REPORT_ONLY (never try anyway)
         assert_eq!(
-            version_gate("", Some("23.0")),
+            version_gate("", Some("23.0"), None),
             VersionGate::ReportOnly("tool_version_unknown")
         );
         assert_eq!(
-            version_gate("unknown", Some("23.0")),
+            version_gate("unknown", Some("23.0"), None),
             VersionGate::ReportOnly("tool_version_unknown")
         );
         assert_eq!(
-            version_gate("latest", None),
+            version_gate("latest", None, None),
             VersionGate::ReportOnly("tool_version_unknown")
         );
         // broken adapter min_version → REPORT_ONLY (fail closed)
         assert_eq!(
-            version_gate("24.0.7", Some("not-a-version")),
+            version_gate("24.0.7", Some("not-a-version"), None),
             VersionGate::ReportOnly("adapter_min_version_unparseable")
         );
         // no min_version + parseable → execute
-        assert_eq!(version_gate("1.2.3", None), VersionGate::Execute);
+        assert_eq!(version_gate("1.2.3", None, None), VersionGate::Execute);
         // real-world version strings
         assert_eq!(parse_tool_version("go version go1.21.0 darwin/arm64"), Some((1, 21, 0)));
         assert_eq!(parse_tool_version("Docker version 24.0.7, build afdd53b"), Some((24, 0, 7)));
@@ -1249,6 +1344,7 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             argv: argv(&["/bin/echo", "hello-prune"]),
             cls: PruneClass::AutoSafe,
             min_version: None,
+            max_version: None,
             requires: None,
             never: vec![],
         };
@@ -1274,6 +1370,7 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             argv: argv(&["/bin/sh", "-c", "echo oops >&2; exit 3"]),
             cls: PruneClass::AutoSafe,
             min_version: None,
+            max_version: None,
             requires: None,
             never: vec![],
         };
@@ -1292,6 +1389,7 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             argv: argv(&["/bin/sleep", "30"]),
             cls: PruneClass::AutoSafe,
             min_version: None,
+            max_version: None,
             requires: None,
             never: vec![],
         };
@@ -1320,5 +1418,238 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             &argv(&["docker", "image", "prune", "--volumes"]),
         );
         assert!(bad.is_err());
+    }
+
+    // -- r8z: §11 per-tool classification table (builtin catalog) ---------
+
+    /// Resolve `argv` against the BUILTIN registry and return (cls,
+    /// min, max) of the first matching row.
+    fn builtin_cls(kind: ToolKind, parts: &[&str]) -> (PruneClass, Option<String>, Option<String>) {
+        let reg = ToolPruneRegistry::builtin();
+        let res = reg
+            .resolve(kind, &argv(parts))
+            .unwrap_or_else(|e| panic!("builtin resolve {parts:?} failed: {e}"));
+        (res.cls, res.min_version, res.max_version)
+    }
+
+    #[test]
+    fn s11_builtin_table_auto_safe_rows() {
+        // §11 AUTO-SAFE rows — exact argv + class.
+        assert_eq!(
+            builtin_cls(ToolKind::Npm, &["npm", "cache", "clean", "--force"]).0,
+            PruneClass::AutoSafe
+        );
+        assert_eq!(
+            builtin_cls(ToolKind::Pnpm, &["pnpm", "store", "prune"]).0,
+            PruneClass::AutoSafe
+        );
+        // yarn v1 row is the FIRST candidate (document order) → auto_safe;
+        // the berry row is reached via resolve_candidates + version pick.
+        assert_eq!(
+            builtin_cls(ToolKind::YarnV1, &["yarn", "cache", "clean"]).0,
+            PruneClass::AutoSafe
+        );
+        // bun: `pm cache prune` ONLY — `cache rm` breaks globalStore
+        // symlinks and is a `never` fragment, never a command row.
+        assert_eq!(
+            builtin_cls(ToolKind::Bun, &["bun", "pm", "cache", "prune"]).0,
+            PruneClass::AutoSafe
+        );
+        let reg = ToolPruneRegistry::builtin();
+        assert!(reg
+            .resolve(ToolKind::Bun, &argv(&["bun", "pm", "cache", "rm"]))
+            .is_err());
+        // pip wheels+http only.
+        assert_eq!(
+            builtin_cls(ToolKind::Pip, &["pip", "cache", "purge"]).0,
+            PruneClass::AutoSafe
+        );
+        // gem: AUTO-SAFE is FILE deletion of cache/*.gem (artifact rule);
+        // there is NO gem subcommand row — `gem cleanup`/`bundle clean`
+        // are NEVER (they uninstall gems).
+        assert_eq!(
+            builtin_cls(ToolKind::GemCache, &["gem", "list"]).0,
+            PruneClass::ReportOnly
+        );
+        assert!(reg
+            .resolve(ToolKind::GemCache, &argv(&["gem", "cleanup"]))
+            .is_err());
+        // composer: prefer --gc; full clear also acceptable (both auto_safe).
+        assert_eq!(
+            builtin_cls(ToolKind::Composer, &["composer", "clear-cache", "--gc"]).0,
+            PruneClass::AutoSafe
+        );
+        assert_eq!(
+            builtin_cls(ToolKind::Composer, &["composer", "clear-cache"]).0,
+            PruneClass::AutoSafe
+        );
+        // xcode: simctl-only prune, gated auto_safe.
+        assert_eq!(
+            builtin_cls(
+                ToolKind::XcodeSimCache,
+                &["xcrun", "simctl", "delete", "unavailable"]
+            )
+            .0,
+            PruneClass::AutoSafe
+        );
+        // android IDE caches are artifact delete_tree rows (no tool argv).
+    }
+
+    #[test]
+    fn s11_builtin_table_policy_scoped_and_downgrades() {
+        // v2.1 DOWNGRADES — must NOT regress to auto_safe.
+        assert_eq!(
+            builtin_cls(ToolKind::Brew, &["brew", "cleanup", "--prune=all"]).0,
+            PruneClass::PolicyScoped
+        );
+        for parts in [
+            &["docker", "builder", "prune", "-f"][..],
+            &["docker", "image", "prune", "-f"][..],
+            &["docker", "image", "prune", "-a", "-f"][..],
+            &["docker", "system", "prune", "-f"][..],
+        ] {
+            let kind = if parts[1] == "builder" {
+                ToolKind::DockerBuilder
+            } else {
+                ToolKind::DockerImages
+            };
+            assert_eq!(builtin_cls(kind, parts).0, PruneClass::PolicyScoped, "{parts:?}");
+        }
+        // docker --volumes / volume prune: NEVER — no declared row may
+        // carry them and never-fragments block them at resolve.
+        let reg = ToolPruneRegistry::builtin();
+        for bad in [
+            &["docker", "system", "prune", "--volumes"][..],
+            &["docker", "volume", "prune"][..],
+            &["docker", "system", "prune", "-f", "--volumes"][..],
+        ] {
+            assert!(
+                reg.resolve(ToolKind::DockerImages, &argv(bad)).is_err(),
+                "{bad:?} must never resolve"
+            );
+        }
+        // brew autoremove: NEVER — not a declared row.
+        assert!(reg
+            .resolve(ToolKind::Brew, &argv(&["brew", "autoremove"]))
+            .is_err());
+        // go: -cache/-testcache policy_scoped; -modcache report_only (OFF).
+        assert_eq!(
+            builtin_cls(ToolKind::Go, &["go", "clean", "-cache", "-testcache"]).0,
+            PruneClass::PolicyScoped
+        );
+        assert_eq!(
+            builtin_cls(ToolKind::Go, &["go", "clean", "-modcache"]).0,
+            PruneClass::ReportOnly
+        );
+        // uv: prune AND clean policy_scoped (link-mode gate is `requires`).
+        assert_eq!(
+            builtin_cls(ToolKind::Uv, &["uv", "cache", "prune"]).0,
+            PruneClass::PolicyScoped
+        );
+        assert_eq!(
+            builtin_cls(ToolKind::Uv, &["uv", "cache", "clean"]).0,
+            PruneClass::PolicyScoped
+        );
+        // gradle: daemon stop policy_scoped; caches deletion is
+        // artifact-scoped (properties/init.d/jdks NEVER).
+        assert_eq!(
+            builtin_cls(ToolKind::GradleCache, &["gradle", "--stop"]).0,
+            PruneClass::PolicyScoped
+        );
+        // HF: CLI-only policy_scoped.
+        assert_eq!(
+            builtin_cls(ToolKind::HfCache, &["hf", "cache", "prune"]).0,
+            PruneClass::PolicyScoped
+        );
+        // ollama: explicit-list only policy_scoped.
+        assert_eq!(
+            builtin_cls(ToolKind::Ollama, &["ollama", "rm", "{model}"]).0,
+            PruneClass::PolicyScoped
+        );
+        // playwright: policy_scoped; hermetic installs are project files.
+        assert_eq!(
+            builtin_cls(ToolKind::Playwright, &["playwright", "uninstall"]).0,
+            PruneClass::PolicyScoped
+        );
+    }
+
+    #[test]
+    fn s11_yarn_version_split_selects_correct_row() {
+        let reg = ToolPruneRegistry::builtin();
+        let cands = reg
+            .resolve_candidates(ToolKind::YarnV1, &argv(&["yarn", "cache", "clean"]))
+            .expect("yarn candidates");
+        assert_eq!(cands.len(), 2, "v1 + berry rows share the argv");
+        // document order: v1 row first (max_version 2.0, auto_safe),
+        // berry row second (min_version 2.0, policy_scoped).
+        assert_eq!(cands[0].cls, PruneClass::AutoSafe);
+        assert_eq!(cands[0].max_version.as_deref(), Some("2.0"));
+        assert_eq!(cands[1].cls, PruneClass::PolicyScoped);
+        assert_eq!(cands[1].min_version.as_deref(), Some("2.0"));
+
+        // yarn 1.x → v1 auto_safe row gates Execute.
+        let (r, g) = select_versioned(cands.clone(), "1.22.22");
+        assert_eq!(g, VersionGate::Execute);
+        assert_eq!(r.cls, PruneClass::AutoSafe);
+        // yarn 2.x/4.x → berry policy_scoped row gates Execute; the v1
+        // row reports above_max and is NOT silently widened.
+        for v in ["2.4.3", "4.5.1"] {
+            let (r, g) = select_versioned(cands.clone(), v);
+            assert_eq!(g, VersionGate::Execute, "{v}");
+            assert_eq!(r.cls, PruneClass::PolicyScoped, "{v}");
+            assert_eq!(r.min_version.as_deref(), Some("2.0"));
+        }
+        // unparseable → REPORT_ONLY (never try anyway).
+        let (_, g) = select_versioned(cands.clone(), "not-a-version");
+        assert_eq!(g, VersionGate::ReportOnly("tool_version_unknown"));
+    }
+
+    #[test]
+    fn s11_version_gate_max_bound() {
+        // min inclusive, max EXCLUSIVE.
+        assert_eq!(version_gate("1.22.22", None, Some("2.0")), VersionGate::Execute);
+        assert_eq!(
+            version_gate("2.0.0", None, Some("2.0")),
+            VersionGate::ReportOnly("tool_version_above_max")
+        );
+        assert_eq!(
+            version_gate("4.5.1", None, Some("2.0")),
+            VersionGate::ReportOnly("tool_version_above_max")
+        );
+        assert_eq!(version_gate("2.0.0", Some("2.0"), None), VersionGate::Execute);
+        assert_eq!(
+            version_gate("1.9.9", Some("2.0"), Some("3.0")),
+            VersionGate::ReportOnly("tool_version_below_min")
+        );
+        assert_eq!(
+            version_gate("3.0.0", Some("2.0"), Some("3.0")),
+            VersionGate::ReportOnly("tool_version_above_max")
+        );
+        // broken adapter bound → fail closed.
+        assert_eq!(
+            version_gate("1.0.0", None, Some("bogus")),
+            VersionGate::ReportOnly("adapter_max_version_unparseable")
+        );
+    }
+
+    #[test]
+    fn s11_builtin_never_fragments_present() {
+        let reg = ToolPruneRegistry::builtin();
+        let has_never = |tool: &str, frag: &str| {
+            reg.entries()
+                .iter()
+                .filter(|e| e.tool == tool)
+                .any(|e| e.never.iter().any(|n| n == frag))
+        };
+        // §11 NEVER surfaces encoded as argv fragments / load rejection.
+        assert!(has_never("docker", "--volumes"));
+        assert!(has_never("docker", "volume prune"));
+        assert!(has_never("docker", "system prune --volumes"));
+        assert!(has_never("brew", "autoremove"));
+        assert!(has_never("bun", "pm cache rm"));
+        assert!(has_never("gem", "cleanup"));
+        assert!(has_never("hf", "rm -rf blobs"));
+        assert!(has_never("ollama", "rm blobs/*"));
+        assert!(has_never("xcrun", "erase"));
     }
 }

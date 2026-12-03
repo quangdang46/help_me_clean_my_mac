@@ -38,3 +38,14 @@ under = ["{home}/go", "{env:GOPATH}"]
 class = "user_data"
 action = "preserve"
 note = "§42: compiled binaries = user work — NEVER"
+
+# §11 tool-prune argv table (bead r8z). `go clean -modcache` is STRICTER
+# still and OFF by default (breaks offline builds) → report_only row.
+[[tool_prune]]
+tool = "go"
+commands = [
+  { args = ["go","clean","-cache","-testcache"], cls = "policy_scoped" },
+  { args = ["go","clean","-modcache"],          cls = "report_only" },
+]
+requires = "no_running_procs:go,compile,link,go-build;no_active_go_build_or_test"
+note = "§11: -modcache report_only — default OFF (offline builds); never widen"

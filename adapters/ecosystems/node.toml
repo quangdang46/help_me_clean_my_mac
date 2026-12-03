@@ -80,3 +80,57 @@ argv_template = ["bun","pm","cache","prune"]
 cls = "auto_safe"
 never = ["bun cache rm"]
 note = "§11: prune only — `cache rm` breaks globalStore symlinks"
+
+# ---------------------------------------------------------------------------
+# §11 tool-prune argv tables (bead r8z). `requires` strings are declared
+# preconditions evaluated UPSTREAM by policy/planner and carried into the
+# exec record for audit — exec does not re-adjudicate (SI-13).
+# ---------------------------------------------------------------------------
+
+# npm — AUTO-SAFE `cache clean --force`; `cache verify` is the preferred
+# monthly check → report_only row (never executed as a prune).
+[[tool_prune]]
+tool = "npm"
+commands = [
+  { args = ["npm","cache","clean","--force"], cls = "auto_safe" },
+  { args = ["npm","cache","verify"],           cls = "report_only" },
+]
+requires = "no_running_procs:npm"
+
+# pnpm — AUTO-SAFE `store prune`: canonical primitive, removes only
+# unreferenced store packages, hardlink-safe.
+[[tool_prune]]
+tool = "pnpm"
+commands = [
+  { args = ["pnpm","store","prune"], cls = "auto_safe" },
+]
+
+# yarn — VERSION-SPLIT (§11): v1 `cache clean` AUTO-SAFE on the GLOBAL
+# cache path only (max_version 2.0 EXCLUSIVE); yarn >=2 POLICY-SCOPED and
+# only the global --mirror cache is ever touched — project .yarn/cache
+# may be committed zero-install content (NEVER, artifact above).
+[[tool_prune]]
+tool = "yarn"
+max_version = "2.0"
+commands = [
+  { args = ["yarn","cache","clean"], cls = "auto_safe" },
+]
+requires = "no_running_procs:yarn;global_cache_path_only"
+
+[[tool_prune]]
+tool = "yarn"
+min_version = "2.0"
+commands = [
+  { args = ["yarn","cache","clean"], cls = "policy_scoped" },
+]
+requires = "no_running_procs:yarn;global_mirror_cache_only"
+note = "§11 yarn>=2: only the global mirror cache; .yarn/cache project dirs are NEVER (zero-install)"
+
+# bun — AUTO-SAFE `pm cache prune`; NEVER `cache rm` (breaks globalStore
+# symlinks — enforced by `never` below at load AND dispatch).
+[[tool_prune]]
+tool = "bun"
+commands = [
+  { args = ["bun","pm","cache","prune"], cls = "auto_safe" },
+]
+never = ["pm cache rm", "cache rm"]

@@ -85,12 +85,17 @@ const BUILTIN_TOMLS: &[(&str, &str)] = &[
     ("builtin:agents/devin.toml", include_str!("../../../adapters/agents/devin.toml")),
     ("builtin:ecosystems/agent-clis.toml", include_str!("../../../adapters/ecosystems/agent-clis.toml")),
     ("builtin:ecosystems/android.toml", include_str!("../../../adapters/ecosystems/android.toml")),
+    ("builtin:ecosystems/brew.toml", include_str!("../../../adapters/ecosystems/brew.toml")),
     ("builtin:ecosystems/docker.toml", include_str!("../../../adapters/ecosystems/docker.toml")),
     ("builtin:ecosystems/go.toml", include_str!("../../../adapters/ecosystems/go.toml")),
     ("builtin:ecosystems/hf.toml", include_str!("../../../adapters/ecosystems/hf.toml")),
     ("builtin:ecosystems/jvm.toml", include_str!("../../../adapters/ecosystems/jvm.toml")),
     ("builtin:ecosystems/node.toml", include_str!("../../../adapters/ecosystems/node.toml")),
     ("builtin:ecosystems/ollama.toml", include_str!("../../../adapters/ecosystems/ollama.toml")),
+    ("builtin:ecosystems/php.toml", include_str!("../../../adapters/ecosystems/php.toml")),
+    ("builtin:ecosystems/playwright.toml", include_str!("../../../adapters/ecosystems/playwright.toml")),
+    ("builtin:ecosystems/python.toml", include_str!("../../../adapters/ecosystems/python.toml")),
+    ("builtin:ecosystems/ruby.toml", include_str!("../../../adapters/ecosystems/ruby.toml")),
     ("builtin:ecosystems/rust.toml", include_str!("../../../adapters/ecosystems/rust.toml")),
     ("builtin:ecosystems/xcode.toml", include_str!("../../../adapters/ecosystems/xcode.toml")),
 ];
@@ -1408,5 +1413,206 @@ action = "report_only"
         assert!(codex.paths.iter().any(|p| p.path.contains("sessions/**")));
         assert!(!codex.paths.iter().any(|p| p.path.contains("worktrees")),
             "codex worktrees must stay out of generic [[paths]] (E7 protocol)");
+    }
+
+    // -- §11 tool-prune classification table (bead r8z) --------------------
+    //
+    // The research-verified table (spec §11 + S52.2 P1.8 v2.1 downgrades)
+    // must be encoded faithfully as adapter DATA: exact fixed argv,
+    // auto_safe/policy_scoped/report_only cls, version bounds, never
+    // fragments, and declared preconditions. These tests parse the REAL
+    // builtin documents — no exec, no fs.
+
+    /// All `commands[]` rows across the builtin set as
+    /// (tool, argv-joined, cls, min_version, max_version).
+    fn s11_prune_rows() -> Vec<(String, String, PruneClass, Option<String>, Option<String>)> {
+        let set = builtin_adapters();
+        let mut rows = Vec::new();
+        for doc in &set.documents {
+            for t in &doc.tool_prune {
+                for c in &t.commands {
+                    rows.push((
+                        t.tool.clone(),
+                        c.args.join(" "),
+                        adapter_toml::parse_prune_class(&c.cls).unwrap(),
+                        t.min_version.clone(),
+                        t.max_version.clone(),
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
+    /// cls of the (unique) row matching `argv` under `tool`.
+    fn s11_cls(rows: &[(String, String, PruneClass, Option<String>, Option<String>)], tool: &str, argv: &str) -> PruneClass {
+        let hits: Vec<_> = rows
+            .iter()
+            .filter(|(t, a, _, _, _)| t == tool && a == argv)
+            .collect();
+        assert_eq!(hits.len(), 1, "expected exactly one {tool} row for '{argv}', got {hits:?}");
+        hits[0].2
+    }
+
+    #[test]
+    fn s11_auto_safe_rows_match_table() {
+        let rows = s11_prune_rows();
+        for (tool, argv) in [
+            ("npm", "npm cache clean --force"),
+            ("pnpm", "pnpm store prune"),
+            ("bun", "bun pm cache prune"),       // NOT `cache rm`
+            ("pip", "pip cache purge"),
+            ("composer", "composer clear-cache --gc"),
+            ("composer", "composer clear-cache"), // full clear acceptable
+            ("xcrun", "xcrun simctl delete unavailable"),
+        ] {
+            assert_eq!(s11_cls(&rows, tool, argv), PruneClass::AutoSafe, "{tool} {argv}");
+        }
+        // bun `cache rm` must NEVER appear as a command row.
+        assert!(!rows.iter().any(|(t, a, ..)| t == "bun" && a.contains("cache rm")),
+            "bun cache rm breaks globalStore symlinks — §11 NEVER");
+        // npm `cache verify` is the preferred monthly check → report_only.
+        assert_eq!(s11_cls(&rows, "npm", "npm cache verify"), PruneClass::ReportOnly);
+        // yarn v1 row: auto_safe + exclusive max_version 2.0.
+        let yarn_v1: Vec<_> = rows.iter().filter(|(t, a, ..)| t == "yarn" && a == "yarn cache clean").collect();
+        assert_eq!(yarn_v1.len(), 2, "yarn v1 + berry rows share argv");
+        assert!(yarn_v1.iter().any(|(_, _, c, _, max)| *c == PruneClass::AutoSafe && max.as_deref() == Some("2.0")));
+        assert!(yarn_v1.iter().any(|(_, _, c, min, _)| *c == PruneClass::PolicyScoped && min.as_deref() == Some("2.0")));
+        // gem: AUTO-SAFE is file deletion (artifact), no cleanup argv row.
+        assert!(!rows.iter().any(|(t, a, ..)| t == "gem" && (a.contains("cleanup") || a.contains("bundle"))),
+            "gem cleanup/bundle clean uninstall gems — §11 NEVER");
+        // composer report_only audit row present.
+        assert_eq!(s11_cls(&rows, "composer", "composer config --list"), PruneClass::ReportOnly);
+    }
+
+    #[test]
+    fn s11_policy_scoped_and_v21_downgrades() {
+        let rows = s11_prune_rows();
+        // v2.1 DOWNGRADES — brew cleanup + docker prunes stay POLICY-SCOPED.
+        assert_eq!(s11_cls(&rows, "brew", "brew cleanup --prune=all"), PruneClass::PolicyScoped);
+        for argv in [
+            "docker builder prune -f",
+            "docker image prune -f",
+            "docker image prune -a -f",
+            "docker system prune -f",
+        ] {
+            assert_eq!(s11_cls(&rows, "docker", argv), PruneClass::PolicyScoped, "{argv}");
+        }
+        // docker --volumes / volume prune: NEVER — no row may carry them.
+        assert!(!rows.iter().any(|(t, a, ..)| t == "docker" && (a.contains("--volumes") || a.contains("volume prune"))),
+            "docker volume ops are NEVER (§11)");
+        // brew autoremove NEVER — no row, never-fragment present.
+        assert!(!rows.iter().any(|(t, a, ..)| t == "brew" && a.contains("autoremove")));
+        let set = builtin_adapters();
+        let brew = set.documents.iter().find(|d| d.id == "brew").unwrap();
+        assert!(brew.tool_prune[0].never.iter().any(|n| n == "autoremove"));
+        // go: -cache/-testcache POLICY-SCOPED; -modcache report_only (OFF).
+        assert_eq!(s11_cls(&rows, "go", "go clean -cache -testcache"), PruneClass::PolicyScoped);
+        assert_eq!(s11_cls(&rows, "go", "go clean -modcache"), PruneClass::ReportOnly);
+        // uv: prune + clean POLICY-SCOPED (link-mode gate in requires).
+        assert_eq!(s11_cls(&rows, "uv", "uv cache prune"), PruneClass::PolicyScoped);
+        assert_eq!(s11_cls(&rows, "uv", "uv cache clean"), PruneClass::PolicyScoped);
+        let uv = set.documents.iter().find(|d| d.id == "python").unwrap()
+            .tool_prune.iter().find(|t| t.tool == "uv").unwrap();
+        assert!(uv.requires.as_deref().unwrap_or("").contains("link_mode_not_symlink"));
+        // gradle daemon-stop row POLICY-SCOPED.
+        assert_eq!(s11_cls(&rows, "gradle", "gradle --stop"), PruneClass::PolicyScoped);
+        // HF CLI-only POLICY-SCOPED incl. explicit-repo rm.
+        assert_eq!(s11_cls(&rows, "hf", "hf cache prune"), PruneClass::PolicyScoped);
+        assert_eq!(s11_cls(&rows, "hf", "hf cache rm {repo}"), PruneClass::PolicyScoped);
+        // ollama explicit-list only.
+        assert_eq!(s11_cls(&rows, "ollama", "ollama rm {model}"), PruneClass::PolicyScoped);
+        assert_eq!(s11_cls(&rows, "ollama", "ollama list"), PruneClass::ReportOnly);
+        // playwright POLICY-SCOPED; hermetic NEVER documented.
+        assert_eq!(s11_cls(&rows, "playwright", "playwright uninstall"), PruneClass::PolicyScoped);
+        let pw = set.documents.iter().find(|d| d.id == "playwright").unwrap();
+        assert!(pw.tool_prune[0].requires.as_deref().unwrap_or("").contains("no_hermetic_project_installs"));
+        // process gates demanded by the table are declared in requires.
+        for (tool, needle) in [
+            ("npm", "no_running_procs:npm"),
+            ("brew", "no_running_procs:brew"),
+            ("go", "no_active_go_build_or_test"),
+            ("uv", "no_running_procs:uv"),
+            ("xcrun", "no_running_procs:xcodebuild"),
+            ("gradle", "no_ide_sync"),
+        ] {
+            let t = set.documents.iter()
+                .flat_map(|d| d.tool_prune.iter())
+                .find(|t| t.tool == tool)
+                .unwrap_or_else(|| panic!("no [[tool_prune]] for {tool}"));
+            assert!(
+                t.requires.as_deref().unwrap_or("").contains(needle)
+                    || t.notes.as_deref().unwrap_or("").contains(needle),
+                "{tool} missing process gate '{needle}'"
+            );
+        }
+    }
+
+    #[test]
+    fn s11_every_table_tool_has_toml_entry() {
+        // DRIFT GUARD: every tool in the §11 table must be wired — either a
+        // [[tool_prune]] table or an [[artifact]] `tool =`/report row.
+        let set = builtin_adapters();
+        let prune_tools: std::collections::BTreeSet<&str> = set
+            .documents
+            .iter()
+            .flat_map(|d| d.tool_prune.iter().map(|t| t.tool.as_str()))
+            .collect();
+        for tool in [
+            "npm", "pnpm", "yarn", "bun", "brew", "go", "cargo-cache",
+            "uv", "pip", "gem", "composer", "gradle", "docker", "xcrun",
+            "hf", "ollama", "playwright",
+        ] {
+            assert!(prune_tools.contains(tool), "§11 tool '{tool}' has no [[tool_prune]] entry");
+        }
+        // maven: REPORT-ONLY leaning scoped — no tool argv exists; the
+        // jvm artifact row IS the encoding (age-based subdir pruning only).
+        let jvm = set.documents.iter().find(|d| d.id == "jvm").unwrap();
+        let m2 = jvm.artifact.iter().find(|a| a.name == "repository").expect("m2 repository artifact");
+        assert_eq!(m2.action.as_deref(), Some("report_only"));
+        assert!(m2.under.iter().any(|u| u.contains(".m2")));
+        // android: IDE caches AUTO-SAFE artifact + AVD/system-images
+        // REPORT-ONLY (avdmanager/sdkmanager are the sanctioned tools).
+        let android = set.documents.iter().find(|d| d.id == "android").unwrap();
+        assert!(android.artifact.iter().any(|a| a.name == "avd" && a.action.as_deref() == Some("report_only")));
+        assert!(android.artifact.iter().any(|a| a.name == "system-images" && a.action.as_deref() == Some("report_only")));
+        assert!(android.artifact.iter().any(|a| a.action.as_deref() == Some("delete_tree")));
+    }
+
+    #[test]
+    fn s11_version_bounds_and_never_load_rejection() {
+        let set = builtin_adapters();
+        // yarn split: v1 max_version=2.0 (exclusive), berry min_version=2.0.
+        let yarn_tables: Vec<_> = set.documents.iter()
+            .find(|d| d.id == "node").unwrap()
+            .tool_prune.iter().filter(|t| t.tool == "yarn").collect();
+        assert_eq!(yarn_tables.len(), 2);
+        assert!(yarn_tables.iter().any(|t| t.max_version.as_deref() == Some("2.0") && t.min_version.is_none()));
+        assert!(yarn_tables.iter().any(|t| t.min_version.as_deref() == Some("2.0") && t.max_version.is_none()));
+        // docker keeps its min_version gate.
+        let docker = set.documents.iter().find(|d| d.id == "docker").unwrap();
+        assert_eq!(docker.tool_prune[0].min_version.as_deref(), Some("23.0"));
+        // NEVER-list tools are structurally impossible as [[tool_prune]]
+        // or artifact `tool =` — load rejection (E1.6/E8.1 + r8z layer).
+        for never_tool in [
+            "M2Repo(full)", "Rustup", "CargoBin", "DockerVolumes",
+            "XcodeArchives", "SimDevices", "Avd", "SystemImages",
+            "YarnBerryProjectCache", "OllamaBlobsRaw", "HfBlobsRaw",
+            "BrewAutoremove", "GemCleanup", "BundleCleanForce",
+            "GradleProps", "PlaywrightHermetic",
+        ] {
+            let toml = format!(
+                "id = \"bad\"\nkind = \"ecosystem\"\n[[tool_prune]]\ntool = \"{never_tool}\"\ncommands = [{{ args = [\"x\",\"y\"], cls = \"auto_safe\" }}]\n"
+            );
+            assert!(adapter_toml::parse_strict(&toml, "t").is_err(), "{never_tool} must fail load");
+            let toml2 = format!(
+                "id = \"bad\"\nkind = \"ecosystem\"\n[[artifact]]\nname = \"x\"\nclass = \"regenerable\"\naction = \"tool_prune\"\ntool = \"{never_tool}\"\n"
+            );
+            assert!(adapter_toml::parse_strict(&toml2, "t").is_err(), "artifact tool={never_tool} must fail load");
+        }
+        // max_version is a recognized field; unknown fields still reject.
+        let toml = "id = \"b\"\nkind = \"ecosystem\"\n[[tool_prune]]\ntool = \"yarn\"\nmax_version = \"2.0\"\ncommands = [{ args = [\"yarn\",\"cache\",\"clean\"], cls = \"auto_safe\" }]\n";
+        let doc = adapter_toml::parse_strict(toml, "t").expect("max_version parses");
+        assert_eq!(doc.tool_prune[0].max_version.as_deref(), Some("2.0"));
     }
 }
