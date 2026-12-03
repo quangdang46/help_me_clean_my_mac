@@ -744,6 +744,44 @@ mod tests {
     }
 
     #[test]
+    fn exclude_paths_skip_subtree_entirely() {
+        let (fs, vol, proc) = fixture();
+        let clk = clock();
+        let mut cfg = WalkConfig::default();
+        // Never-touch /scan/proj/target — dir AND its files must vanish.
+        cfg.exclude_paths = vec![PathBuf::from("/scan/proj/target")];
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
+        assert!(res
+            .candidates
+            .iter()
+            .all(|c| !c.walk.canonical.starts_with("/scan/proj/target")));
+        // proj itself still walked; target + a.o + b.o + deep + c.o gone.
+        assert!(res.candidates.iter().any(|c| c.walk.canonical.ends_with("proj")));
+        assert!(res
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, WalkEventKind::Excluded)));
+        assert!(res.stats.excluded_entries > 0);
+    }
+
+    #[test]
+    fn exclude_root_itself_records_root_only() {
+        let (fs, vol, proc) = fixture();
+        let clk = clock();
+        let mut cfg = WalkConfig::default();
+        cfg.exclude_paths = vec![PathBuf::from("/scan")];
+        let res =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
+        // Root entry recorded, nothing enumerated.
+        assert_eq!(res.candidates.len(), 1);
+        assert!(res
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, WalkEventKind::Excluded)));
+    }
+
+    #[test]
     fn depth_budget_skips_but_records() {
         let (fs, vol, proc) = fixture();
         let clk = clock();

@@ -22,10 +22,13 @@ use hmcm_scan::walkfd::WalkConfig;
 fn repro_real_root() {
     let root = std::env::var("HMCM_REPRO_ROOT").expect("set HMCM_REPRO_ROOT");
     let pal = MacOsPal::new();
-    let cfg = WalkConfig {
+    let mut cfg = WalkConfig {
         collect_proc_refs: true,
         ..Default::default()
     };
+    if let Ok(ex) = std::env::var("HMCM_REPRO_EXCLUDE") {
+        cfg.exclude_paths = vec![PathBuf::from(ex)];
+    }
     eprintln!("repro: scanning {root} (collect_proc_refs=true)");
     let t = Instant::now();
     let res = scan_root(

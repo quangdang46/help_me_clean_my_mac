@@ -141,6 +141,8 @@ pub struct DaemonShared {
     pub recovery: Option<JournalRecovery>,
     /// Configured scan roots actually in use (canonicalized).
     pub admitted_roots: Vec<PathBuf>,
+    /// Policy `exclude_roots` (canonicalized) — never walked (bead wse).
+    pub exclude_roots: Vec<PathBuf>,
     /// Roots queued by the most recent `scan_now` (None → admitted).
     /// Drained FIFO alongside `pending_manual_scans`.
     pub manual_scan_roots: VecDeque<Option<Vec<PathBuf>>>,
@@ -691,6 +693,16 @@ impl Daemon {
             admitted_roots.push(home.join("Library").join("Caches"));
         }
 
+        // exclude_roots — loader already expanded+canonicalized; the
+        // walker consumes these via WalkConfig::exclude_paths (wse).
+        let mut exclude_roots: Vec<PathBuf> = policy
+            .loaded
+            .as_ref()
+            .map(|l| l.paths.exclude_roots.clone())
+            .unwrap_or_default();
+        exclude_roots.sort();
+        exclude_roots.dedup();
+
         // 9. Boot-time quiet TCC probes on admitted roots (never prompts).
         //    Denied ⇒ fda=Some(false) + folders_denied; otherwise fda=None
         //    (untested — FDA can't be proven silently; see module GAPs).
@@ -720,6 +732,7 @@ impl Daemon {
             backpressure_events: 0,
             recovery,
             admitted_roots: admitted_roots.clone(),
+            exclude_roots,
             manual_scan_roots: VecDeque::new(),
             tcc_fda,
             tcc_folders_denied,
@@ -1340,10 +1353,11 @@ impl Daemon {
     /// §46 reconciliation sweep: walk admitted roots, update the sweep
     /// index, emit drift summary. Read-only — runs in every mode.
     async fn run_reconcile_sweep(&self) {
-        let (roots, store, clock) = {
+        let (roots, exclude_paths, store, clock) = {
             let s = self.shared.lock().unwrap();
             (
                 s.admitted_roots.clone(),
+                s.exclude_roots.clone(),
                 std::mem::ManuallyDrop::new(self.store.clone()),
                 self.clock.clone(),
             )
@@ -1354,7 +1368,10 @@ impl Daemon {
         ));
         let res = tokio::task::spawn_blocking(move || {
             let mut report = json!({"roots": roots.len(), "rows": 0, "errors": 0});
-            for root in &roots {
+            for root in roots
+                .iter()
+                .filter(|r| !exclude_paths.iter().any(|x| r.starts_with(x)))
+            {
                 let wr = scan_root(
                     fs.as_ref(),
                     None,
@@ -1362,6 +1379,7 @@ impl Daemon {
                     root,
                     &WalkConfig {
                         collect_proc_refs: false,
+                        exclude_paths: exclude_paths.clone(),
                         ..Default::default()
                     },
                     &*clock,
@@ -1564,21 +1582,27 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     let now_mono = ctx.clock.mono_ms();
     let guardian = &ctx.guardian;
 
-    // Roots: explicit (scan_now) else admitted. Canonicalized.
-    let roots: Vec<PathBuf> = {
+    // Roots: explicit (scan_now) else admitted. Canonicalized, then
+    // filtered against exclude_roots — a root nested under a never-touch
+    // path is skipped entirely (bead wse).
+    let (roots, exclude_paths) = {
         let mut s = ctx.shared.lock().unwrap();
         let base = if ctx.roots.is_empty() {
             s.admitted_roots.clone()
         } else {
             ctx.roots.clone()
         };
+        let exclude_paths = s.exclude_roots.clone();
         // consume dirty set for coverage bookkeeping
         let (dirty, dropped) = s.dirty.take();
         let _ = dirty;
         let _ = dropped;
-        base.iter()
+        let roots: Vec<PathBuf> = base
+            .iter()
             .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()))
-            .collect()
+            .filter(|r| !exclude_paths.iter().any(|x| r.starts_with(x)))
+            .collect();
+        (roots, exclude_paths)
     };
 
     let classifier = ctx.adapters.classifier();
@@ -1625,6 +1649,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         max_entries_total: guardian.scan.max_walk_entries_per_pass,
         fd_budget: guardian.scan.fd_budget as usize,
         collect_proc_refs: true,
+        exclude_paths: exclude_paths.clone(),
         ..Default::default()
     };
     let stowaway_cfg = StowawayConfig {

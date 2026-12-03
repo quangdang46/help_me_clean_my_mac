@@ -123,6 +123,10 @@ pub struct WalkConfig {
     /// Cooperative cancellation (checked every [`STOP_CHECK_INTERVAL`]
     /// entries and at every directory boundary).
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Never-touch subtrees (policy `exclude_roots`, canonicalized).
+    /// Any entry whose canonical path equals or sits under one of these
+    /// is skipped entirely — not recorded, not descended (bead wse).
+    pub exclude_paths: Vec<PathBuf>,
 }
 
 impl Default for WalkConfig {
@@ -136,6 +140,7 @@ impl Default for WalkConfig {
             collect_proc_refs: true,
             proc_region_budget: DEFAULT_PROC_REGION_BUDGET,
             cancel: None,
+            exclude_paths: Vec::new(),
         }
     }
 }
@@ -203,6 +208,9 @@ pub enum WalkEventKind {
         pid: u32,
         error: String,
     },
+    /// Entry skipped because its canonical path is under
+    /// `WalkConfig::exclude_paths` — policy never-touch subtree.
+    Excluded,
 }
 
 /// One walk anomaly/budget event. `path` is the CANONICAL display path —
@@ -529,6 +537,8 @@ pub struct WalkStats {
     pub fd_peak: u32,
     /// First/primary budget stop reason, if the walk halted early.
     pub stop: Option<BudgetKind>,
+    /// Entries skipped by `exclude_paths` (enumerated but never recorded).
+    pub excluded_entries: u64,
     /// Events dropped at [`MAX_EVENTS`].
     pub events_dropped: u64,
 }
@@ -626,6 +636,14 @@ pub(crate) fn walk_tree(
     stats: &mut WalkStats,
 ) -> Result<WalkTree, HmcmError> {
     let live = Arc::new(AtomicUsize::new(0));
+    // Canonicalize exclude paths once per walk — callers may pass
+    // unresolved paths (e.g. /tmp vs /private/tmp); child_canon is
+    // built from the canonical root so compares must be canonical too.
+    let excludes: Vec<PathBuf> = cfg
+        .exclude_paths
+        .iter()
+        .map(|x| fs.canonicalize(x).unwrap_or_else(|_| x.clone()))
+        .collect();
     let mut entries: Vec<WalkedEntry> = Vec::with_capacity(1024);
     let mut tails: Vec<u32> = Vec::with_capacity(1024);
     let mut stack: Vec<Task> = Vec::new();
@@ -683,13 +701,28 @@ pub(crate) fn walk_tree(
     }
 
     // -- root fd -------------------------------------------------------------
+    // A scan root that IS an exclude root (or nested under one) records
+    // only the root entry — no enumeration, no descent.
+    let root_excluded = excludes.iter().any(|x| canon_root.starts_with(x));
+    if root_excluded {
+        stats.excluded_entries += 1;
+        emit(
+            events,
+            stats,
+            WalkEventKind::Excluded,
+            canon_root,
+            0,
+        );
+    }
     let root_fd = CountedFd::wrap(fs.open_dir_pinned(canon_root)?, live.clone());
     stats.dirs_opened += 1;
     stats.fd_peak = stats.fd_peak.max(live.load(Ordering::SeqCst) as u32);
-    stack.push(Task::Enumerate {
-        fd: root_fd,
-        dir: 0,
-    });
+    if !root_excluded {
+        stack.push(Task::Enumerate {
+            fd: root_fd,
+            dir: 0,
+        });
+    }
 
     // Tree links are u32 indices — hard ceiling regardless of config.
     let entry_cap = cfg.max_entries_total.min(u32::MAX as u64 - 1);
@@ -969,6 +1002,23 @@ pub(crate) fn walk_tree(
                         let vol_dev = if e.dev == 0 { parent_vol_dev } else { e.dev };
                         let kind = bulk_kind(&e);
                         let has_veto = e.has_hard_veto();
+                        // exclude_roots (bead wse): never-touch paths are
+                        // skipped BEFORE recording — no candidate, no
+                        // descent. Enumeration bandwidth still counts
+                        // toward dir/global budgets (honest coverage).
+                        if excludes.iter().any(|x| child_canon.starts_with(x)) {
+                            stats.excluded_entries += 1;
+                            stats.entries_seen += 1;
+                            dir_recorded += 1;
+                            emit(
+                                events,
+                                stats,
+                                WalkEventKind::Excluded,
+                                &child_canon,
+                                child_depth,
+                            );
+                            continue;
+                        }
                         let mut we = WalkedEntry::from_bulk(&e, dir, child_depth, vol_dev);
                         we.canon = child_canon.clone();
                         // sibling linked-list append (tails parallel to entries)
