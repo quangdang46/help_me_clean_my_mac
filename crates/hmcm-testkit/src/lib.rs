@@ -12,6 +12,7 @@
 //!
 //! fixtures/: S49 catalog + gen.sh for programmatic construction.
 
+pub mod benchutil;
 pub mod fakeclock;
 pub mod fakefs;
 pub mod mockgit;

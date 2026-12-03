@@ -21,5 +21,6 @@ libc.workspace = true
 
 [dev-dependencies]
 hmcm-testkit.workspace = true
+hmcm-macos.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
