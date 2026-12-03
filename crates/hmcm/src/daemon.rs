@@ -1694,13 +1694,23 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     let mut proc_seen = 0u64;
     let mut entries_seen_total = 0u64;
 
+    // The proc sweep is system-wide — identical for every root (bead
+    // 2jd). Run it once per cycle on the first successfully scanned
+    // root; later roots skip it and inherit its coverage flags (the
+    // sweep DID complete this cycle — reporting false would fail SI-6
+    // closed on a sweep that actually ran).
+    let mut sweep_once: Option<(bool, bool)> = None; // (fd_ok, region_ok)
     for root in &roots {
-        let wr = match scan_root(
+        let mut wcfg = walk_cfg.clone();
+        if sweep_once.is_some() {
+            wcfg.collect_proc_refs = false;
+        }
+        let mut wr = match scan_root(
             ctx.fs.as_ref(),
             Some(ctx.vol.as_ref()),
             Some(ctx.proc.as_ref()),
             root,
-            &walk_cfg,
+            &wcfg,
             &*ctx.clock,
         ) {
             Ok(w) => w,
@@ -1709,6 +1719,16 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 continue;
             }
         };
+        match sweep_once {
+            Some((fd_ok, region_ok)) => {
+                wr.fd_sweep_completed = fd_ok;
+                wr.proc.fd_sweep_completed = fd_ok;
+                wr.proc.region_sweep_completed = region_ok;
+            }
+            None => {
+                sweep_once = Some((wr.fd_sweep_completed, wr.proc.region_sweep_completed));
+            }
+        }
         wr.merge_into_coverage(&mut coverage);
         entries_seen_total = entries_seen_total.saturating_add(wr.stats.entries_seen);
         proc_seen = proc_seen.saturating_add(wr.proc.refs.len() as u64);
