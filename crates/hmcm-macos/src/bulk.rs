@@ -91,14 +91,17 @@ pub struct BulkEntry {
 }
 
 impl BulkEntry {
-    /// Raw name bytes — relative to the enumerated directory (immune to
-    /// path races; combine with the dirfd for `getattrlistat`).
+    /// Name bytes with the kernel's trailing NUL stripped — relative to
+    /// the enumerated directory (immune to path races; combine with the
+    /// dirfd for `getattrlistat`).
     pub fn name_bytes(&self) -> Option<&[u8]> {
-        self.attrs.name.as_deref()
+        self.attrs.name_bytes_trimmed()
     }
-    /// Name as an `OsString` (may be non-UTF8).
+    /// Name as an `OsString` (may be non-UTF8), NUL terminator stripped.
     pub fn name_os(&self) -> Option<OsString> {
-        self.attrs.name.as_deref().map(|b| OsString::from_vec(b.to_vec()))
+        self.attrs
+            .name_bytes_trimmed()
+            .map(|b| OsString::from_vec(b.to_vec()))
     }
     /// Raw `st_flags` word (SF_*/UF_* interpretation is core's job).
     pub fn flags(&self) -> Option<u32> {

@@ -932,7 +932,7 @@ impl FsOps for MacOsPal {
     ) -> Result<Option<FsMeta>, HmcmError> {
         let spec = stat_attr_spec();
         let dirfd = dir.map(|d| d.raw()).unwrap_or(libc::AT_FDCWD);
-        let res = attrs::getattrlistat(dirfd, name, &spec, attrs::fsopt::NOFOLLOW);
+        let res = attrs::getattrlistat(dirfd, name, &spec, attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED);
         match res {
             Ok(set) => {
                 let hint = match dir {
@@ -948,7 +948,7 @@ impl FsOps for MacOsPal {
 
     fn stat_path(&self, path: &Path) -> Result<Option<FsMeta>, HmcmError> {
         let spec = stat_attr_spec();
-        match attrs::getattrlist(path, &spec, attrs::fsopt::NOFOLLOW) {
+        match attrs::getattrlist(path, &spec, attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED) {
             Ok(set) => Ok(Some(self.stat_attrset_to_meta(&set, path.as_os_str(), path))),
             Err(e) if errno_is(&e, &[libc::ENOENT, libc::ENOTDIR]) => Ok(None),
             Err(e) => Err(to_hmcm(e)),
@@ -1073,7 +1073,7 @@ impl FsOps for MacOsPal {
 
     fn exists_lstat(&self, path: &Path) -> Result<bool, HmcmError> {
         let spec = AttrSpec::new().common(attrs::cmn::OBJTYPE);
-        match attrs::getattrlist(path, &spec, attrs::fsopt::NOFOLLOW) {
+        match attrs::getattrlist(path, &spec, attrs::fsopt::NOFOLLOW | attrs::fsopt::ATTR_CMN_EXTENDED) {
             Ok(_) => Ok(true),
             Err(e) if errno_is(&e, &[libc::ENOENT, libc::ENOTDIR]) => Ok(false),
             Err(e) => Err(to_hmcm(e)),

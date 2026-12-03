@@ -339,6 +339,9 @@ impl VolCapabilities {
         self.has(0, VOL_CAP_FMT_SEALED)
     }
     // -- VOL_CAP_INT_* (set 1) ------------------------------------------------
+    /// `VOL_CAP_INT_CLONE`. NB: named `clone` deliberately — pal.rs calls
+    /// `caps.clone()` for this capability check; it shadows `Clone::clone`
+    /// (this type is `Copy`, so the inherent method wins).
     pub fn clone(&self) -> bool {
         self.has(1, VOL_CAP_INT_CLONE)
     }
@@ -373,6 +376,9 @@ pub struct AttrSet {
 
     // ---- common ---------------------------------------------------------
     /// `ATTR_CMN_NAME` — raw name bytes (relative for bulk entries).
+    /// Includes the kernel's trailing NUL terminator; use
+    /// [`AttrSet::name_bytes_trimmed`] / [`AttrSet::name_str`] for a
+    /// NUL-free view.
     pub name: Option<Vec<u8>>,
     pub devid: Option<u32>,
     /// `fsid_t` — 8 raw bytes.
@@ -413,18 +419,23 @@ pub struct AttrSet {
     pub data_protect_flags: Option<u32>,
 
     // ---- volume ---------------------------------------------------------
-    /// `ATTR_VOL_FSTYPE` — fixed 16-byte fs type name.
-    pub vol_fstype: Option<[u8; 16]>,
+    /// `ATTR_VOL_FSTYPE` — fs type number (`vfs_typenum`, u32).
+    pub vol_fstype: Option<u32>,
+    /// `ATTR_VOL_SIGNATURE` — on-disk signature word (u32).
+    pub vol_signature: Option<u32>,
     pub vol_size: Option<u64>,
     pub vol_spacefree: Option<u64>,
     pub vol_spaceavail: Option<u64>,
-    pub vol_minallocation: Option<u32>,
-    pub vol_allocationclump: Option<u32>,
+    /// `ATTR_VOL_MINALLOCATION` — `off_t` (u64) per XNU pack table.
+    pub vol_minallocation: Option<u64>,
+    /// `ATTR_VOL_ALLOCATIONCLUMP` — `off_t` (u64); "not strictly true" per XNU.
+    pub vol_allocationclump: Option<u64>,
     pub vol_ioblocksize: Option<u32>,
-    pub vol_objcount: Option<u64>,
-    pub vol_filecount: Option<u64>,
-    pub vol_dircount: Option<u64>,
-    pub vol_maxobjcount: Option<u64>,
+    /// Object counts are `uint32_t` per the XNU pack table.
+    pub vol_objcount: Option<u32>,
+    pub vol_filecount: Option<u32>,
+    pub vol_dircount: Option<u32>,
+    pub vol_maxobjcount: Option<u32>,
     /// `ATTR_VOL_MOUNTPOINT` resolved bytes.
     pub vol_mountpoint: Option<Vec<u8>>,
     /// `ATTR_VOL_NAME` resolved bytes (volume name, e.g. "Data").
@@ -489,14 +500,32 @@ pub struct AttrSet {
     pub cloneid: Option<u64>,
     /// `ATTR_CMNEXT_EXT_FLAGS` — EF_* extended flags (sys/stat.h).
     pub ext_flags: Option<u64>,
+    /// `ATTR_CMNEXT_RECURSIVE_GENCOUNT` — u64 generation count.
+    pub recursive_gencount: Option<u64>,
+    /// `ATTR_CMNEXT_ATTRIBUTION_TAG` — u64 attribution tag.
+    pub attribution_tag: Option<u64>,
     pub clone_refcnt: Option<u32>,
+    /// `ATTR_CMNEXT_NOFIRMLINKPATH` resolved bytes — path with firmlinks
+    /// resolved (attrreference, verified 8-byte attrref on macOS 26.4).
+    pub nofirmlinkpath: Option<Vec<u8>>,
 }
 
 impl AttrSet {
+    /// Convenience: name bytes up to the first NUL. The kernel's
+    /// `attrreference_t` length includes the trailing NUL terminator;
+    /// filenames can never contain NUL so truncation is always safe.
+    pub fn name_bytes_trimmed(&self) -> Option<&[u8]> {
+        self.name.as_deref().map(|b| {
+            let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
+            &b[..end]
+        })
+    }
+
     /// Convenience: name as a UTF-8 lossy string (names may be arbitrary
-    /// bytes on some filesystems).
+    /// bytes on some filesystems). NUL terminator stripped.
     pub fn name_str(&self) -> Option<String> {
-        self.name.as_ref().map(|b| String::from_utf8_lossy(b).into_owned())
+        self.name_bytes_trimmed()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
     }
 }
 
@@ -513,15 +542,19 @@ impl AttrSet {
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// Ranges of attrreference_t target blobs (name/path bytes etc.) —
+    /// the kernel appends these after the inline attribute payload, so
+    /// they must be excluded from the trailing-padding check.
+    refs: Vec<(usize, usize)>,
 }
 
 impl<'a> Cursor<'a> {
     fn new(buf: &'a [u8], pos: usize) -> Self {
-        Self { buf, pos }
+        Self { buf, pos, refs: Vec::new() }
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.pos.checked_add(n).map_or(true, |e| e > self.buf.len()) {
+        if self.pos.checked_add(n).is_none_or(|e| e > self.buf.len()) {
             return Err(MacOsError::Parse(
                 "getattrlist",
                 format!(
@@ -590,6 +623,7 @@ impl<'a> Cursor<'a> {
                 ),
             ));
         }
+        self.refs.push((start_u, end));
         Ok(self.buf[start_u..end].to_vec())
     }
 
@@ -624,6 +658,41 @@ impl<'a> Cursor<'a> {
 fn perr(msg: impl Into<String>) -> MacOsError {
     MacOsError::Parse("getattrlist", msg.into())
 }
+
+/// Volume-attribute emission order — the getattrlist(2) man-page order,
+/// which differs from bitmap-bit order (SPACEUSED follows SPACEAVAIL;
+/// FSTYPENAME/FSSUBTYPE/OWNER are emitted last). `ATTR_VOL_INFO` produces
+/// no payload and is included only for completeness of the known-mask.
+const VOL_ORDER: &[u32] = &[
+    vol::FSTYPE,
+    vol::SIGNATURE,
+    vol::SIZE,
+    vol::SPACEFREE,
+    vol::SPACEAVAIL,
+    vol::SPACEUSED,
+    vol::MINALLOCATION,
+    vol::ALLOCATIONCLUMP,
+    vol::IOBLOCKSIZE,
+    vol::OBJCOUNT,
+    vol::FILECOUNT,
+    vol::DIRCOUNT,
+    vol::MAXOBJCOUNT,
+    vol::MOUNTPOINT,
+    vol::NAME,
+    vol::MOUNTFLAGS,
+    vol::MOUNTEDDEVICE,
+    vol::ENCODINGSUSED,
+    vol::CAPABILITIES,
+    vol::UUID,
+    vol::MOUNTEXTFLAGS,
+    vol::QUOTA_SIZE,
+    vol::RESERVED_SIZE,
+    vol::ATTRIBUTES,
+    vol::FSTYPENAME,
+    vol::FSSUBTYPE,
+    vol::OWNER,
+    vol::INFO,
+];
 /// Parse packed `attribute_data` according to the *returned* bitmaps.
 ///
 /// `data` is the attribute_data region. When `bitmap_block` is true the
@@ -640,8 +709,10 @@ pub(crate) fn parse_attribute_data(
     bits: &GroupBits,
     bitmap_block: bool,
 ) -> Result<AttrSet> {
-    let mut set = AttrSet::default();
-    set.returned = Some(*bits);
+    let mut set = AttrSet {
+        returned: Some(*bits),
+        ..AttrSet::default()
+    };
 
     let start = if bitmap_block {
         if data.len() < 20 {
@@ -698,23 +769,29 @@ pub(crate) fn parse_attribute_data(
     }
 
     // ---- vol group ----
-    let mut b = bits.vol;
-    while b != 0 {
-        let mask = 1u32 << b.trailing_zeros();
-        b &= b - 1;
-        use vol as m;
-        match mask {
-            m::FSTYPE => set.vol_fstype = Some(cur.raw::<16>()?),
+    // The kernel packs vol attributes in the getattrlist(2) man-page order,
+    // NOT in bitmap-bit order (verified on macOS 26.4: ATTR_VOL_SPACEUSED is
+    // emitted right after SPACEAVAIL, and FSTYPENAME/FSSUBTYPE/OWNER come
+    // last). XNU's getvolattrlist_vol_tab uses the same order.
+    use vol as m;
+    for &bit in VOL_ORDER {
+        if bits.vol & bit == 0 {
+            continue;
+        }
+        match bit {
+            m::FSTYPE => set.vol_fstype = Some(cur.u32()?),
+            m::SIGNATURE => set.vol_signature = Some(cur.u32()?),
             m::SIZE => set.vol_size = Some(cur.u64()?),
             m::SPACEFREE => set.vol_spacefree = Some(cur.u64()?),
             m::SPACEAVAIL => set.vol_spaceavail = Some(cur.u64()?),
-            m::MINALLOCATION => set.vol_minallocation = Some(cur.u32()?),
-            m::ALLOCATIONCLUMP => set.vol_allocationclump = Some(cur.u32()?),
+            m::SPACEUSED => set.vol_spaceused = Some(cur.u64()?),
+            m::MINALLOCATION => set.vol_minallocation = Some(cur.u64()?),
+            m::ALLOCATIONCLUMP => set.vol_allocationclump = Some(cur.u64()?),
             m::IOBLOCKSIZE => set.vol_ioblocksize = Some(cur.u32()?),
-            m::OBJCOUNT => set.vol_objcount = Some(cur.u64()?),
-            m::FILECOUNT => set.vol_filecount = Some(cur.u64()?),
-            m::DIRCOUNT => set.vol_dircount = Some(cur.u64()?),
-            m::MAXOBJCOUNT => set.vol_maxobjcount = Some(cur.u64()?),
+            m::OBJCOUNT => set.vol_objcount = Some(cur.u32()?),
+            m::FILECOUNT => set.vol_filecount = Some(cur.u32()?),
+            m::DIRCOUNT => set.vol_dircount = Some(cur.u32()?),
+            m::MAXOBJCOUNT => set.vol_maxobjcount = Some(cur.u32()?),
             m::MOUNTPOINT => set.vol_mountpoint = Some(cur.attr_ref()?),
             m::NAME => set.vol_name = Some(cur.attr_ref()?),
             m::MOUNTFLAGS => set.vol_mountflags = Some(cur.u32()?),
@@ -723,18 +800,26 @@ pub(crate) fn parse_attribute_data(
             m::CAPABILITIES => set.vol_capabilities = Some(cur.caps32()?),
             m::UUID => set.vol_uuid = Some(cur.raw::<16>()?),
             m::MOUNTEXTFLAGS => set.vol_mountextflags = Some(cur.u32()?),
-            m::FSTYPENAME => set.vol_fstypename = Some(cur.attr_ref()?),
-            m::FSSUBTYPE => set.vol_fssubtype = Some(cur.u32()?),
-            m::OWNER => set.vol_owner = Some(cur.u32()?),
-            m::SPACEUSED => set.vol_spaceused = Some(cur.u64()?),
             m::QUOTA_SIZE => set.vol_quota_size = Some(cur.u64()?),
             m::RESERVED_SIZE => set.vol_reserved_size = Some(cur.u64()?),
             m::ATTRIBUTES => set.vol_attributes = Some(cur.attrsets40()?),
+            m::FSTYPENAME => set.vol_fstypename = Some(cur.attr_ref()?),
+            m::FSSUBTYPE => set.vol_fssubtype = Some(cur.u32()?),
+            m::OWNER => set.vol_owner = Some(cur.u32()?),
             m::INFO => {},
             _ => {
-                return Err(perr(format!("returned vol attr bit 0x{:08x} has no known payload size", mask)));
+                return Err(perr(format!("returned vol attr bit 0x{:08x} has no known payload size", bit)));
             }
         }
+    }
+    // Any returned vol bit outside VOL_ORDER is an unknown attribute we
+    // cannot size — fail loudly rather than misparse.
+    let known: u32 = VOL_ORDER.iter().fold(0u32, |a, &b| a | b);
+    if bits.vol & !known != 0 {
+        return Err(perr(format!(
+            "returned vol attr bits 0x{:08x} not in known order table",
+            bits.vol & !known
+        )));
     }
 
     // ---- dir group ----
@@ -790,10 +875,13 @@ pub(crate) fn parse_attribute_data(
             m::RELPATH => set.cmnext_relpath = Some(cur.attr_ref()?),
             m::PRIVATESIZE => set.privatesize = Some(cur.u64()?),
             m::LINKID => set.linkid = Some(cur.u64()?),
+            m::NOFIRMLINKPATH => set.nofirmlinkpath = Some(cur.attr_ref()?),
             m::REALDEVID => set.realdevid = Some(cur.u32()?),
             m::REALFSID => set.realfsid = Some(cur.raw::<8>()?),
             m::CLONEID => set.cloneid = Some(cur.u64()?),
             m::EXT_FLAGS => set.ext_flags = Some(cur.u64()?),
+            m::RECURSIVE_GENCOUNT => set.recursive_gencount = Some(cur.u64()?),
+            m::ATTRIBUTION_TAG => set.attribution_tag = Some(cur.u64()?),
             m::CLONE_REFCNT => set.clone_refcnt = Some(cur.u32()?),
             _ => {
                 return Err(perr(format!("returned fork attr bit 0x{:08x} has no known payload size", mask)));
@@ -801,12 +889,28 @@ pub(crate) fn parse_attribute_data(
         }
     }
 
-    // Trailing bytes must be zero padding (the kernel pads records).
-    if cur.pos < data.len() && data[cur.pos..].iter().any(|&x| x != 0) {
-        return Err(perr(format!(
-            "{} non-zero trailing bytes after last attribute",
-            data.len() - cur.pos
-        )));
+    // Trailing bytes must be zero padding or attrreference blob data
+    // (the kernel appends referenced bytes after the inline payload).
+    if cur.pos < data.len() {
+        let mut refs = cur.refs.clone();
+        refs.sort_unstable();
+        let mut bad = 0usize;
+        for (i, &b) in data[cur.pos..].iter().enumerate() {
+            if b == 0 {
+                continue;
+            }
+            let abs = cur.pos + i;
+            if refs.iter().any(|&(s, e)| abs >= s && abs < e) {
+                continue;
+            }
+            bad += 1;
+        }
+        if bad > 0 {
+            return Err(perr(format!(
+                "{} non-zero trailing bytes after last attribute",
+                bad
+            )));
+        }
     }
 
     Ok(set)
@@ -848,6 +952,32 @@ fn path_cstr(path: &Path) -> Result<CString> {
 
 fn osstr_cstr(s: &std::ffi::OsStr) -> Result<CString> {
     CString::new(s.as_bytes()).map_err(MacOsError::Nul)
+}
+
+/// Debug helper: raw getattrlist buffer (record_len + attribute_data) for
+/// parser development. Not part of the stable API.
+#[doc(hidden)]
+pub fn debug_getattrlist_raw(path: &Path, spec: &AttrSpec, options: u32) -> Result<Vec<u8>> {
+    let mut s = *spec;
+    s.common |= cmn::RETURNED_ATTRS;
+    let al = AttrListRaw::new(&s);
+    let c = path_cstr(path)?;
+    let mut buf = vec![0u8; CALL_BUF_SIZE];
+    let ret = unsafe {
+        libc::getattrlist(
+            c.as_ptr(),
+            &al as *const AttrListRaw as *mut libc::c_void,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+            options,
+        )
+    };
+    if ret < 0 {
+        return Err(last_errno("getattrlist"));
+    }
+    let len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+    buf.truncate(len.max(4));
+    Ok(buf)
 }
 
 /// Parse one getattrlist-family record: `[u32 record_len][attribute_data]`

@@ -246,11 +246,13 @@ impl VolumeInfo {
     pub fn effective_headroom(&self) -> u64 {
         let avail = self.container_avail_bytes;
         match self.quota_bytes {
-            Some(quota) => {
+            // APFS reports QUOTA_SIZE=0 when no quota is set — treat 0 as
+            // "no quota" or every volume would clamp headroom to 0.
+            Some(quota) if quota > 0 => {
                 let used = self.volume_used_bytes.unwrap_or(0);
                 avail.min(quota.saturating_sub(used))
             }
-            None => avail,
+            _ => avail,
         }
     }
 
@@ -355,7 +357,7 @@ pub fn sample_volumes_with(est: &dyn PurgeableEstimator) -> Result<Vec<VolumeInf
             .unwrap_or_else(|| m.fstypename.clone());
         let mount_uuid = attrs
             .as_ref()
-            .and_then(|a| a.vol_uuid.as_ref().map(|u| format_uuid(u)));
+            .and_then(|a| a.vol_uuid.as_ref().map(format_uuid));
         let fs_kind = FsKind::from_fstypename(&fstypename);
 
         let key = (
