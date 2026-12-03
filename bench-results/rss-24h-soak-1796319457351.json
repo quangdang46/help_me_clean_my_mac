@@ -1,0 +1,93 @@
+{
+  "bounds": [
+    {
+      "actual": 3293184.0,
+      "max": 536870912.0,
+      "min": null,
+      "name": "rss_peak_under_s47_throttle_with_margin",
+      "passed": true
+    },
+    {
+      "actual": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "name": "replay_zero_unexplained_regressions",
+      "passed": true
+    }
+  ],
+  "meta": {
+    "bench_name": "rss-24h-soak",
+    "env_notes": [
+      "cycles=50 (0h at 60s cadence)",
+      "cases_per_cycle=200",
+      "rss_bound_bytes=536870912"
+    ],
+    "git_sha": "9a393198e6db4656cd6fef8e75cc6a1e7a887e4b",
+    "machine_model": "Mac16,10",
+    "os_version": "26.4",
+    "timestamp_utc": "2026-12-03T17:37:37.351Z",
+    "unix_ms": 1796319457351
+  },
+  "metrics": [
+    {
+      "name": "cycles",
+      "unit": "cycles",
+      "value": 50.0
+    },
+    {
+      "name": "cases_per_cycle",
+      "unit": "cases",
+      "value": 200.0
+    },
+    {
+      "name": "total_cases",
+      "unit": "cases",
+      "value": 10000.0
+    },
+    {
+      "name": "elapsed_s",
+      "unit": "s",
+      "value": 0.046594125
+    },
+    {
+      "name": "cases_per_sec",
+      "unit": "cases/s",
+      "value": 214619.33237291183
+    },
+    {
+      "name": "rss_start_bytes",
+      "unit": "bytes",
+      "value": 3145728.0
+    },
+    {
+      "name": "rss_peak_bytes",
+      "unit": "bytes",
+      "value": 3293184.0
+    },
+    {
+      "name": "rss_end_bytes",
+      "unit": "bytes",
+      "value": 3293184.0
+    },
+    {
+      "name": "rss_growth_bytes",
+      "unit": "bytes",
+      "value": 147456.0
+    },
+    {
+      "name": "unexplained_regressions",
+      "unit": "count",
+      "value": 0.0
+    },
+    {
+      "detail": {
+        "rss_critical_bytes": 2147483648,
+        "rss_pause_scan_bytes": 1610612736,
+        "rss_throttle_scan_bytes": 1073741824,
+        "rss_warn_bytes": 805306368
+      },
+      "name": "s47_thresholds"
+    }
+  ],
+  "notes": []
+}

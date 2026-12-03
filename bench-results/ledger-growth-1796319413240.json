@@ -1,0 +1,122 @@
+{
+  "bounds": [
+    {
+      "actual": 2667.0,
+      "max": 2667.0,
+      "min": 2667.0,
+      "name": "rotation_segment_count_math",
+      "passed": true
+    },
+    {
+      "actual": 0.06251890663134492,
+      "max": 0.95,
+      "min": 0.0,
+      "name": "archive_compression_bounded",
+      "passed": true
+    },
+    {
+      "actual": 1.0,
+      "max": 1.0,
+      "min": 1.0,
+      "name": "rotation_creates_next_segment",
+      "passed": true
+    }
+  ],
+  "meta": {
+    "bench_name": "ledger-growth",
+    "env_notes": [
+      "candidates_per_cycle=200",
+      "cycles_per_day=1440",
+      "retention_days=365",
+      "segment_max_bytes=67108864"
+    ],
+    "git_sha": "9a393198e6db4656cd6fef8e75cc6a1e7a887e4b",
+    "machine_model": "Mac16,10",
+    "os_version": "26.4",
+    "timestamp_utc": "2026-12-03T17:36:53.240Z",
+    "unix_ms": 1796319413240
+  },
+  "metrics": [
+    {
+      "name": "bytes_per_cycle",
+      "unit": "bytes",
+      "value": 340489.0
+    },
+    {
+      "name": "records_per_cycle",
+      "unit": "records",
+      "value": 407.0
+    },
+    {
+      "name": "bytes_per_record",
+      "unit": "bytes",
+      "value": 836.5823095823096
+    },
+    {
+      "name": "bytes_per_day",
+      "unit": "bytes",
+      "value": 490304160.0
+    },
+    {
+      "name": "records_per_day",
+      "unit": "records",
+      "value": 586080.0
+    },
+    {
+      "name": "mix_append_elapsed_ms",
+      "unit": "ms",
+      "value": 3346.0
+    },
+    {
+      "name": "ledger_telemetry_health",
+      "unit": "degraded_writes",
+      "value": 0.0
+    },
+    {
+      "name": "gzip_ratio",
+      "unit": "ratio",
+      "value": 0.06251890663134492
+    },
+    {
+      "name": "projected_raw_bytes_365d",
+      "unit": "bytes",
+      "value": 178961018400.0
+    },
+    {
+      "name": "projected_segments_365d",
+      "unit": "segments",
+      "value": 2667.0
+    },
+    {
+      "name": "segments_per_day",
+      "unit": "segments/day",
+      "value": 8.0
+    },
+    {
+      "name": "est_archived_bytes_365d",
+      "unit": "bytes",
+      "value": 11188447200.0
+    },
+    {
+      "detail": {
+        "bytes_per_day": 490304160.0,
+        "bytes_per_record": 836.5823095823096,
+        "est_archived_bytes": 11188447200.0,
+        "exceeds_ledger_max_unarchived": true,
+        "gzip_ratio": 0.06251890663134492,
+        "raw_bytes_total": 178961018400.0,
+        "records_per_day": 586080.0,
+        "retention_days": 365,
+        "segment_count": 2667,
+        "segments_per_day": 8.0
+      },
+      "name": "growth_projection"
+    },
+    {
+      "name": "segment_rotated_64mb",
+      "unit": "bool",
+      "value": 1.0
+    }
+  ],
+  "notes": []
+}

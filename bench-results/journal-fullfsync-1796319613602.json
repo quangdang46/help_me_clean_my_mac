@@ -1,0 +1,98 @@
+{
+  "bounds": [
+    {
+      "actual": 18.57025,
+      "max": 50.0,
+      "min": null,
+      "name": "authoritative_fsync_p99_under_s47",
+      "passed": true
+    },
+    {
+      "actual": 6.420167,
+      "max": 50.0,
+      "min": null,
+      "name": "batched_flush_p99_under_s47",
+      "passed": true
+    }
+  ],
+  "meta": {
+    "bench_name": "journal-fullfsync",
+    "env_notes": [
+      "records=400",
+      "note_batch=32",
+      "p99_bound_ms=50",
+      "authoritative=INTENT/COMMIT (never batched); note=telemetry (batchable)"
+    ],
+    "git_sha": "9a393198e6db4656cd6fef8e75cc6a1e7a887e4b",
+    "machine_model": "Mac16,10",
+    "os_version": "26.4",
+    "timestamp_utc": "2026-12-03T17:40:13.602Z",
+    "unix_ms": 1796319613602
+  },
+  "metrics": [
+    {
+      "detail": {
+        "count": 400,
+        "max_ms": 28.559834,
+        "mean_ms": 7.906775842500004,
+        "p50_ms": 7.727417,
+        "p90_ms": 11.792375000000002,
+        "p99_ms": 18.57025
+      },
+      "name": "authoritative_per_record"
+    },
+    {
+      "detail": {
+        "count": 400,
+        "max_ms": 24.452624999999998,
+        "mean_ms": 4.500586597500004,
+        "p50_ms": 4.004125,
+        "p90_ms": 6.316000000000001,
+        "p99_ms": 10.747
+      },
+      "name": "note_unbatched_per_record"
+    },
+    {
+      "detail": {
+        "count": 13,
+        "max_ms": 6.420167,
+        "mean_ms": 3.8659390769230773,
+        "p50_ms": 3.9482079999999997,
+        "p90_ms": 5.399291,
+        "p99_ms": 6.420167
+      },
+      "name": "note_batched_per_flush"
+    },
+    {
+      "detail": {
+        "count": 12,
+        "max_ms": 0.20063021875,
+        "mean_ms": 0.12199913281250001,
+        "p50_ms": 0.12338149999999999,
+        "p90_ms": 0.16872784375,
+        "p99_ms": 0.20063021875
+      },
+      "name": "note_batched_amortized_per_record"
+    },
+    {
+      "name": "journal_file_bytes",
+      "unit": "bytes",
+      "value": 300353.0
+    },
+    {
+      "detail": {
+        "assumed_records_per_op": 3,
+        "ops_per_sec_sustained": 0.5611111111111111,
+        "per_kind_hourly_cap_sum": 2020,
+        "required_authoritative_records_per_sec": 1.6833333333333333
+      },
+      "name": "executor_rate_model"
+    },
+    {
+      "name": "batching_win_ratio",
+      "unit": "x",
+      "value": 36.8903162977145
+    }
+  ],
+  "notes": []
+}

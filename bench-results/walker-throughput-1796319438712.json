@@ -1,0 +1,171 @@
+{
+  "bounds": [
+    {
+      "actual": 50550.57218935002,
+      "max": null,
+      "min": 10000.0,
+      "name": "entries_per_sec_floor",
+      "passed": true
+    },
+    {
+      "actual": 1.0,
+      "max": 1.0,
+      "min": 1.0,
+      "name": "walk_completed_tree",
+      "passed": true
+    },
+    {
+      "actual": 6.0,
+      "max": 256.0,
+      "min": null,
+      "name": "fd_peak_within_budget",
+      "passed": true
+    },
+    {
+      "actual": 0.0,
+      "max": 50.0,
+      "min": 0.0,
+      "name": "scan_errors_negligible",
+      "passed": true
+    }
+  ],
+  "meta": {
+    "bench_name": "walker-throughput",
+    "env_notes": [
+      "target_entries=50000",
+      "fanout=32",
+      "min_entries_per_sec=10000",
+      "spec_target_entries_per_sec=50000",
+      "tree=/Users/tranquangdang21/Projects/help_me_clean_my_mac/target/bench-trees/walker-1m"
+    ],
+    "git_sha": "9a393198e6db4656cd6fef8e75cc6a1e7a887e4b",
+    "machine_model": "Mac16,10",
+    "os_version": "26.4",
+    "timestamp_utc": "2026-12-03T17:37:18.712Z",
+    "unix_ms": 1796319438712
+  },
+  "metrics": [
+    {
+      "detail": {
+        "dirs": 9566,
+        "entries": 50000,
+        "files": 38261,
+        "gen_elapsed_ms": 2258,
+        "reused": false
+      },
+      "name": "tree_gen"
+    },
+    {
+      "name": "tree_gen_elapsed_s",
+      "unit": "s",
+      "value": 2.258679666
+    },
+    {
+      "name": "entries_seen",
+      "unit": "entries",
+      "value": 50003.0
+    },
+    {
+      "name": "entries_per_sec",
+      "unit": "entries/s",
+      "value": 50550.57218935002
+    },
+    {
+      "name": "spec_target_entries_per_sec",
+      "unit": "entries/s",
+      "value": 50000.0
+    },
+    {
+      "name": "elapsed_s",
+      "unit": "s",
+      "value": 0.989167834
+    },
+    {
+      "name": "dirs_opened",
+      "unit": "dirs",
+      "value": 9567.0
+    },
+    {
+      "name": "fd_peak",
+      "unit": "fds",
+      "value": 6.0
+    },
+    {
+      "name": "fd_budget",
+      "unit": "fds",
+      "value": 256.0
+    },
+    {
+      "name": "scan_errors",
+      "unit": "count",
+      "value": 0.0
+    },
+    {
+      "name": "fd_escapes",
+      "unit": "count",
+      "value": 0.0
+    },
+    {
+      "name": "budget_skipped_dirs",
+      "unit": "dirs",
+      "value": 0.0
+    },
+    {
+      "name": "events",
+      "unit": "count",
+      "value": 0.0
+    },
+    {
+      "name": "candidates",
+      "unit": "count",
+      "value": 50003.0
+    },
+    {
+      "name": "bulk_entries_calls",
+      "unit": "calls",
+      "value": 19140.0
+    },
+    {
+      "name": "bulk_entries_returned",
+      "unit": "entries",
+      "value": 100046.0
+    },
+    {
+      "name": "entries_per_bulk_call",
+      "unit": "entries/call",
+      "value": 5.2270637408568446
+    },
+    {
+      "name": "open_dir_at_calls",
+      "unit": "calls",
+      "value": 19132.0
+    },
+    {
+      "name": "stat_at_calls",
+      "unit": "calls",
+      "value": 19132.0
+    },
+    {
+      "name": "walk_elapsed_ms",
+      "unit": "ms",
+      "value": 989.0
+    },
+    {
+      "name": "rss_before_bytes",
+      "unit": "bytes",
+      "value": 70696960.0
+    },
+    {
+      "name": "rss_after_bytes",
+      "unit": "bytes",
+      "value": 80248832.0
+    },
+    {
+      "detail": null,
+      "name": "stop_reason"
+    }
+  ],
+  "notes": [
+    "entries_per_bulk_call counts FsOps::bulk_entries calls; the PAL issues one extra EOF-probe getattrlistbulk per directory, so syscall-level batch efficiency is roughly 2x this number of entries per real batch on small dirs"
+  ]
+}
