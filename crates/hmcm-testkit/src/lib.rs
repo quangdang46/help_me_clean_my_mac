@@ -17,6 +17,7 @@ pub mod fakefs;
 pub mod mockgit;
 pub mod mockreview;
 pub mod mocks;
+pub mod replay;
 
 pub use fakeclock::{manual_clock, ManualClock, SharedManualClock};
 pub use fakefs::{FailPoint, FakeFs, FakeFsInner, FakeNode};
@@ -25,4 +26,9 @@ pub use mockreview::{MockReviewOutcome, MockReviewPanel, MockReviewer};
 pub use mocks::{
     MockEventStream, MockFsEventOps, MockLaunchdOps, MockNotifyOps, MockPal, MockProcOps,
     MockVolumeOps, SampleScript,
+};
+pub use replay::{
+    fixture_from_ledger_records, load_fixture, replay, CaseDecider, CaseOutcome, FieldDiff,
+    FixtureMeta, Recorder, ReplayCase, ReplayError, ReplayFixture, ReplayOptions, ReplayReport,
+    TierMove, CASE_KIND, FIXTURE_FORMAT_VERSION, HEADER_KIND,
 };

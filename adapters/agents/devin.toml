@@ -8,13 +8,25 @@ id = "devin"
 kind = "agent"
 platforms = ["macos"]
 
+# Harness roots. ~/.local/share/devin is the VERIFIED XDG data root
+# (docs/spec-v2-signoff.md Q4 — sessions.db lives there, not under
+# ~/Library/Application Support on this machine); declared explicitly so
+# the loader's built-in defaults don't drop it.
+roots = [
+  "{home}/.config/devin",
+  "{home}/.devin",
+  "{home}/Library/Application Support/devin",
+  "{home}/.local/share/devin",
+]
+
 # §26.5: ~/.config/devin and ~/Library/Application Support/devin are PROTECTED
 # except logs/tmp regenerable subpaths. CLI binaries are PROTECTED (never touch
-# installs) — covered by the processes/`protect` entries and floor policy.
+# installs) — PATH installs are covered by the agent-clis adapter
+# (adapters/ecosystems/agent-clis.toml); in-root installs by the floor/roots.
 [[paths]]
 path = "{home}/.config/devin"
 class = "mixed"
-note = "config protected; logs/tmp regenerable subpaths"
+note = "config protected; logs/tmp regenerable subpaths (§30 worked example)"
 
 [[paths]]
 path = "{home}/Library/Application Support/devin/cli/{logs,session_locks}"
@@ -25,6 +37,27 @@ min_idle_days = 7
 path = "{home}/Library/Application Support/devin/cli/{transcripts,summaries,sessions.db}"
 class = "protected"
 note = "session data — never touch"
+
+# §26.5 catch-all: EVERYTHING else under the App Support data root is
+# PROTECTED — listed AFTER the regenerable rule so first-match-wins keeps
+# cli/{logs,session_locks} regenerable. Without this, unmatched subtrees
+# fell through to UNKNOWN.
+[[paths]]
+path = "{home}/Library/Application Support/devin/**"
+class = "protected"
+note = "§26.5: protected except explicitly-identified regenerable subpaths"
+
+# Same split for the verified XDG data root (~/.local/share/devin/cli —
+# signoff Q4): logs/session_locks regenerable, everything else protected.
+[[paths]]
+path = "{home}/.local/share/devin/cli/{logs,session_locks}"
+class = "regenerable"
+min_idle_days = 7
+
+[[paths]]
+path = "{home}/.local/share/devin/**"
+class = "protected"
+note = "§26.5 XDG root: protected except regenerable cli logs/locks"
 
 # Desktop-created worktrees (Devin CLI itself creates none; §26.3).
 [[worktree_roots]]

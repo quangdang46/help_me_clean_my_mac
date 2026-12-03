@@ -286,6 +286,61 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
     Ok(parse_worktree_list_z(&bytes))
 }
 
+/// `git -C <repo> worktree remove <worktree>` — PLAIN, NEVER `--force`
+/// in any form (spec §24.2/S51.2, bead e3l, review P0.6). A locked,
+/// dirty, or submodule-populated worktree makes git REFUSE; that refusal
+/// is the correct outcome — callers abort and preserve, and must never
+/// retry with escalated flags. The concurrency guard is the hmcm
+/// meta-lock `lock:<canon>`; `git worktree lock` is reserved exclusively
+/// for the deferred two-sided quarantine-hold protocol (S10.2) and is
+/// NEVER issued on this path.
+///
+/// `Err` carries git's stderr tail for the ledger; nonzero exit is a
+/// refusal, not an infra failure.
+pub fn worktree_remove(repo: &Path, worktree: &Path) -> Result<()> {
+    let mut cmd = git_command(repo);
+    cmd.arg("worktree")
+        .arg("remove")
+        // OsStr-safe: paths with non-UTF8 bytes survive unmolested.
+        .arg(worktree.as_os_str());
+    let out = run_bounded(&mut cmd, GIT_TIMEOUT)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(HmcmError::Internal(format!(
+        "git worktree remove refused for {}: {}",
+        worktree.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
+}
+
+/// One `git worktree prune` candidate (REPORT_ONLY — spec §24.2 v2.2 /
+/// edge case 4.3). `git worktree prune` has NO per-path arguments and a
+/// dry-run→real-prune sequence is racy, so v1 NEVER auto-prunes: the
+/// daemon lists candidates + git's own reasons for user visibility only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PruneCandidate {
+    /// Worktree path as recorded in the repo's admin metadata.
+    pub path: PathBuf,
+    /// git's porcelain `prunable` reason string.
+    pub reason: String,
+}
+
+/// REPORT_ONLY prune listing: every porcelain entry carrying a
+/// `prunable` attribute, with git's reason. Auto-prune is deferred until
+/// a provably atomic mechanism exists — this function mutates NOTHING.
+pub fn prune_candidates(repo: &Path) -> Result<Vec<PruneCandidate>> {
+    Ok(list_worktrees(repo)?
+        .into_iter()
+        .filter_map(|e| {
+            e.prunable_reason.map(|reason| PruneCandidate {
+                path: e.path,
+                reason,
+            })
+        })
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // Regenerable-pattern matching (ignored-entry veto, edge case #37)
 // ---------------------------------------------------------------------------
@@ -491,6 +546,12 @@ fn unquote_git_path(s: &str) -> String {
 // In-progress op detection (admin dir state files)
 // ---------------------------------------------------------------------------
 
+/// Canonicalize when possible; fall back to the lexical path (a deleted
+/// worktree cannot be canonicalized — callers compare what git recorded).
+fn canon_lenient(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 /// Map admin-dir state files → `GitEvidence.in_progress_op` token.
 /// Order is deterministic; first hit wins. File-vs-dir agnostic (covers
 /// `rebase-merge/` and `rebase-apply/` directories).
@@ -551,6 +612,32 @@ impl WorktreeCollector {
             out.push(self.collect_one(repo, e, main_ref.as_deref()));
         }
         Ok(out)
+    }
+
+    /// Evidence for ONE worktree — the L4-revalidation path (bead e3l).
+    /// `worktree` need not be canonical; it is matched against porcelain
+    /// paths by canonical equality. `Err(NotFound)` when the path is not
+    /// a registered worktree of `repo` — callers must never mistake that
+    /// for "clean".
+    pub fn collect_worktree(
+        &self,
+        repo: &Path,
+        worktree: &Path,
+    ) -> Result<WorktreeEvidence> {
+        let entries = list_worktrees(repo)?;
+        let want = canon_lenient(worktree);
+        let entry = entries
+            .iter()
+            .find(|e| canon_lenient(&e.path) == want)
+            .ok_or_else(|| {
+                HmcmError::NotFound(format!(
+                    "not a worktree of {}: {}",
+                    repo.display(),
+                    worktree.display()
+                ))
+            })?;
+        let main_ref = self.resolve_main_ref(repo);
+        Ok(self.collect_one(repo, entry, main_ref.as_deref()))
     }
 
     /// Resolve the comparison ref for merged-detection: explicit override,

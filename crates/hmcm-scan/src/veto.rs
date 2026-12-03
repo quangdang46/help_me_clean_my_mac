@@ -27,7 +27,7 @@ use hmcm_core::{
 /// Per-candidate filesystem probes (the I/O half of §23.5, done upstream by
 /// the walker/collector). `evaluate_vetoes` NEVER touches the filesystem —
 /// it only interprets these recorded facts. Exec re-probes live at L4.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PathProbe {
     /// `lstat(cand.path)` result: `Some(false)` = gone (PathGone).
     /// `None` = not probed this cycle — treated as present (the scan that
@@ -63,7 +63,7 @@ impl Default for PathProbe {
 /// Result of the stowaway walk (nested sacred-artifact scan inside a
 /// candidate tree). Budget exhaustion is FAIL CLOSED — it is a veto, never
 /// a silent pass (spec §23.5).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StowawayScan {
     /// Walk not applicable / not run for this candidate.
     #[default]
@@ -93,7 +93,7 @@ pub trait PolicyView: Send + Sync {
 /// In-memory policy for tests / bootstrap defaults.
 /// Empty sets are permissive (no guardian.yaml loaded yet ⇒ nothing is
 /// explicitly forbidden); use `deny_all`-style configs by populating sets.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct StaticPolicy {
     /// When non-empty, ONLY these classes are enabled.
     pub enabled_classes: HashSet<String>,
@@ -118,7 +118,7 @@ impl PolicyView for StaticPolicy {
 /// `EvidenceBundle` deliberately does NOT carry. SI-13: certainty and
 /// class identity are decision inputs, never raw evidence; keeping them
 /// here (not in the bundle) preserves that separation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ClassAssessment {
     /// Name/markers matched an adapter or builtin rule (cond 1).
     pub identified: bool,

@@ -1,0 +1,44 @@
+# adapters/ecosystems/agent-clis.toml
+# Encodes COMPREHENSIVEPLANFORHMCMM.md §26.5 final row: "agent CLI binaries →
+# PROTECTED (never touch installs)".
+#
+# Why [[artifact]] rules and not agent [[paths]]: installed binaries live in
+# SHARED bin dirs (~/.local/bin, /opt/homebrew/bin, …) that are outside every
+# agent harness root, and agent path rules only fire under roots. The
+# ecosystem artifact machinery (suffix `name` + absolute `under` prefixes +
+# class/action) is exactly the "never touch installs" encoding already used
+# for ~/.cargo/bin in rust.toml.
+#
+# `under` pins matching to well-known install prefixes, so a user file or
+# project dir merely NAMED claude/codex/devin elsewhere is unaffected.
+# Symlinked installs (Homebrew Cellar, nvm) canonicalize outside `under` →
+# UNKNOWN — still never a clean candidate (fail-safe).
+
+id = "agent-clis"
+kind = "ecosystem"
+platforms = ["macos"]
+
+[[artifact]]
+name = "{claude,codex,devin,gemini}"
+under = [
+  "{home}/.local/bin",
+  "{home}/bin",
+  "{home}/.bun/bin",
+  "{home}/.volta/bin",
+  "{home}/.deno/bin",
+  "{home}/.cargo/bin",
+  "{home}/.local/share/mise/shims",
+  "{home}/.asdf/shims",
+  "{home}/.nvm/versions/node",
+  "{home}/.local/share/fnm",
+  "{home}/go/bin",
+  "/opt/homebrew/bin",
+  "/opt/homebrew/sbin",
+  "/usr/local/bin",
+  "/usr/local/sbin",
+  "/opt/local/bin",
+  "/nix/var/nix/profiles",
+]
+class = "protected"
+action = "preserve"
+note = "§26.5: agent CLI installs — never touch, regardless of cache-like heuristics"

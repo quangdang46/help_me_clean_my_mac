@@ -8,9 +8,14 @@
 //! - [`manager`]  — `LeaseManager`: acquire/heartbeat/release/rotate/sweep,
 //!   cleanup locks, `leases_for_path` queries. Sync + testable core.
 //! - [`sweeper`]  — tokio interval runner around `LeaseManager::sweep`.
+//! - [`pollers`]  — fallback session pollers (spec §26.4): devin
+//!   sessions.db, claude sessions dir, codex rollouts, proc cwd sweep.
+//!   Emit `AgentSession` evidence records; never touch LeaseManager
+//!   internals (seam: `session_to_acquire` / `SessionSink`).
 
 pub mod config;
 pub mod manager;
+pub mod pollers;
 pub mod probe;
 pub mod store;
 pub mod sweeper;

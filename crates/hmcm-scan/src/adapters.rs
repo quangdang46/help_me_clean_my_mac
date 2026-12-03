@@ -83,6 +83,7 @@ const BUILTIN_TOMLS: &[(&str, &str)] = &[
     ("builtin:agents/claude.toml", include_str!("../../../adapters/agents/claude.toml")),
     ("builtin:agents/codex.toml", include_str!("../../../adapters/agents/codex.toml")),
     ("builtin:agents/devin.toml", include_str!("../../../adapters/agents/devin.toml")),
+    ("builtin:ecosystems/agent-clis.toml", include_str!("../../../adapters/ecosystems/agent-clis.toml")),
     ("builtin:ecosystems/android.toml", include_str!("../../../adapters/ecosystems/android.toml")),
     ("builtin:ecosystems/docker.toml", include_str!("../../../adapters/ecosystems/docker.toml")),
     ("builtin:ecosystems/go.toml", include_str!("../../../adapters/ecosystems/go.toml")),
@@ -1099,5 +1100,313 @@ action = "report_only"
         assert_eq!(AdapterClass::parse("bogus"), None);
         assert_eq!(adapter_toml::parse_prune_class("auto_safe"), Some(PruneClass::AutoSafe));
         assert_eq!(adapter_toml::parse_prune_class("bogus"), None);
+    }
+
+    // -- §26.5 / S26.5 agent-dir data classification table (bead 717) ---------
+    //
+    // These tests run the REAL builtin adapter set through the REAL
+    // classifier — proving the TOML data is consulted end-to-end, not just
+    // parsed. Paths use the live $HOME/$CODEX_HOME expansion (the loader
+    // expands {home}/{env:CODEX_HOME} at load); classify() is pure — no fs
+    // access, so no fake home dirs are needed.
+
+    use crate::classify::{ClassifyInput, ClassOutcome, ClassifyStep, Classification};
+    use hmcm_core::types::EntryKind;
+
+    fn s265_classifier() -> crate::classify::Classifier {
+        builtin_adapters().into_classifier_input()
+    }
+
+    fn s265_classify(clf: &crate::classify::Classifier, canon: &str, is_dir: bool) -> Classification {
+        let home = std::env::var("HOME").expect("HOME set for adapter expansion");
+        let kind = if is_dir { EntryKind::Dir } else { EntryKind::File };
+        let input = ClassifyInput {
+            path: PathBuf::from(canon),
+            canonical: PathBuf::from(canon),
+            kind,
+            is_dir,
+            home: PathBuf::from(home),
+            platform: "macos".to_string(),
+            ..Default::default()
+        };
+        clf.classify(&input)
+    }
+
+    fn codex_home() -> String {
+        std::env::var("CODEX_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/.codex",
+                    std::env::var("HOME").expect("HOME set")
+                )
+            })
+    }
+
+    #[test]
+    fn s26_5_claude_rows_classify_as_specified() {
+        let clf = s265_classifier();
+        let home = std::env::var("HOME").unwrap();
+        // ~/.claude/projects/** transcripts → PROTECTED (absolute, no exceptions)
+        for p in [
+            format!("{home}/.claude/projects/-Users-x/sess.jsonl"),
+            format!("{home}/.claude/projects/-Users-x/deep/nested/transcript.jsonl"),
+        ] {
+            let r = s265_classify(&clf, &p, false);
+            assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+            assert_eq!(r.adapter_class, Some(AdapterClass::Protected), "{p}");
+        }
+        // v2.1 DOWNGRADE rows: debug/file-history/shell-snapshots/paste-cache/
+        // statsig/telemetry → PROTECTED (may hold file versions, commands,
+        // clipboard, session/path data — do NOT loosen).
+        for sub in [
+            "debug",
+            "file-history",
+            "shell-snapshots",
+            "paste-cache",
+            "statsig",
+            "telemetry",
+        ] {
+            for p in [
+                format!("{home}/.claude/{sub}"),
+                format!("{home}/.claude/{sub}/something"),
+            ] {
+                let r = s265_classify(&clf, &p, true);
+                assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+                assert_eq!(r.step, ClassifyStep::AgentHarness, "{p}");
+            }
+        }
+        // ~/.claude/sessions/*.json → ephemeral, report-only (not auto-delete).
+        let r = s265_classify(&clf, &format!("{home}/.claude/sessions/1234.json"), false);
+        assert_eq!(r.outcome, ClassOutcome::ReportOnly);
+        assert_eq!(r.adapter_class, Some(AdapterClass::ReportOnly));
+        // non-JSON session files match NO rule → UNKNOWN elsewhere (§7.4.5).
+        let r = s265_classify(&clf, &format!("{home}/.claude/sessions/notes.txt"), false);
+        assert_eq!(r.outcome, ClassOutcome::Unknown);
+        // harness root itself → PROTECTED.
+        let r = s265_classify(&clf, &format!("{home}/.claude"), true);
+        assert_eq!(r.outcome, ClassOutcome::Protected);
+    }
+
+    #[test]
+    fn s26_5_codex_rows_classify_as_specified() {
+        let clf = s265_classifier();
+        let codex = codex_home();
+        // $CODEX_HOME/sessions/** rollouts → PROTECTED.
+        for p in [
+            format!("{codex}/sessions/2026/01/02/rollout-abc.jsonl"),
+            format!("{codex}/sessions/rollout-def.jsonl"),
+        ] {
+            let r = s265_classify(&clf, &p, false);
+            assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+            assert_eq!(r.adapter_class, Some(AdapterClass::Protected), "{p}");
+        }
+        // auth/config NEVER entries → PROTECTED.
+        for f in ["auth.json", "config.toml", "history.jsonl"] {
+            let p = format!("{codex}/{f}");
+            let r = s265_classify(&clf, &p, false);
+            assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+        }
+        // $CODEX_HOME/worktrees/** → handled by the worktree protocol (E7):
+        // NO generic agent-dir rule may claim it → UNKNOWN, never a candidate.
+        let p = format!("{codex}/worktrees/wt-feature/src/main.rs");
+        let r = s265_classify(&clf, &p, false);
+        assert_eq!(r.outcome, ClassOutcome::Unknown, "{p}");
+        assert_eq!(r.step, ClassifyStep::AgentHarness, "{p}");
+    }
+
+    #[test]
+    fn s26_5_devin_rows_classify_as_specified() {
+        let clf = s265_classifier();
+        let home = std::env::var("HOME").unwrap();
+        // ~/.config/devin → exact harness root → PROTECTED; contents fall
+        // under the §30 "mixed" rule → ReportOnly.
+        let r = s265_classify(&clf, &format!("{home}/.config/devin"), true);
+        assert_eq!(r.outcome, ClassOutcome::Protected);
+        assert_eq!(r.step, ClassifyStep::AgentHarness);
+        let r = s265_classify(&clf, &format!("{home}/.config/devin/config.json"), false);
+        assert_eq!(r.outcome, ClassOutcome::ReportOnly, "config.json under mixed root");
+        assert_eq!(r.adapter_class, Some(AdapterClass::Mixed));
+
+        // ~/Library/Application Support/devin: PROTECTED except the
+        // explicitly-identified regenerable cli/{logs,session_locks}.
+        // The regenerable DIRS are the tree candidates; their CONTENTS hit
+        // the protected catch-all (whole-path globs + first-match — the
+        // conservative direction, never a loosening).
+        let app_support = format!("{home}/Library/Application Support/devin");
+        for p in [
+            format!("{app_support}/cli/logs"),
+            format!("{app_support}/cli/session_locks"),
+        ] {
+            let r = s265_classify(&clf, &p, true);
+            assert_eq!(r.outcome, ClassOutcome::Candidate, "{p}");
+            assert_eq!(r.adapter_class, Some(AdapterClass::Regenerable), "{p}");
+            assert_eq!(r.step, ClassifyStep::AgentHarness, "{p}");
+        }
+        // contents of a regenerable dir → PROTECTED via catch-all (safe).
+        let r = s265_classify(&clf, &format!("{app_support}/cli/logs/x.log"), false);
+        assert_eq!(r.outcome, ClassOutcome::Protected);
+        // session data → PROTECTED (sessions.db also hits the **/*.db floor).
+        for p in [
+            format!("{app_support}/cli/transcripts/sess.jsonl"),
+            format!("{app_support}/cli/summaries/sum.md"),
+        ] {
+            let r = s265_classify(&clf, &p, false);
+            assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+        }
+        // catch-all: previously-UNKNOWN subtrees are now PROTECTED (§26.5).
+        for p in [
+            format!("{app_support}/cli/mystery-dir/blob"),
+            format!("{app_support}/extensions/some-ext"),
+        ] {
+            let r = s265_classify(&clf, &p, true);
+            assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+            assert_eq!(r.step, ClassifyStep::AgentHarness, "{p}");
+        }
+        // Verified XDG data root (~/.local/share/devin — signoff Q4): same split.
+        let xdg = format!("{home}/.local/share/devin");
+        let r = s265_classify(&clf, &format!("{xdg}/cli/logs"), true);
+        assert_eq!(r.outcome, ClassOutcome::Candidate);
+        assert_eq!(r.adapter_class, Some(AdapterClass::Regenerable));
+        for p in [
+            format!("{xdg}/cli/transcripts/t.jsonl"),
+            format!("{xdg}/cli/sessions.db"),
+            format!("{xdg}/anything-else"),
+        ] {
+            let r = s265_classify(&clf, &p, false);
+            assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+        }
+    }
+
+    #[test]
+    fn s26_5_agent_cli_binaries_are_protected() {
+        let clf = s265_classifier();
+        // PATH-installed binaries under well-known bin prefixes → PROTECTED
+        // via the agent-clis adapter (Adapter step, class=protected).
+        for p in [
+            "/opt/homebrew/bin/claude",
+            "/opt/homebrew/bin/codex",
+            "/opt/homebrew/sbin/gemini",
+        ] {
+            let r = s265_classify(&clf, p, false);
+            assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+            assert_eq!(r.step, ClassifyStep::Adapter, "{p}");
+            assert_eq!(r.adapter_class, Some(AdapterClass::Protected), "{p}");
+        }
+        // /usr/local/** is inside the compiled `/usr` floor root → the floor
+        // (ReportOnly) preempts the adapter rule — still never a candidate.
+        let r = s265_classify(&clf, "/usr/local/bin/devin", false);
+        assert_eq!(r.outcome, ClassOutcome::ReportOnly);
+        assert_eq!(r.step, ClassifyStep::Floor);
+        let home = std::env::var("HOME").unwrap();
+        let r = s265_classify(&clf, &format!("{home}/.local/bin/devin"), false);
+        assert_eq!(r.outcome, ClassOutcome::Protected);
+        // A non-agent binary in the same dir is NOT claimed by agent-clis.
+        let r = s265_classify(&clf, &format!("{home}/.local/bin/htop"), false);
+        assert_ne!(r.adapter_class, Some(AdapterClass::Protected));
+        assert_eq!(r.outcome, ClassOutcome::Unknown, "htop must stay unclassified");
+        // A user file merely NAMED like an agent binary outside `under`
+        // prefixes is unaffected.
+        let r = s265_classify(&clf, &format!("{home}/projects/demo/claude"), true);
+        assert_ne!(r.step, ClassifyStep::Adapter);
+    }
+
+    #[test]
+    fn s26_5_agent_paths_reconcile_with_compiled_floor() {
+        let clf = s265_classifier();
+        let home = std::env::var("HOME").unwrap();
+        let home_path = PathBuf::from(&home);
+        // Floor (SI-3/SI-12) runs BEFORE agent rules: anything the compiled
+        // floor protects inside agent dirs stays PROTECTED via Floor — the
+        // adapter data can never loosen it.
+        for p in [
+            format!("{home}/.claude/projects/p/memory/blob"),       // **/memory/**
+            format!("{home}/.claude/projects/p/transcripts/t.jsonl"), // **/transcripts/**
+            format!("{home}/Library/Application Support/devin/cli/sessions.db"), // **/*.db
+            format!("{home}/.local/share/devin/cli/state.sqlite"),  // **/*.sqlite
+            format!("{home}/.claude/projects/p/.env.local"),        // **/.env.*
+        ] {
+            let r = s265_classify(&clf, &p, false);
+            assert_eq!(r.outcome, ClassOutcome::Protected, "{p}");
+            assert_eq!(r.step, ClassifyStep::Floor, "{p} must hit floor first");
+        }
+        // The agent-declared REGENERABLE subpaths must NOT intersect the
+        // floor — verify directly against floor_match.
+        for p in [
+            format!("{home}/Library/Application Support/devin/cli/logs"),
+            format!("{home}/Library/Application Support/devin/cli/session_locks"),
+            format!("{home}/.local/share/devin/cli/logs"),
+        ] {
+            assert!(
+                !hmcm_core::floor::floor_match(&PathBuf::from(&p), &home_path),
+                "{p} must not be floor-protected (it is agent-regenerable)"
+            );
+        }
+        // And no agent adapter path rule anywhere declares a non-protected
+        // class on a floor-matching glob: spot-check every Regenerable
+        // agent rule's glob against the floor on its literal directory.
+        let set = builtin_adapters();
+        for agent in &set.agents {
+            for rule in &agent.path_rules {
+                if rule.class == AdapterClass::Regenerable {
+                    // derive a concrete probe: strip trailing glob magic is
+                    // fragile — instead assert the rule's glob text contains
+                    // no floor-protected component names.
+                    for bad in ["transcripts", "memory", ".git", ".env", ".ssh"] {
+                        assert!(
+                            !rule.glob.contains(&format!("/{bad}")) && !rule.glob.contains(&format!("/{bad}/")),
+                            "agent {} regenerable rule {} references floor-protected '{bad}'",
+                            agent.id, rule.glob
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s26_5_adapter_data_shape_assertions() {
+        let set = builtin_adapters();
+        // agent-clis adapter exists with protected/preserve artifact rule.
+        let doc = set
+            .documents
+            .iter()
+            .find(|d| d.id == "agent-clis")
+            .expect("agent-clis doc");
+        assert!(!doc.is_agent());
+        assert_eq!(doc.artifact.len(), 1);
+        assert_eq!(doc.artifact[0].class, "protected");
+        assert_eq!(doc.artifact[0].action.as_deref(), Some("preserve"));
+        assert!(doc.artifact[0].under.iter().any(|u| u.contains(".local/bin")));
+        assert!(doc.artifact[0].under.iter().any(|u| u == "/opt/homebrew/bin"));
+        let rule = set
+            .rules
+            .iter()
+            .find(|r| r.adapter_id == "agent-clis")
+            .expect("agent-clis rule");
+        assert_eq!(rule.class, AdapterClass::Protected);
+        assert_eq!(rule.action, AdapterAction::Preserve);
+        // devin doc: explicit roots include the verified XDG data root, and
+        // protected catch-alls exist for BOTH data roots.
+        let devin = set
+            .documents
+            .iter()
+            .find(|d| d.id == "devin")
+            .expect("devin doc");
+        assert!(devin.roots.iter().any(|r| r.contains(".local/share/devin")));
+        assert!(devin.paths.iter().any(|p| p.path.contains("Application Support/devin/**")));
+        assert!(devin.paths.iter().any(|p| p.path.contains(".local/share/devin/**")));
+        // claude/codex docs unchanged rows still present.
+        let claude = set.documents.iter().find(|d| d.id == "claude").unwrap();
+        assert!(claude.paths.iter().any(|p| p.path.contains("projects/**")));
+        assert!(claude
+            .paths
+            .iter()
+            .any(|p| p.path.contains("file-history") && p.class == "protected"));
+        let codex = set.documents.iter().find(|d| d.id == "codex").unwrap();
+        assert!(codex.paths.iter().any(|p| p.path.contains("sessions/**")));
+        assert!(!codex.paths.iter().any(|p| p.path.contains("worktrees")),
+            "codex worktrees must stay out of generic [[paths]] (E7 protocol)");
     }
 }
