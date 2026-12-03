@@ -622,8 +622,8 @@ fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(
                                 policy_version, mode, reason_codes)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         rusqlite::params![
-            r.ts.as_millis(),
-            r.cycle_id,
+            r.ts.as_millis() as i64,
+            r.cycle_id as i64,
             r.candidate_id,
             r.tier.as_str(),
             r.action,
@@ -702,7 +702,7 @@ fn lease_upsert(conn: &mut rusqlite::Connection, r: &LeaseRecordRow) -> Result<(
     conn.execute(
         "INSERT INTO lease_records (lease_id, payload, expires_at) VALUES (?1,?2,?3)
          ON CONFLICT(lease_id) DO UPDATE SET payload=excluded.payload, expires_at=excluded.expires_at",
-        rusqlite::params![r.lease_id, r.payload, r.expires_at.as_millis()],
+        rusqlite::params![r.lease_id, r.payload, r.expires_at.as_millis() as i64],
     )?;
     Ok(())
 }
@@ -750,13 +750,13 @@ fn review_request_upsert(
            expires_at=excluded.expires_at",
         rusqlite::params![
             r.id,
-            r.ts.as_millis(),
+            r.ts.as_millis() as i64,
             r.evidence_hash,
             candidate_ids,
             r.bundle_json,
             r.status,
             r.quorum_needed as i64,
-            r.expires_at.as_millis(),
+            r.expires_at.as_millis() as i64,
         ],
     )?;
     Ok(())
@@ -831,7 +831,7 @@ fn review_verdict_upsert(
             r.reasons,
             r.missing_evidence,
             r.latency_ms.map(|v| v as i64),
-            r.ts.as_millis(),
+            r.ts.as_millis() as i64,
         ],
     )?;
     Ok(())
