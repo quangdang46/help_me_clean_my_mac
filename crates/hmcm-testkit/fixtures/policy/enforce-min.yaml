@@ -1,0 +1,3 @@
+mode: enforce
+quarantine:
+  retention_days: 30

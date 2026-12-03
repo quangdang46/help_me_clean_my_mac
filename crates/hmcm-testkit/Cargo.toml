@@ -1,0 +1,17 @@
+[package]
+name = "hmcm-testkit"
+description = "HMCM test kit: FakeFs, FakeClock, mock proc/git/review infra — dev-dependency only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hmcm-core.workspace = true
+hmcm-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+uuid.workspace = true

@@ -1,0 +1,7 @@
+worktree /path/to/repo
+HEAD deadbeef
+branch refs/heads/main
+
+worktree /path/to/wt1
+HEAD cafebabe
+branch refs/heads/feature
