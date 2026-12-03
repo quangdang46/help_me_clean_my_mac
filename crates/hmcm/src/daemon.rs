@@ -1285,7 +1285,13 @@ impl Daemon {
             shared: self.shared.clone(),
             store: std::mem::ManuallyDrop::new(self.store.clone()),
             clock: self.clock.clone(),
-            fs: self.pal.fs.clone(),
+            // TimeoutFsOps: openat/getattrlist can block FOREVER on
+            // TCC-protected dirs (launchd ctx) or dead mounts — bound
+            // every read-only fs call so one bad path can't stall scan.
+            fs: Arc::new(hmcm_macos::timeout_fs::TimeoutFsOps::new(
+                self.pal.fs.clone(),
+                Duration::from_secs(10),
+            )),
             vol: self.pal.vol.clone(),
             proc: self.pal.proc.clone(),
             leases: self.leases.clone(),
@@ -1325,7 +1331,10 @@ impl Daemon {
                 self.clock.clone(),
             )
         };
-        let fs = self.pal.fs.clone();
+        let fs: Arc<dyn FsOps> = Arc::new(hmcm_macos::timeout_fs::TimeoutFsOps::new(
+            self.pal.fs.clone(),
+            Duration::from_secs(10),
+        ));
         let res = tokio::task::spawn_blocking(move || {
             let mut report = json!({"roots": roots.len(), "rows": 0, "errors": 0});
             for root in &roots {
