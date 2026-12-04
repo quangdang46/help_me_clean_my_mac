@@ -14,6 +14,18 @@ impl Db {
     /// Returns (db, rebuilt) — rebuilt=true when quick_check failed and
     /// tables were dropped for JSONL rebuild.
     pub fn open(path: &Path) -> Result<(Self, bool), HmcmError> {
+        Self::open_inner(path, true)
+    }
+
+    /// Open WITHOUT `PRAGMA quick_check` — pragmas + schema only.
+    /// For boot-time probe opens where an O(db-size) scan would stall
+    /// startup under disk pressure (index is rebuildable; the store
+    /// worker runs the full checked open asynchronously — u58).
+    pub fn open_fast(path: &Path) -> Result<(Self, bool), HmcmError> {
+        Self::open_inner(path, false)
+    }
+
+    fn open_inner(path: &Path, quick_check: bool) -> Result<(Self, bool), HmcmError> {
         if let Some(parent) = path.parent() {
             crate::journal::ensure_private_dir(parent)?;
         }
@@ -27,29 +39,31 @@ impl Db {
         conn.pragma_update(None, "fullfsync", "ON")?;
 
         // quick_check — index is rebuildable; failure ⇒ drop+recreate
-        let qc: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         let mut rebuilt = false;
-        if qc != "ok" {
-            // drop all user tables; JSONL remains authority
-            for t in [
-                "decisions",
-                "review_verdicts",
-                "review_requests",
-                "quarantine_entries",
-                "leases",
-                "agent_sessions",
-                "clean_ops",
-                "regret_events",
-                "category_stats",
-                "plans",
-                "candidates",
-                "meta",
-                "sweep_index",
-                "lease_records",
-            ] {
-                let _ = conn.execute(&format!("DROP TABLE IF EXISTS {t}"), []);
+        if quick_check {
+            let qc: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            if qc != "ok" {
+                // drop all user tables; JSONL remains authority
+                for t in [
+                    "decisions",
+                    "review_verdicts",
+                    "review_requests",
+                    "quarantine_entries",
+                    "leases",
+                    "agent_sessions",
+                    "clean_ops",
+                    "regret_events",
+                    "category_stats",
+                    "plans",
+                    "candidates",
+                    "meta",
+                    "sweep_index",
+                    "lease_records",
+                ] {
+                    let _ = conn.execute(&format!("DROP TABLE IF EXISTS {t}"), []);
+                }
+                rebuilt = true;
             }
-            rebuilt = true;
         }
         conn.execute_batch(include_str!("schema.sql"))?;
         Ok((Db { conn }, rebuilt))

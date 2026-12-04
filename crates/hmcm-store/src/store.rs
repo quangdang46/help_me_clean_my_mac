@@ -172,14 +172,21 @@ impl Store {
 
         // probe-open: torn-tail truncation happens inside Journal::open
         let journal_path = journal_dir.join("journal.jsonl");
+        eprintln!("hmcm store: journal_probe");
         let (_j, records) = Journal::open(&journal_path, &*clock)?;
         drop(_j);
 
-        let (_db, _rebuilt) = Db::open(&db_path)?;
+        // Probe open skips quick_check: it is O(db-size) and stalls boot
+        // under disk pressure; the store worker runs the full checked
+        // open asynchronously (u58). `_rebuilt` was already discarded.
+        eprintln!("hmcm store: db_probe_fast");
+        let (_db, _rebuilt) = Db::open_fast(&db_path)?;
         drop(_db); // worker opens its own connection
 
+        eprintln!("hmcm store: ledger_probe");
         let _ledger = Ledger::open(&ledger_dir)?;
         drop(_ledger);
+        eprintln!("hmcm store: probes_done");
 
         let health = Arc::new(Mutex::new(LedgerHealth::Ok));
         let (tx, rx) = channel::<StoreCmd>();
