@@ -213,13 +213,30 @@ impl Store {
                         return;
                     }
                 };
-                let mut db = match Db::open(&db_path_w) {
+                // Working connection skips quick_check: it is O(db-size)
+                // and would hold the recv loop (and every blocking
+                // ledger_append caller, incl. daemon_started) for minutes
+                // on a large index under disk pressure (u58). A detached
+                // checker thread runs the full checked open — preserving
+                // quick_check + drop-on-corrupt semantics asynchronously.
+                let mut db = match Db::open_fast(&db_path_w) {
                     Ok((d, _)) => d,
                     Err(_) => {
                         *health_w.lock().unwrap() = LedgerHealth::Failed;
                         return;
                     }
                 };
+                {
+                    let check_path = db_path_w.clone();
+                    std::thread::Builder::new()
+                        .name("hmcm-db-check".into())
+                        .spawn(move || {
+                            if let Err(e) = Db::open(&check_path) {
+                                eprintln!("hmcm store: db check open failed: {e}");
+                            }
+                        })
+                        .ok();
+                }
 
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
