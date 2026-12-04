@@ -360,10 +360,15 @@ impl Store {
                             let _ = reply.send(r);
                         }
                         StoreCmd::LedgerArchive { before_ms, reply } => {
+                            // Flush pending telemetry so segment age
+                            // reflects the true tail before archiving.
+                            let _ = ledger.flush_pending_telemetry();
                             let r = ledger.archive_older_than(before_ms);
                             let _ = reply.send(r);
                         }
                         StoreCmd::LedgerStats { reply } => {
+                            // Stats must see buffered telemetry bytes.
+                            let _ = ledger.flush_pending_telemetry();
                             let r = ledger.stats();
                             let _ = reply.send(r);
                         }

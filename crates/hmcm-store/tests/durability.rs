@@ -211,8 +211,11 @@ fn ledger_degraded_flag_recorded_when_fsync_degrades() {
     let d = tmpdir();
     let ld = d.path().join("ledger");
     let c = clock();
-    let mut l = Ledger::open(&ld).unwrap();
-    l.append(kinds::HEARTBEAT, payload(), &*c, false).unwrap();
+    {
+        let mut l = Ledger::open(&ld).unwrap();
+        l.append(kinds::HEARTBEAT, payload(), &*c, false).unwrap();
+        // telemetry batches (j05): drop flushes the pending tail
+    }
     let text = fs::read_to_string(ld.join("ledger.0000.jsonl")).unwrap();
     assert!(text.contains("\"kind\":\"heartbeat\""));
     assert!(text.contains("\"_hash\""));

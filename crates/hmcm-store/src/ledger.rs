@@ -11,8 +11,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::fsync::{durable_append, DurableKind};
-
 /// Segment rotation threshold (spec §22.1: rotate @64MB).
 pub const SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -83,7 +81,22 @@ pub struct Ledger {
     next_seq: u64,
     last_hash: Option<String>,
     pub degraded_writes: u64,
+    /// Serialized telemetry lines awaiting a shared fsync. Spec sign-off
+    /// (Q7/S19.7): telemetry MAY batch; authoritative records never do.
+    /// Flushed on size/count/age threshold, before any authoritative
+    /// append, before rotate, and on drop — so the on-disk chain is
+    /// always a consistent prefix (a crash loses only the buffered tail,
+    /// and reopen resumes seq/hash from the last persisted record).
+    pending_telemetry: Vec<u8>,
+    pending_records: u64,
+    pending_since: Option<std::time::Instant>,
 }
+
+/// Flush thresholds for batched telemetry (j05): bounds both fsync
+/// rate and crash-loss window.
+const TELEMETRY_FLUSH_BYTES: usize = 256 * 1024;
+const TELEMETRY_FLUSH_RECORDS: u64 = 256;
+const TELEMETRY_FLUSH_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Ledger {
     /// Open ledger dir, find latest segment, resume seq/hash chain.
@@ -124,6 +137,9 @@ impl Ledger {
                     next_seq: 1,
                     last_hash: None,
                     degraded_writes: 0,
+                    pending_telemetry: Vec::new(),
+                    pending_records: 0,
+                    pending_since: None,
                 });
             }
         };
@@ -136,6 +152,9 @@ impl Ledger {
             next_seq: seq.unwrap_or(1),
             last_hash: hash,
             degraded_writes: 0,
+            pending_telemetry: Vec::new(),
+            pending_records: 0,
+            pending_since: None,
         })
     }
 
@@ -182,28 +201,92 @@ impl Ledger {
             .map_err(|e| HmcmError::Internal(format!("ledger serialize2: {e}")))?;
         line.push(b'\n');
 
-        let durable = if authoritative {
-            DurableKind::Authoritative
-        } else {
-            DurableKind::Telemetry
-        };
-        match durable_append(&mut self.current, &line, durable) {
-            Ok(degraded) => {
-                if degraded {
-                    rec.degraded = true;
-                    self.degraded_writes += 1;
-                }
-            }
-            Err(e) => {
-                return Err(HmcmError::JournalUnhealthy(format!("ledger append: {e}")));
-            }
-        }
         self.current_bytes += line.len() as u64;
         self.next_seq += 1;
+        if authoritative {
+            // Pending telemetry + this record land in ONE write + ONE
+            // fullfsync: append order preserved, the authoritative record
+            // still gets its required fsync before return, and telemetry
+            // rides along (batching is spec-allowed for telemetry).
+            // This is what halves fsync count on candidate→decision pairs.
+            self.pending_telemetry.extend_from_slice(&line);
+            self.flush_pending_authoritative()?;
+        } else {
+            if self.pending_since.is_none() {
+                self.pending_since = Some(std::time::Instant::now());
+            }
+            self.pending_telemetry.extend_from_slice(&line);
+            self.pending_records += 1;
+            self.maybe_flush_telemetry()?;
+        }
         Ok(seq)
     }
 
+    /// Write buffered telemetry lines in one syscall + one fsync.
+    /// Telemetry may degrade to plain fsync when fullfsync is
+    /// unsupported; the whole batch shares the outcome.
+    pub(crate) fn flush_pending_telemetry(&mut self) -> Result<(), HmcmError> {
+        if self.pending_telemetry.is_empty() {
+            return Ok(());
+        }
+        use std::io::Write;
+        self.current
+            .write_all(&self.pending_telemetry)
+            .map_err(|e| HmcmError::JournalUnhealthy(format!("ledger telemetry flush: {e}")))?;
+        match crate::fsync::fullfsync_file(&self.current) {
+            Ok(()) => {}
+            Err(crate::fsync::FsError::Unsupported(_)) => {
+                self.current
+                    .sync_all()
+                    .map_err(|e| HmcmError::JournalUnhealthy(format!("ledger telemetry flush: {e}")))?;
+                self.degraded_writes += self.pending_records;
+            }
+            Err(e) => {
+                return Err(HmcmError::JournalUnhealthy(format!("ledger telemetry flush: {e}")));
+            }
+        }
+        self.pending_telemetry.clear();
+        self.pending_records = 0;
+        self.pending_since = None;
+        Ok(())
+    }
+
+    /// Flush pending telemetry + trailing authoritative line: single
+    /// write_all + single fullfsync. fullfsync failure propagates —
+    /// authoritative records never degrade (spec §12.3).
+    fn flush_pending_authoritative(&mut self) -> Result<(), HmcmError> {
+        if self.pending_telemetry.is_empty() {
+            return Ok(());
+        }
+        use std::io::Write;
+        self.current
+            .write_all(&self.pending_telemetry)
+            .map_err(|e| HmcmError::JournalUnhealthy(format!("ledger append: {e}")))?;
+        crate::fsync::fullfsync_file(&self.current)
+            .map_err(|e| HmcmError::JournalUnhealthy(format!("ledger append: {e}")))?;
+        self.pending_telemetry.clear();
+        self.pending_records = 0;
+        self.pending_since = None;
+        Ok(())
+    }
+
+    fn maybe_flush_telemetry(&mut self) -> Result<(), HmcmError> {
+        let due = self.pending_telemetry.len() >= TELEMETRY_FLUSH_BYTES
+            || self.pending_records >= TELEMETRY_FLUSH_RECORDS
+            || self
+                .pending_since
+                .map(|t| t.elapsed() >= TELEMETRY_FLUSH_AGE)
+                .unwrap_or(false);
+        if due {
+            self.flush_pending_telemetry()?;
+        }
+        Ok(())
+    }
+
     fn rotate(&mut self) -> Result<(), HmcmError> {
+        // Buffered telemetry belongs to the closing segment — land it
+        // (and fsync) before the segment rolls over.
+        self.flush_pending_telemetry()?;
         self.current.sync_all()?;
         self.current_index += 1;
         let path = self
@@ -316,6 +399,14 @@ impl Ledger {
             }
         }
         Ok(st)
+    }
+}
+
+impl Drop for Ledger {
+    /// Best-effort flush of buffered telemetry on shutdown — a clean
+    /// exit must not silently drop the pending tail.
+    fn drop(&mut self) {
+        let _ = self.flush_pending_telemetry();
     }
 }
 
