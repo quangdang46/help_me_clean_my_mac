@@ -703,7 +703,18 @@ fn ledger_archive_moves_only_old_closed_segments() {
 
     assert_eq!(report.segments_archived, 1, "only the old segment archives");
     assert!(report.bytes_freed > 0);
-    assert!(d.path().join("ledger.archive/ledger.0000.jsonl").exists());
+    // 2w9: archive now compresses — dst is .jsonl.gz, content gzipped.
+    let archived = d.path().join("ledger.archive/ledger.0000.jsonl.gz");
+    assert!(archived.exists(), "archived segment is gzip-compressed");
+    assert!(!d.path().join("ledger.archive/ledger.0000.jsonl").exists());
+    {
+        let f = fs::File::open(&archived).unwrap();
+        let mut dec = flate2::read::GzDecoder::new(f);
+        let mut s = String::new();
+        use std::io::Read;
+        dec.read_to_string(&mut s).unwrap();
+        assert!(s.contains("\"kind\":\"candidate\""), "gz payload intact");
+    }
     assert!(ledger_dir.join("ledger.0001.jsonl").exists(), "recent stays");
     assert!(ledger_dir.join("ledger.0002.jsonl").exists(), "open stays");
 

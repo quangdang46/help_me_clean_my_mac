@@ -4,6 +4,9 @@
 //! within quarantine+regret windows (spec §22.1 v2.1).
 
 use crc32c::crc32c;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use hmcm_core::error::HmcmError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -98,31 +101,100 @@ const TELEMETRY_FLUSH_BYTES: usize = 256 * 1024;
 const TELEMETRY_FLUSH_RECORDS: u64 = 256;
 const TELEMETRY_FLUSH_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Parse `ledger.NNNN.jsonl` / `ledger.NNNN.jsonl.gz` → (index, gz).
+/// `.jsonl.gz` segments are compressed-archived form (spec §22.1) —
+/// produced by [`Ledger::archive_older_than`] or external cleanup.
+fn parse_segment_name(name: &str) -> Option<(u32, bool)> {
+    let rest = name.strip_prefix("ledger.")?;
+    if let Some(idx) = rest.strip_suffix(".jsonl") {
+        return idx.parse::<u32>().ok().map(|i| (i, false));
+    }
+    let rest = rest.strip_suffix(".jsonl.gz")?;
+    rest.parse::<u32>().ok().map(|i| (i, true))
+}
+
+/// All ledger segments in `dir` as (index, path, gz), sorted by index.
+/// For a shared index `.jsonl.gz` sorts BEFORE `.jsonl`: a compressed
+/// segment is always the older prefix of a same-index live segment
+/// (2w9: readers must not break at index gaps or skip .gz files).
+fn segment_files(dir: &Path) -> Result<Vec<(u32, PathBuf, bool)>, HmcmError> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some((idx, gz)) = parse_segment_name(&name) {
+            out.push((idx, e.path(), gz));
+        }
+    }
+    out.sort_by_key(|(idx, _, gz)| (*idx, !*gz));
+    Ok(out)
+}
+
+/// Active segments plus every archive dir, merged in ledger order.
+/// `.jsonl.gz` sorts before `.jsonl` at a shared index across dirs too:
+/// an archived prefix always precedes its live same-index continuation.
+fn all_segment_files(
+    dir: &Path,
+    archive_dirs: &[PathBuf],
+) -> Result<Vec<(u32, PathBuf, bool)>, HmcmError> {
+    let mut out = segment_files(dir)?;
+    for ad in archive_dirs {
+        out.extend(segment_files(ad)?);
+    }
+    out.sort_by_key(|(idx, _, gz)| (*idx, !*gz));
+    Ok(out)
+}
+
+/// Decompress a `.jsonl.gz` segment to bytes; `.jsonl` reads raw.
+fn segment_bytes(path: &Path, gz: bool) -> Result<Vec<u8>, HmcmError> {
+    let f = File::open(path)?;
+    if gz {
+        let mut dec = GzDecoder::new(f);
+        let mut buf = Vec::new();
+        dec.read_to_end(&mut buf).map_err(|e| {
+            HmcmError::StoreUnhealthy(format!("ledger gz decode {}: {e}", path.display()))
+        })?;
+        Ok(buf)
+    } else {
+        let mut buf = Vec::new();
+        let mut f = f;
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
 impl Ledger {
     /// Open ledger dir, find latest segment, resume seq/hash chain.
     pub fn open(dir: &Path) -> Result<Self, HmcmError> {
         std::fs::create_dir_all(dir)?;
-        // find highest segment
-        let mut best: Option<(u32, PathBuf)> = None;
-        for e in std::fs::read_dir(dir)? {
-            let e = e?;
-            let name = e.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name
-                .strip_prefix("ledger.")
-                .and_then(|s| s.strip_suffix(".jsonl"))
-            {
-                if let Ok(idx) = rest.parse::<u32>() {
-                    if best.as_ref().map(|(i, _)| idx > *i).unwrap_or(true) {
-                        best = Some((idx, e.path()));
-                    }
-                }
-            }
-        }
+        // find highest segment — `.jsonl` and `.jsonl.gz` both count;
+        // at a shared index `.jsonl` sorts last (live continuation).
+        let segs = segment_files(dir)?;
+        let best = segs.last().map(|(i, p, gz)| (*i, p.clone(), *gz));
         let (idx, path, bytes, seq, hash) = match best {
-            Some((i, p)) => {
+            Some((i, p, gz)) => {
+                let (s, h) = scan_last_record(&p, gz)?;
+                if gz {
+                    // Compressed segments are never appended to — the
+                    // live continuation is a fresh `.jsonl` at the same
+                    // index (readers order .gz before .jsonl per index).
+                    let live = dir.join(format!("ledger.{i:04}.jsonl"));
+                    let f = crate::fsync::create_durable_file(&live)
+                        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger create: {e}")))?;
+                    return Ok(Ledger {
+                        dir: dir.to_path_buf(),
+                        current: f,
+                        current_index: i,
+                        current_bytes: 0,
+                        next_seq: s.unwrap_or(1),
+                        last_hash: h,
+                        degraded_writes: 0,
+                        pending_telemetry: Vec::new(),
+                        pending_records: 0,
+                        pending_since: None,
+                    });
+                }
                 let bytes = std::fs::metadata(&p)?.len();
-                // scan tail for last seq/hash — full scan for correctness on open
-                let (s, h) = scan_last_record(&p)?;
                 (i, p, bytes, s, h)
             }
             None => {
@@ -299,6 +371,10 @@ impl Ledger {
     }
 
     /// Read records in [from,to) for given kinds (bounded scan).
+    /// Enumerates actual segment files — `.jsonl` AND `.jsonl.gz` —
+    /// sorted by index; never assumes contiguous numbering (2w9: the
+    /// old index-loop broke at the first gap, returning EMPTY once
+    /// external compression left only sparse `.jsonl` names).
     pub fn read_range(
         &self,
         from_ms: i64,
@@ -306,72 +382,76 @@ impl Ledger {
         kinds: &[&str],
     ) -> Result<Vec<LedgerRecord>, HmcmError> {
         let mut out = Vec::new();
-        let mut idx = 0u32;
-        loop {
-            let path = self.dir.join(format!("ledger.{:04}.jsonl", idx));
-            if !path.exists() {
-                if idx == 0 {
-                    idx += 1;
-                    continue;
+        for (_, path, gz) in all_segment_files(&self.dir, &self.archive_dirs())? {
+            // A segment may be archived/rotated between listing and
+            // read — NotFound means it left the active dir, not lost.
+            match read_segment(&path, gz) {
+                Ok(recs) => {
+                    for rec in recs {
+                        if rec.ts_ms >= from_ms
+                            && rec.ts_ms < to_ms
+                            && kinds.contains(&rec.kind.as_str())
+                        {
+                            out.push(rec);
+                        }
+                    }
                 }
-                break;
-            }
-            for rec in read_segment(&path)? {
-                if rec.ts_ms >= from_ms && rec.ts_ms < to_ms && kinds.contains(&rec.kind.as_str()) {
-                    out.push(rec);
-                }
-            }
-            idx += 1;
-            if idx > 10_000 {
-                break;
+                Err(HmcmError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             }
         }
         Ok(out)
     }
 
+    /// Archive dirs that may hold `.jsonl.gz` segments, existing ones
+    /// only: nested `ledger/ledger.archive/` (canonical — external
+    /// cleanup precedent) and legacy sibling `<data>/ledger.archive/`.
+    fn archive_dirs(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.dir.join("ledger.archive")];
+        if let Some(p) = self.dir.parent() {
+            v.push(p.join("ledger.archive"));
+        }
+        v.into_iter().filter(|d| d.is_dir()).collect()
+    }
+
     /// Archive closed segments whose newest record is older than
     /// `before_ms` — spec §22.1 "compressed-archived, never deleted".
-    /// Moves `ledger.NNNN.jsonl` → sibling `ledger.archive/` (same
-    /// volume, rename). The OPEN segment is never touched; segments are
-    /// append-only so the last record's `ts_ms` bounds the whole file.
-    /// Audit data is preserved on disk — only the active dir shrinks.
+    /// Moves `ledger.NNNN.jsonl` → `ledger.archive/` inside the ledger
+    /// dir, gzip-compressed (2w9). The OPEN segment is never touched;
+    /// segments are append-only so the last record's `ts_ms` bounds the
+    /// whole file. Audit data is preserved on disk — only the active
+    /// dir shrinks.
     pub fn archive_older_than(&self, before_ms: i64) -> Result<GcReport, HmcmError> {
-        let archive_dir = self
-            .dir
-            .parent()
-            .map(|p| p.join("ledger.archive"))
-            .unwrap_or_else(|| self.dir.join("ledger.archive"));
+        let archive_dir = self.dir.join("ledger.archive");
         let mut report = GcReport {
             archive_dir: archive_dir.clone(),
             ..GcReport::default()
         };
-        let mut idx = 0u32;
-        loop {
-            let path = self.dir.join(format!("ledger.{:04}.jsonl", idx));
-            if !path.exists() {
-                if idx == 0 {
-                    idx += 1;
-                    continue;
-                }
-                break;
-            }
+        for (idx, path, gz) in segment_files(&self.dir)? {
             report.segments_scanned += 1;
-            if idx < self.current_index {
-                if let Ok((_, last_ts)) = segment_last_ts(&path) {
-                    if last_ts < before_ms {
-                        std::fs::create_dir_all(&archive_dir)?;
-                        let dst = archive_dir.join(format!("ledger.{:04}.jsonl", idx));
-                        let bytes = std::fs::metadata(&path)?.len();
-                        std::fs::rename(&path, &dst)?;
-                        report.segments_archived += 1;
-                        report.bytes_freed += bytes;
-                    }
-                }
+            if idx >= self.current_index {
+                continue; // never archive the open segment
             }
-            idx += 1;
-            if idx > 10_000 {
-                break;
+            let Ok((_, last_ts)) = segment_last_ts(&path, gz) else {
+                continue;
+            };
+            if last_ts >= before_ms {
+                continue;
             }
+            std::fs::create_dir_all(&archive_dir)?;
+            let dst = archive_dir.join(format!("ledger.{idx:04}.jsonl.gz"));
+            let src_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if gz {
+                // Already compressed — plain same-volume rename.
+                std::fs::rename(&path, &dst)?;
+            } else {
+                // Spec §22.1 "compressed-archived": gzip into the
+                // archive dir, fsync, then drop the plaintext segment.
+                gzip_segment_to(&path, &dst)?;
+                std::fs::remove_file(&path)?;
+            }
+            report.segments_archived += 1;
+            report.bytes_freed += src_bytes;
         }
         Ok(report)
     }
@@ -382,20 +462,20 @@ impl Ledger {
         let mut st = LedgerStats::default();
         for e in std::fs::read_dir(&self.dir)? {
             let e = e?;
+            if !e.file_type()?.is_file() {
+                continue; // e.g. the ledger.archive/ dir itself
+            }
             if e.file_name().to_string_lossy().starts_with("ledger.") {
                 st.segments += 1;
                 st.active_bytes += e.metadata()?.len();
             }
         }
-        let archive_dir = self
-            .dir
-            .parent()
-            .map(|p| p.join("ledger.archive"))
-            .unwrap_or_else(|| self.dir.join("ledger.archive"));
-        if archive_dir.is_dir() {
-            for e in std::fs::read_dir(&archive_dir)? {
+        for ad in self.archive_dirs() {
+            for e in std::fs::read_dir(&ad)? {
                 let e = e?;
-                st.archived_bytes += e.metadata()?.len();
+                if e.file_type()?.is_file() {
+                    st.archived_bytes += e.metadata()?.len();
+                }
             }
         }
         Ok(st)
@@ -445,13 +525,12 @@ fn compute_pub_hash_ledger(rec: &LedgerRecord) -> String {
 
 /// Last record's `ts_ms` in a segment — append-only files are
 /// time-ordered, so the tail bounds the whole segment's age.
-fn segment_last_ts(path: &Path) -> Result<(Option<u64>, i64), HmcmError> {
-    let mut f = File::open(path)?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+/// `.jsonl.gz` segments are decompressed in full (bounded by the 64MB
+/// rotation cap) — gzip streams can't be tail-seeked.
+fn segment_last_ts(path: &Path, gz: bool) -> Result<(Option<u64>, i64), HmcmError> {
     let mut last_seq = None;
     let mut last_ts = i64::MIN;
-    for line in buf.split(|b| *b == b'\n') {
+    for line in segment_bytes(path, gz)?.split(|b| *b == b'\n') {
         if line.is_empty() {
             continue;
         }
@@ -474,22 +553,28 @@ fn segment_last_ts(path: &Path) -> Result<(Option<u64>, i64), HmcmError> {
 /// segment stalled boot under disk pressure).
 const TAIL_SCAN_BYTES: u64 = 1024 * 1024;
 
-fn scan_last_record(path: &Path) -> Result<(Option<u64>, Option<String>), HmcmError> {
-    let mut f = File::open(path)?;
-    let size = f.metadata()?.len();
-    let mut buf = Vec::new();
-    if size > TAIL_SCAN_BYTES {
-        use std::io::{Read, Seek, SeekFrom};
-        f.seek(SeekFrom::End(-(TAIL_SCAN_BYTES as i64)))?;
-        f.read_to_end(&mut buf)?;
-        // Drop the first partial line — it may be a torn record.
-        if let Some(nl) = buf.iter().position(|b| *b == b'\n') {
-            buf.drain(..=nl);
-        }
+fn scan_last_record(path: &Path, gz: bool) -> Result<(Option<u64>, Option<String>), HmcmError> {
+    // `.jsonl.gz` is decompressed in full (≤64MB rotation bound) — no
+    // tail window needed since the whole stream is already in memory.
+    let mut buf = if gz {
+        segment_bytes(path, true)?
     } else {
-        use std::io::Read;
-        f.read_to_end(&mut buf)?;
-    }
+        let mut f = File::open(path)?;
+        let size = f.metadata()?.len();
+        let mut buf = Vec::new();
+        if size > TAIL_SCAN_BYTES {
+            use std::io::{Seek, SeekFrom};
+            f.seek(SeekFrom::End(-(TAIL_SCAN_BYTES as i64)))?;
+            f.read_to_end(&mut buf)?;
+            // Drop the first partial line — it may be a torn record.
+            if let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+                buf.drain(..=nl);
+            }
+        } else {
+            f.read_to_end(&mut buf)?;
+        }
+        buf
+    };
     let mut last_seq = None;
     let mut last_hash = None;
     for line in buf.split(|b| *b == b'\n') {
@@ -505,12 +590,9 @@ fn scan_last_record(path: &Path) -> Result<(Option<u64>, Option<String>), HmcmEr
             }
         }
     }
-    if last_seq.is_none() && last_hash.is_none() && size > TAIL_SCAN_BYTES {
+    if !gz && last_seq.is_none() && last_hash.is_none() {
         // Tail window had no parseable record — fall back to full scan.
-        let mut f = File::open(path)?;
-        let mut buf = Vec::new();
-        use std::io::Read;
-        f.read_to_end(&mut buf)?;
+        buf = segment_bytes(path, false)?;
         for line in buf.split(|b| *b == b'\n') {
             if line.is_empty() {
                 continue;
@@ -528,10 +610,8 @@ fn scan_last_record(path: &Path) -> Result<(Option<u64>, Option<String>), HmcmEr
     Ok((last_seq.map(|s| s + 1), last_hash))
 }
 
-fn read_segment(path: &Path) -> Result<Vec<LedgerRecord>, HmcmError> {
-    let mut f = File::open(path)?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+fn read_segment(path: &Path, gz: bool) -> Result<Vec<LedgerRecord>, HmcmError> {
+    let buf = segment_bytes(path, gz)?;
     let mut out = Vec::new();
     for line in buf.split(|b| *b == b'\n') {
         if line.is_empty() {
@@ -555,6 +635,29 @@ fn read_segment(path: &Path) -> Result<Vec<LedgerRecord>, HmcmError> {
         }
     }
     Ok(out)
+}
+
+/// Compress `src` (.jsonl) to `dst` (.jsonl.gz) with fsync on file and
+/// parent dir — archive writes get the same durability bar as ledger
+/// appends (spec §22.1: archived, never deleted).
+fn gzip_segment_to(src: &Path, dst: &Path) -> Result<(), HmcmError> {
+    let input = File::open(src)?;
+    let out = crate::fsync::create_durable_file(dst)
+        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive create: {e}")))?;
+    let mut enc = GzEncoder::new(out, Compression::default());
+    let mut reader = std::io::BufReader::new(input);
+    std::io::copy(&mut reader, &mut enc)
+        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive gzip: {e}")))?;
+    let out = enc
+        .finish()
+        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive gzip finish: {e}")))?;
+    crate::fsync::fullfsync_file(&out)
+        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive fsync: {e}")))?;
+    if let Some(dir) = dst.parent() {
+        crate::fsync::fullfsync_dir(dir)
+            .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive dir fsync: {e}")))?;
+    }
+    Ok(())
 }
 
 pub type LedgerHandle = std::sync::Arc<std::sync::Mutex<Ledger>>;

@@ -180,7 +180,7 @@ pub fn ledger_segments(dir: &Path) -> Result<Vec<PathBuf>, HmcmError> {
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let n = e.file_name().to_string_lossy().to_string();
-        if n.starts_with("ledger.") && n.ends_with(".jsonl") {
+        if n.starts_with("ledger.") && (n.ends_with(".jsonl") || n.ends_with(".jsonl.gz")) {
             out.push(e.path());
         }
     }

@@ -222,6 +222,107 @@ fn ledger_degraded_flag_recorded_when_fsync_degrades() {
     assert!(text.contains("\"crc32c\""));
 }
 
+// ---------- .jsonl.gz segments (2w9) ----------
+
+fn gzip_file(src: &Path, dst: &Path) {
+    let input = fs::File::open(src).unwrap();
+    let out = fs::File::create(dst).unwrap();
+    let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+    std::io::copy(&mut std::io::BufReader::new(input), &mut enc).unwrap();
+    enc.finish().unwrap();
+}
+
+#[test]
+fn ledger_read_range_includes_gz_segments() {
+    // 2w9: externally-compressed segments must stay readable — the old
+    // index-loop broke at the first missing .jsonl and returned EMPTY.
+    let d = tmpdir();
+    let ld = d.path().join("ledger");
+    let c = clock();
+    {
+        let mut l = Ledger::open(&ld).unwrap();
+        l.append(kinds::HEARTBEAT, payload(), &*c, false).unwrap();
+        l.append(kinds::HEARTBEAT, payload(), &*c, false).unwrap();
+    }
+    // compress segment 0 externally — reopen continues it as a
+    // same-index .jsonl (gz sorts before jsonl at shared index)
+    let seg0 = ld.join("ledger.0000.jsonl");
+    gzip_file(&seg0, &ld.join("ledger.0000.jsonl.gz"));
+    fs::remove_file(&seg0).unwrap();
+    {
+        let mut l = Ledger::open(&ld).unwrap();
+        l.append(kinds::CLEAN_OP, payload(), &*c, true).unwrap();
+    }
+    let l = Ledger::open(&ld).unwrap();
+    let recs = l
+        .read_range(0, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP])
+        .unwrap();
+    assert_eq!(recs.len(), 3, "gz + live segments both contribute");
+    assert_eq!(recs[0].kind, kinds::HEARTBEAT);
+    assert_eq!(recs[2].kind, kinds::CLEAN_OP);
+}
+
+#[test]
+fn ledger_open_resumes_seq_from_gz_only_dir() {
+    // 2w9: if EVERY segment is compressed, open must still resume the
+    // seq/hash chain and continue appending to a fresh .jsonl — never
+    // reset the audit chain.
+    let d = tmpdir();
+    let ld = d.path().join("ledger");
+    let c = clock();
+    let mut n = 0u64;
+    {
+        let mut l = Ledger::open(&ld).unwrap();
+        for _ in 0..5 {
+            l.append(kinds::HEARTBEAT, payload(), &*c, false).unwrap();
+            n += 1;
+        }
+    }
+    // drop flushes pending telemetry; close, compress the only segment
+    let seg0 = ld.join("ledger.0000.jsonl");
+    gzip_file(&seg0, &ld.join("ledger.0000.jsonl.gz"));
+    fs::remove_file(&seg0).unwrap();
+
+    let mut l2 = Ledger::open(&ld).unwrap();
+    // new live segment is a .jsonl at the same index, seq continues
+    let seq = l2.append(kinds::CLEAN_OP, payload(), &*c, true).unwrap();
+    assert_eq!(seq, n + 1, "seq resumes across the .gz boundary");
+    assert!(ld.join("ledger.0000.jsonl").exists(), "live .jsonl created");
+    assert!(ld.join("ledger.0000.jsonl.gz").exists(), ".gz preserved");
+
+    // both files readable, ordered gz-then-jsonl at shared index
+    let l3 = Ledger::open(&ld).unwrap();
+    let recs = l3
+        .read_range(0, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP])
+        .unwrap();
+    assert_eq!(recs.len(), 6);
+    assert_eq!(recs.last().unwrap().kind, kinds::CLEAN_OP);
+}
+
+#[test]
+fn ledger_open_prefers_jsonl_over_gz_at_same_index() {
+    // When a same-index .jsonl exists it is the live tail — open must
+    // append there, not restart from the .gz prefix.
+    let d = tmpdir();
+    let ld = d.path().join("ledger");
+    let c = clock();
+    {
+        let mut l = Ledger::open(&ld).unwrap();
+        l.append(kinds::HEARTBEAT, payload(), &*c, false).unwrap();
+        l.append(kinds::HEARTBEAT, payload(), &*c, false).unwrap();
+    }
+    let seg0 = ld.join("ledger.0000.jsonl");
+    // snapshot as .gz (simulating external compress-then-continue)
+    gzip_file(&seg0, &ld.join("ledger.0000.jsonl.gz"));
+    {
+        let mut l = Ledger::open(&ld).unwrap();
+        l.append(kinds::CLEAN_OP, payload(), &*c, true).unwrap();
+    }
+    let mut l2 = Ledger::open(&ld).unwrap();
+    let seq = l2.append(kinds::CLEAN_OP, payload(), &*c, true).unwrap();
+    assert_eq!(seq, 4, "seq continues from live .jsonl tail, not .gz");
+}
+
 #[test]
 fn journal_and_ledger_dirs_are_private() {
     let d = tmpdir();
