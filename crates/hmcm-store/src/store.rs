@@ -376,7 +376,20 @@ impl Store {
                             let r = db_gc(db.conn_mut());
                             let _ = reply.send(r);
                         }
-                        StoreCmd::Shutdown => break,
+                        StoreCmd::Shutdown => {
+                            // Best-effort WAL checkpoint before exit —
+                            // otherwise the next boot replays however
+                            // many un-checkpointed bytes accumulated
+                            // (58617→28129: 1.4GB WAL replay stalled
+                            // store_open for tens of minutes). May return
+                            // SQLITE_BUSY if the detached db-check reader
+                            // still holds the WAL — harmless, next boot
+                            // just pays the replay again.
+                            let _ = db.conn_mut().execute_batch(
+                                "PRAGMA wal_checkpoint(TRUNCATE);",
+                            );
+                            break;
+                        }
                     }
                     if ledger.degraded_writes > 0 {
                         *health_w.lock().unwrap() = LedgerHealth::Degraded;
