@@ -376,10 +376,29 @@ fn segment_last_ts(path: &Path) -> Result<(Option<u64>, i64), HmcmError> {
     Ok((last_seq.map(|s| s + 1), last_ts))
 }
 
+/// Bytes read from the tail when scanning for the last record. Ledger
+/// records are ~0.2-2KB; 1MiB covers thousands — the last valid record
+/// is effectively always inside the window. Falls back to a full scan
+/// if the tail yields no parseable record (u58: full scan of a 67MB+
+/// segment stalled boot under disk pressure).
+const TAIL_SCAN_BYTES: u64 = 1024 * 1024;
+
 fn scan_last_record(path: &Path) -> Result<(Option<u64>, Option<String>), HmcmError> {
     let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+    if size > TAIL_SCAN_BYTES {
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::End(-(TAIL_SCAN_BYTES as i64)))?;
+        f.read_to_end(&mut buf)?;
+        // Drop the first partial line — it may be a torn record.
+        if let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+            buf.drain(..=nl);
+        }
+    } else {
+        use std::io::Read;
+        f.read_to_end(&mut buf)?;
+    }
     let mut last_seq = None;
     let mut last_hash = None;
     for line in buf.split(|b| *b == b'\n') {
@@ -392,6 +411,26 @@ fn scan_last_record(path: &Path) -> Result<(Option<u64>, Option<String>), HmcmEr
             }
             if let Some(h) = v.get("_hash").and_then(|s| s.as_str()) {
                 last_hash = Some(h.to_string());
+            }
+        }
+    }
+    if last_seq.is_none() && last_hash.is_none() && size > TAIL_SCAN_BYTES {
+        // Tail window had no parseable record — fall back to full scan.
+        let mut f = File::open(path)?;
+        let mut buf = Vec::new();
+        use std::io::Read;
+        f.read_to_end(&mut buf)?;
+        for line in buf.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_slice::<Value>(line) {
+                if let Some(seq) = v.get("seq").and_then(|s| s.as_u64()) {
+                    last_seq = Some(seq);
+                }
+                if let Some(h) = v.get("_hash").and_then(|s| s.as_str()) {
+                    last_hash = Some(h.to_string());
+                }
             }
         }
     }

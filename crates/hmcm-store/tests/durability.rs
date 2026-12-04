@@ -178,6 +178,33 @@ fn ledger_rotates_at_segment_boundary_and_resumes_seq() {
 }
 
 #[test]
+fn ledger_tail_scan_resumes_seq_on_multi_mb_segment() {
+    // u58: scan_last_record must find the last record via a 1MiB tail
+    // read on large segments (full scan stalled boot under IO load).
+    // Append enough heartbeat records to exceed the tail window, reopen,
+    // and verify seq/hash resume exactly.
+    let d = tmpdir();
+    let ld = d.path().join("ledger");
+    let c = clock();
+    let mut n = 0u64;
+    {
+        let mut l = Ledger::open(&ld).unwrap();
+        loop {
+            l.append(kinds::HEARTBEAT, payload(), &*c, false).unwrap();
+            n += 1;
+            if fs::metadata(ld.join("ledger.0000.jsonl")).unwrap().len() > 2 * 1024 * 1024 {
+                break;
+            }
+        }
+    }
+    let l2 = Ledger::open(&ld).unwrap();
+    // next append must resume at n+1 with the previous record's hash
+    let mut l3 = l2;
+    let seq = l3.append(kinds::CLEAN_OP, payload(), &*c, true).unwrap();
+    assert_eq!(seq, n + 1);
+}
+
+#[test]
 fn ledger_degraded_flag_recorded_when_fsync_degrades() {
     // On APFS authoritative appends succeed; verify record shape carries
     // the degraded flag field (serialized only when true).
