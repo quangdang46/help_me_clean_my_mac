@@ -165,6 +165,10 @@ pub struct DaemonShared {
     /// persistently-over-threshold ledger can't refire VACUUM every
     /// monitor tick (58617 stall: >400MB active dir → VACUUM loop).
     pub last_ledger_maintenance_mono: u64,
+    /// Mono-ms of last periodic WAL checkpoint attempt (fyo) — bounds
+    /// the un-checkpointed tail so a crash can't leave a multi-GB WAL
+    /// for the next boot's store_open replay.
+    pub last_wal_checkpoint_mono: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -763,6 +767,7 @@ impl Daemon {
             tcc_folders_denied,
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
+            last_wal_checkpoint_mono: 0,
         }));
 
         // 10. Lease manager — persisted via StoreLeaseStore.
@@ -1016,6 +1021,9 @@ impl Daemon {
 
         // ---- monitor sample ---------------------------------------------
         self.monitor_tick(now_mono);
+
+        // ---- periodic idle WAL checkpoint (fyo) -------------------------
+        self.wal_checkpoint_tick(now_mono);
 
         // ---- build TickInput --------------------------------------------
         let (dirty_count, scan_paused, exec_paused, mode) = {
@@ -1308,6 +1316,63 @@ impl Daemon {
             .dispatch(Category::ModeChange, "hmcm: mode → fallback_safe", note);
     }
 
+    /// fyo: periodic idle WAL checkpoint. `wal_autocheckpoint` runs
+    /// PASSIVE on commit but never truncates, and a reader pin (db-check,
+    /// sweep_snapshot) can stall it indefinitely — a crash then pays the
+    /// full WAL replay at next boot (58617→28129: 1.4GB ≈ 3h in
+    /// store_open). Every WAL_CHECKPOINT_INTERVAL_MS, when no scan is in
+    /// flight and the WAL is between MIN and MAX bounds, run
+    /// `wal_checkpoint(TRUNCATE)` off the async worker. The MAX bound
+    /// caps the in-worker checkpoint cost — a giant WAL is left for the
+    /// shutdown checkpoint (ee19d7b) rather than becoming an ilj-class
+    /// store-worker stall.
+    fn wal_checkpoint_tick(&self, now_mono: u64) {
+        const INTERVAL_MS: u64 = 30 * 60 * 1000;
+        const MIN_WAL_BYTES: u64 = 8 << 20;
+        const MAX_WAL_BYTES: u64 = 256 << 20;
+        let due = {
+            let mut s = self.shared.lock().unwrap();
+            if s.scheduler.scan_in_flight
+                || now_mono.saturating_sub(s.last_wal_checkpoint_mono) < INTERVAL_MS
+            {
+                false
+            } else {
+                s.last_wal_checkpoint_mono = now_mono;
+                true
+            }
+        };
+        if !due {
+            return;
+        }
+        let mut wal = self.store.db_path().clone().into_os_string();
+        wal.push("-wal");
+        let wal_size = std::fs::metadata(std::path::PathBuf::from(wal))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if !(MIN_WAL_BYTES..=MAX_WAL_BYTES).contains(&wal_size) {
+            return;
+        }
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || match store.wal_checkpoint() {
+            Ok(r) => {
+                if r.busy {
+                    tracing::debug!(
+                        log_frames = r.log_frames,
+                        checkpointed = r.checkpointed_frames,
+                        "wal checkpoint: busy (reader pinned), retry next interval"
+                    );
+                } else {
+                    tracing::info!(
+                        log_frames = r.log_frames,
+                        checkpointed = r.checkpointed_frames,
+                        "wal checkpoint: truncated"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("wal checkpoint: {e}"),
+        });
+    }
+
     /// kx5 db_gc (§47): `TriggerDbGc` (>400MB) runs SQLite VACUUM +
     /// archives ledger segments older than the adaptive telemetry
     /// retention; `DegradeTelemetryRetention` (>512MB) first drops the
@@ -1492,7 +1557,7 @@ impl Daemon {
                             // Only record the fingerprint on success — a
                             // partial sweep_replace must not mark the row
                             // set as persisted.
-                            if store.sweep_replace(root, rows).is_ok() {
+                            if store.sweep_replace_streaming(root, rows).is_ok() {
                                 let _ = store.meta_set(&key, &fp);
                                 report["rows"] =
                                     json!(report["rows"].as_u64().unwrap_or(0) + n);

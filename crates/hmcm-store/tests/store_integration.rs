@@ -455,6 +455,27 @@ fn sweep_replace_crosses_chunk_boundary() {
 }
 
 #[test]
+fn sweep_replace_streaming_matches_replace() {
+    let d = tmpdir();
+    let c = clock();
+    let (store, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let root = Path::new("/root/stream");
+    // > SWEEP_INSERT_CHUNK forces multiple SweepInsertChunk cmds.
+    let rows: Vec<_> = (0..45_000u64)
+        .map(|i| sweep_row(root, 9, 5000 + i, &format!("/root/stream/f{i}")))
+        .collect();
+    store.sweep_replace_streaming(root, rows).unwrap();
+    let snap = store.sweep_snapshot(root).unwrap();
+    assert_eq!(snap.len(), 45_000);
+    // shrink via streaming too — delete+single chunk path
+    store
+        .sweep_replace_streaming(root, vec![sweep_row(root, 9, 5000, "/root/stream/f0")])
+        .unwrap();
+    assert_eq!(store.sweep_snapshot(root).unwrap().len(), 1);
+    store.shutdown();
+}
+
+#[test]
 fn lease_records_upsert_delete_load_expiring() {
     let d = tmpdir();
     let c = clock();
@@ -751,4 +772,62 @@ fn store_db_gc_and_ledger_stats_roundtrip() {
     let rep = store.ledger_archive(i64::MAX).unwrap();
     assert_eq!(rep.segments_archived, 0, "open segment never archives");
     store.shutdown();
+}
+
+#[test]
+fn wal_checkpoint_truncates_and_preserves_rows() {
+    let d = tmpdir();
+    let c = clock();
+    let (store, _) = Store::open(&d.path().to_path_buf(), c.clone()).unwrap();
+
+    // Grow the WAL with real writes — each upsert is its own txn through
+    // the store worker. ~3k rows is enough for a non-trivial WAL file.
+    for i in 0..3_000 {
+        store
+            .upsert_decision(DecisionRow {
+                ts: c.wall(),
+                cycle_id: 1,
+                candidate_id: format!("cand-{i}"),
+                tier: hmcm_core::Tier::Safe,
+                action: "observe".into(),
+                op_kind: None,
+                policy_version: "v1".into(),
+                mode: "observe".into(),
+                reason_codes: vec!["test".into()],
+            })
+            .unwrap();
+    }
+
+    let mut wal = store.db_path().clone().into_os_string();
+    wal.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal);
+    let wal_before = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(wal_before > 0, "expected a non-empty WAL after writes");
+
+    // The detached db-check reader may still hold a read mark right
+    // after open — retry briefly until the checkpoint wins the locks.
+    let mut report = None;
+    for _ in 0..20 {
+        let r = store.wal_checkpoint().unwrap();
+        if !r.busy {
+            report = Some(r);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    report.expect("wal_checkpoint stayed busy for 5s");
+    // log_frames may be 0 — wal_autocheckpoint(PASSIVE) can fold frames
+    // between writes; what matters is the TRUNCATE reset below.
+
+    let wal_after = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_after, 0, "TRUNCATE checkpoint must reset the WAL file");
+
+    // Rows survive: reopen through a fresh Db and count.
+    store.shutdown();
+    let (db, _) = Db::open(&store.db_path().to_path_buf()).unwrap();
+    let n: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 3_000);
 }

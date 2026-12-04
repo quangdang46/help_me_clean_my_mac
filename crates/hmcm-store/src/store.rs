@@ -50,6 +50,18 @@ pub enum StoreCmd {
         rows: Vec<SweepIndexRow>,
         reply: Sender<Result<(), HmcmError>>,
     },
+    /// Bulk-class sweep ops (ilj): streamed so the worker can interleave
+    /// normal-priority cmds between chunks. Order within the bulk class
+    /// is preserved; everything else jumps ahead.
+    SweepDeleteRoot {
+        root: PathBuf,
+        reply: Sender<Result<(), HmcmError>>,
+    },
+    SweepInsertChunk {
+        root: PathBuf,
+        rows: Vec<SweepIndexRow>,
+        reply: Sender<Result<(), HmcmError>>,
+    },
     /// §46 sweep index read: snapshot all rows for `root`.
     SweepSnapshot {
         root: PathBuf,
@@ -131,6 +143,12 @@ pub enum StoreCmd {
     DbGc {
         reply: Sender<Result<DbGcReport, HmcmError>>,
     },
+    /// Periodic idle WAL checkpoint (fyo) — TRUNCATE resets the WAL so a
+    /// later crash/SIGKILL can't leave a multi-GB file for the next
+    /// boot's store_open replay (58617→28129: 1.4GB, ~3h).
+    Checkpoint {
+        reply: Sender<Result<CheckpointReport, HmcmError>>,
+    },
     /// Graceful shutdown.
     Shutdown,
 }
@@ -142,6 +160,16 @@ pub struct DbGcReport {
     pub freelist_after: i64,
     /// page_size * (freelist_before - freelist_after) ≈ bytes reclaimed.
     pub bytes_reclaimed: i64,
+}
+
+/// Result of [`StoreCmd::Checkpoint`] — `PRAGMA wal_checkpoint(TRUNCATE)`
+/// row: (busy, log_frames, checkpointed_frames).
+pub struct CheckpointReport {
+    /// true ⇒ a reader pinned the WAL; frames checkpointed up to the
+    /// mark but the file was NOT truncated. Retry next interval.
+    pub busy: bool,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
 }
 
 /// Public handle — all mutations funnel through the worker thread.
@@ -238,7 +266,31 @@ impl Store {
                         .ok();
                 }
 
-                while let Ok(cmd) = rx.recv() {
+                'worker: loop {
+                    let first = match rx.recv() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                    // ilj: drain whatever is already queued, then run
+                    // normal-priority cmds before bulk sweep ops so a
+                    // multi-hundred-thousand-row sweep_replace can't
+                    // starve ledger/decision writes behind it. Order is
+                    // preserved within each class.
+                    let mut batch = vec![first];
+                    while let Ok(c) = rx.try_recv() {
+                        batch.push(c);
+                    }
+                    let (mut bulk, normal): (Vec<StoreCmd>, Vec<StoreCmd>) = batch
+                        .into_iter()
+                        .partition(|c| {
+                            matches!(
+                                c,
+                                StoreCmd::SweepReplace { .. }
+                                    | StoreCmd::SweepDeleteRoot { .. }
+                                    | StoreCmd::SweepInsertChunk { .. }
+                            )
+                        });
+                    for cmd in normal.into_iter().chain(bulk.drain(..)) {
                     match cmd {
                         StoreCmd::JournalAuthoritative {
                             kind,
@@ -280,6 +332,14 @@ impl Store {
                         }
                         StoreCmd::SweepReplace { root, rows, reply } => {
                             let r = sweep_replace(db.conn_mut(), &root, &rows);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::SweepDeleteRoot { root, reply } => {
+                            let r = sweep_delete(db.conn_mut(), &root);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::SweepInsertChunk { root, rows, reply } => {
+                            let r = sweep_insert_chunk(db.conn_mut(), &root, &rows);
                             let _ = reply.send(r);
                         }
                         StoreCmd::SweepSnapshot { root, reply } => {
@@ -376,6 +436,10 @@ impl Store {
                             let r = db_gc(db.conn_mut());
                             let _ = reply.send(r);
                         }
+                        StoreCmd::Checkpoint { reply } => {
+                            let r = wal_checkpoint(db.conn_mut());
+                            let _ = reply.send(r);
+                        }
                         StoreCmd::Shutdown => {
                             // Best-effort WAL checkpoint before exit —
                             // otherwise the next boot replays however
@@ -388,11 +452,12 @@ impl Store {
                             let _ = db.conn_mut().execute_batch(
                                 "PRAGMA wal_checkpoint(TRUNCATE);",
                             );
-                            break;
+                            break 'worker;
                         }
                     }
                     if ledger.degraded_writes > 0 {
                         *health_w.lock().unwrap() = LedgerHealth::Degraded;
+                    }
                     }
                 }
             })
@@ -501,6 +566,45 @@ impl Store {
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
         rx.recv()
             .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// ilj: streaming variant of [`Store::sweep_replace`] — sends the
+    /// delete plus per-chunk inserts as separate bulk-class commands so
+    /// the worker can interleave normal-priority cmds (ledger appends,
+    /// meta gets) between chunks instead of blocking on one giant op.
+    /// Partial-failure semantics match `sweep_replace`: on error the
+    /// root may be left partially populated; the next sweep rewrites it.
+    pub fn sweep_replace_streaming(
+        &self,
+        root: &std::path::Path,
+        rows: Vec<SweepIndexRow>,
+    ) -> Result<(), HmcmError> {
+        let send = |cmd: StoreCmd| -> Result<(), HmcmError> {
+            self.tx
+                .send(cmd)
+                .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))
+        };
+        // delete first (must complete before inserts)
+        {
+            let (tx, rx) = channel();
+            send(StoreCmd::SweepDeleteRoot {
+                root: root.to_path_buf(),
+                reply: tx,
+            })?;
+            rx.recv()
+                .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))??;
+        }
+        for chunk in rows.chunks(SWEEP_INSERT_CHUNK) {
+            let (tx, rx) = channel();
+            send(StoreCmd::SweepInsertChunk {
+                root: root.to_path_buf(),
+                rows: chunk.to_vec(),
+                reply: tx,
+            })?;
+            rx.recv()
+                .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))??;
+        }
+        Ok(())
     }
 
     /// §46: snapshot the sweep index for `root`.
@@ -704,6 +808,16 @@ impl Store {
             .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
+    /// Periodic idle WAL checkpoint (fyo) — see [`StoreCmd::Checkpoint`].
+    pub fn wal_checkpoint(&self) -> Result<CheckpointReport, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::Checkpoint { reply: tx })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
     /// Graceful shutdown — flush + join worker.
     pub fn shutdown(&self) {
         let _ = self.tx.send(StoreCmd::Shutdown);
@@ -751,18 +865,24 @@ fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(
 /// rewrite of ~/Projects' ~1.1M rows produced a ~360MB WAL spike).
 const SWEEP_INSERT_CHUNK: usize = 20_000;
 
-fn sweep_replace(
+fn sweep_delete(
+    conn: &mut rusqlite::Connection,
+    root: &std::path::Path,
+) -> Result<(), HmcmError> {
+    conn.execute(
+        "DELETE FROM sweep_index WHERE root=?1",
+        [root.to_string_lossy().as_ref()],
+    )?;
+    Ok(())
+}
+
+fn sweep_insert_chunk(
     conn: &mut rusqlite::Connection,
     root: &std::path::Path,
     rows: &[SweepIndexRow],
 ) -> Result<(), HmcmError> {
-    {
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM sweep_index WHERE root=?1",
-            [root.to_string_lossy().as_ref()],
-        )?;
-        tx.commit()?;
+    if rows.is_empty() {
+        return Ok(());
     }
     let root_s = root.to_string_lossy().into_owned();
     for chunk in rows.chunks(SWEEP_INSERT_CHUNK) {
@@ -791,6 +911,15 @@ fn sweep_replace(
         tx.commit()?;
     }
     Ok(())
+}
+
+fn sweep_replace(
+    conn: &mut rusqlite::Connection,
+    root: &std::path::Path,
+    rows: &[SweepIndexRow],
+) -> Result<(), HmcmError> {
+    sweep_delete(conn, root)?;
+    sweep_insert_chunk(conn, root, rows)
 }
 
 fn sweep_snapshot(
@@ -990,6 +1119,21 @@ fn review_verdicts_for_request(
 /// Minimum freelist bytes that justify a full VACUUM rewrite — below
 /// this the rewrite costs far more I/O than it reclaims.
 const DB_GC_VACUUM_MIN_BYTES: i64 = 64 * 1024 * 1024;
+
+/// fyo: TRUNCATE WAL checkpoint — folds committed frames into the db and
+/// resets the WAL file so crash recovery doesn't rescan it. Best-effort:
+/// returns `busy` when a reader pins the WAL (db-check, sweep_snapshot);
+/// the caller retries on its own cadence.
+fn wal_checkpoint(conn: &rusqlite::Connection) -> Result<CheckpointReport, HmcmError> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok(CheckpointReport {
+            busy: r.get::<_, i64>(0)? != 0,
+            log_frames: r.get(1)?,
+            checkpointed_frames: r.get(2)?,
+        })
+    })
+    .map_err(|e| HmcmError::Internal(format!("wal_checkpoint: {e}")))
+}
 
 /// kx5 db_gc: WAL checkpoint + freelist report + VACUUM on the
 /// REBUILDABLE index (spec §22.1 — hmcm.db is derived state, never
