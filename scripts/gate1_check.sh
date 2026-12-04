@@ -56,7 +56,7 @@ fi
 # --- ZERO mutations ----------------------------------------------------------
 # Observe mode must not move/delete files. Evidence: no quarantine payload
 # dirs, and no mutation-flavored ledger kinds.
-MUT_KINDS="$( { cat "$LEDGER_DIR"/*.jsonl 2>/dev/null; gzip -dc "$LEDGER_DIR"/*.jsonl.gz 2>/dev/null; } | python3 -c '
+MUT_KINDS="$( { cat "$LEDGER_DIR"/*.jsonl 2>/dev/null; gzip -dc "$LEDGER_DIR"/*.jsonl.gz "$LEDGER_DIR"/ledger.archive/*.jsonl.gz 2>/dev/null; } | python3 -c '
 import sys,json
 bad={"exec_result","quarantine_move","restore","delete","mutation"}
 kinds=set()
