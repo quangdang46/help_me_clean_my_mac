@@ -50,6 +50,7 @@
 //!   fail closed at dispatch until the exec↔quarantine adapter lands.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1427,8 +1428,35 @@ impl Daemon {
                             })
                             .collect();
                         let n = rows.len() as u64;
-                        let _ = store.sweep_replace(root, rows);
-                        report["rows"] = json!(report["rows"].as_u64().unwrap_or(0) + n);
+                        // umi: skip the DELETE+INSERT rewrite when the row
+                        // set is unchanged — sweep_index is derived state,
+                        // and a full rewrite costs ~300-500MB of WAL +
+                        // checkpoint writeback per root per sweep, enough
+                        // to trip macOS's 2GB/day dirty-bytes kill.
+                        let fp = sweep_rows_fingerprint(&rows);
+                        let key = format!("sweep_fp:{}", root.to_string_lossy());
+                        let unchanged = store
+                            .meta_get(&key)
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some(fp.as_str());
+                        if unchanged {
+                            report["skipped_unchanged"] =
+                                json!(report["skipped_unchanged"].as_u64().unwrap_or(0) + n);
+                        } else {
+                            // Only record the fingerprint on success — a
+                            // partial sweep_replace must not mark the row
+                            // set as persisted.
+                            if store.sweep_replace(root, rows).is_ok() {
+                                let _ = store.meta_set(&key, &fp);
+                                report["rows"] =
+                                    json!(report["rows"].as_u64().unwrap_or(0) + n);
+                            } else {
+                                report["errors"] =
+                                    json!(report["errors"].as_u64().unwrap_or(0) + 1);
+                            }
+                        }
                     }
                     Err(e) => {
                         report["errors"] = json!(report["errors"].as_u64().unwrap_or(0) + 1);
@@ -1596,6 +1624,31 @@ impl Daemon {
 // Scan cycle — the blocking half. Runs on spawn_blocking; touches shared
 // state only for short locked sections (cycle accept + result publish).
 // ---------------------------------------------------------------------------
+
+/// Order-independent fingerprint of a sweep_index row set (umi).
+/// Combines per-row hashes commutatively (sum + xor) plus the row count,
+/// so walk order doesn't matter. Stored in `meta` per root; an unchanged
+/// fingerprint lets reconcile sweeps skip the full DELETE+INSERT rewrite.
+fn sweep_rows_fingerprint(rows: &[hmcm_store::rows::SweepIndexRow]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    let mut sum = 0u64;
+    let mut xr = 0u64;
+    for r in rows {
+        let mut h = DefaultHasher::new();
+        r.dev.hash(&mut h);
+        r.ino.hash(&mut h);
+        r.file_id.hash(&mut h);
+        r.path.to_string_lossy().hash(&mut h);
+        r.kind.hash(&mut h);
+        r.size_bytes.hash(&mut h);
+        r.mtime_ns.hash(&mut h);
+        r.fs_flags.hash(&mut h);
+        let v = h.finish();
+        sum = sum.wrapping_add(v);
+        xr ^= v;
+    }
+    format!("{}:{:016x}:{:016x}", rows.len(), sum, xr)
+}
 
 fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     let collected_at = ctx.clock.wall();
@@ -3616,5 +3669,53 @@ impl DaemonDispatcher {
             .collect();
         lines.reverse();
         Ok(json!(lines))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hmcm_store::rows::SweepIndexRow;
+
+    fn row(dev: u64, ino: u64, path: &str, mtime: i64) -> SweepIndexRow {
+        SweepIndexRow {
+            root: PathBuf::from("/r"),
+            dev,
+            ino,
+            file_id: ino,
+            path: PathBuf::from(path),
+            kind: "File".into(),
+            size_bytes: 10,
+            mtime_ns: mtime,
+            nlink: 1,
+            fs_flags: 0,
+        }
+    }
+
+    #[test]
+    fn sweep_fingerprint_order_independent() {
+        let a = vec![row(1, 1, "/r/a", 1), row(1, 2, "/r/b", 2)];
+        let b = vec![row(1, 2, "/r/b", 2), row(1, 1, "/r/a", 1)];
+        assert_eq!(sweep_rows_fingerprint(&a), sweep_rows_fingerprint(&b));
+    }
+
+    #[test]
+    fn sweep_fingerprint_detects_changes() {
+        let base = vec![row(1, 1, "/r/a", 1), row(1, 2, "/r/b", 2)];
+        let fp = sweep_rows_fingerprint(&base);
+        // mtime change
+        let mut m = base.clone();
+        m[0].mtime_ns = 99;
+        assert_ne!(fp, sweep_rows_fingerprint(&m));
+        // path change
+        let mut p = base.clone();
+        p[0].path = PathBuf::from("/r/renamed");
+        assert_ne!(fp, sweep_rows_fingerprint(&p));
+        // row removed
+        assert_ne!(fp, sweep_rows_fingerprint(&base[..1]));
+        // row added
+        let mut add = base.clone();
+        add.push(row(1, 3, "/r/c", 3));
+        assert_ne!(fp, sweep_rows_fingerprint(&add));
     }
 }
