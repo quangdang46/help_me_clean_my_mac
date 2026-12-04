@@ -586,6 +586,10 @@ pub struct Daemon {
     started: std::time::Instant,
     /// Previous (mono_ms, cpu_ms) for monitor cpu_pct.
     cpu_prev: Mutex<Option<(u64, u64)>>,
+    /// gwv: shared TCC-denial cache — timed-out fs paths are skipped for
+    /// `ttl` across scan cycles and reconcile sweeps instead of re-paying
+    /// the 10s kernel pend + leaked helper thread per attempt.
+    deny_cache: Arc<hmcm_macos::timeout_fs::DenialCache>,
 }
 
 impl Daemon {
@@ -832,6 +836,9 @@ impl Daemon {
             instance,
             started: std::time::Instant::now(),
             cpu_prev: Mutex::new(None),
+            deny_cache: Arc::new(hmcm_macos::timeout_fs::DenialCache::new(
+                Duration::from_secs(3600),
+            )),
         });
 
         // 12. daemon_started ledger record (authoritative).
@@ -1332,9 +1339,10 @@ impl Daemon {
             // TimeoutFsOps: openat/getattrlist can block FOREVER on
             // TCC-protected dirs (launchd ctx) or dead mounts — bound
             // every read-only fs call so one bad path can't stall scan.
-            fs: Arc::new(hmcm_macos::timeout_fs::TimeoutFsOps::new(
+            fs: Arc::new(hmcm_macos::timeout_fs::TimeoutFsOps::with_denial_cache(
                 self.pal.fs.clone(),
                 Duration::from_secs(10),
+                self.deny_cache.clone(),
             )),
             vol: self.pal.vol.clone(),
             // TimeoutProcOps: proc_pidinfo/proc_pidfdinfo resolve vnode
@@ -1383,9 +1391,11 @@ impl Daemon {
                 self.clock.clone(),
             )
         };
-        let fs: Arc<dyn FsOps> = Arc::new(hmcm_macos::timeout_fs::TimeoutFsOps::new(
+        let deny_cache = self.deny_cache.clone();
+        let fs: Arc<dyn FsOps> = Arc::new(hmcm_macos::timeout_fs::TimeoutFsOps::with_denial_cache(
             self.pal.fs.clone(),
             Duration::from_secs(10),
+            deny_cache,
         ));
         let res = tokio::task::spawn_blocking(move || {
             let mut report = json!({"roots": roots.len(), "rows": 0, "errors": 0});

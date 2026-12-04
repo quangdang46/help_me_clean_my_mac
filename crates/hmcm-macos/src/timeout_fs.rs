@@ -26,13 +26,14 @@
 //! observed blocking primitive is `openat`; dirs that open successfully
 //! enumerate fine.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hmcm_core::error::HmcmError;
 use hmcm_core::traits::{
@@ -104,16 +105,106 @@ where
     }
 }
 
+/// Negative cache for paths whose fs op timed out (gwv). TCC-protected
+/// dirs pend forever under launchd; without a cache every scan cycle and
+/// every reconcile sweep re-pays the full per-dir timeout AND leaks a
+/// helper thread per attempt. Entries expire after `ttl` so a later TCC
+/// grant is picked up without a restart.
+pub struct DenialCache {
+    inner: Mutex<HashMap<PathBuf, Instant>>,
+    ttl: Duration,
+}
+
+impl DenialCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            ttl,
+        }
+    }
+
+    fn fresh(&self, path: &Path) -> bool {
+        let now = Instant::now();
+        match self.inner.lock() {
+            Ok(m) => m.get(path).map(|t| now.duration_since(*t) < self.ttl).unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    fn record(&self, path: &Path) {
+        if let Ok(mut m) = self.inner.lock() {
+            // Bound memory: a pathological tree could deny millions of
+            // paths; clear-all is fine — worst case is one re-probe wave.
+            if m.len() >= 8192 {
+                m.clear();
+            }
+            m.insert(path.to_path_buf(), Instant::now());
+        }
+    }
+}
+
+fn is_timeout(e: &HmcmError) -> bool {
+    matches!(e, HmcmError::Io(io) if io.kind() == io::ErrorKind::TimedOut)
+}
+
+fn timed_out_err() -> HmcmError {
+    HmcmError::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "hmcm fs op exceeded timeout (blocked kernel call?)",
+    ))
+}
+
 /// `FsOps` wrapper adding a per-call timeout to blocking-capable
 /// read-only operations. See module docs for scope.
 pub struct TimeoutFsOps {
     inner: Arc<dyn FsOps>,
     timeout: Duration,
+    deny: Option<Arc<DenialCache>>,
 }
 
 impl TimeoutFsOps {
     pub fn new(inner: Arc<dyn FsOps>, timeout: Duration) -> Self {
-        Self { inner, timeout }
+        Self {
+            inner,
+            timeout,
+            deny: None,
+        }
+    }
+
+    /// Enable the shared denial cache (gwv): timed-out paths are skipped
+    /// for `ttl` instead of re-pending the kernel call.
+    pub fn with_denial_cache(
+        inner: Arc<dyn FsOps>,
+        timeout: Duration,
+        deny: Arc<DenialCache>,
+    ) -> Self {
+        Self {
+            inner,
+            timeout,
+            deny: Some(deny),
+        }
+    }
+
+    /// Run `f` bounded; on timeout record `key` in the denial cache.
+    fn bounded_keyed<T, F>(&self, key: &Path, f: F) -> Result<T, HmcmError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, HmcmError> + Send + 'static,
+    {
+        if let Some(d) = &self.deny {
+            if d.fresh(key) {
+                return Err(timed_out_err());
+            }
+        }
+        match run_bounded(self.timeout, f) {
+            Err(e) if is_timeout(&e) => {
+                if let Some(d) = &self.deny {
+                    d.record(key);
+                }
+                Err(e)
+            }
+            r => r,
+        }
     }
 
     /// Dup `dir` for use on a helper thread. `None` ⇒ `None`.
@@ -132,7 +223,7 @@ impl FsOps for TimeoutFsOps {
     fn open_dir_pinned(&self, canon: &Path) -> Result<SharedFd, HmcmError> {
         let inner = self.inner.clone();
         let path = canon.to_path_buf();
-        run_bounded(self.timeout, move || inner.open_dir_pinned(&path))
+        self.bounded_keyed(canon, move || inner.open_dir_pinned(&path))
     }
 
     fn open_dir_at(&self, dir: &dyn Fd, name: &OsStr) -> Result<SharedFd, HmcmError> {
@@ -142,7 +233,8 @@ impl FsOps for TimeoutFsOps {
         };
         let inner = self.inner.clone();
         let name: OsString = name.to_os_string();
-        run_bounded(self.timeout, move || inner.open_dir_at(&dup, &name))
+        let key = dir.path().join(name.as_os_str());
+        self.bounded_keyed(&key, move || inner.open_dir_at(&dup, &name))
     }
 
     fn open_file_at(
@@ -153,8 +245,11 @@ impl FsOps for TimeoutFsOps {
     ) -> Result<SharedFd, HmcmError> {
         let dup = self.dup_opt(dir)?;
         let inner = self.inner.clone();
+        let key = dir
+            .map(|d| d.path().join(path))
+            .unwrap_or_else(|| path.to_path_buf());
         let path = path.to_path_buf();
-        run_bounded(self.timeout, move || {
+        self.bounded_keyed(&key, move || {
             inner.open_file_at(dup.as_ref().map(as_dyn_fd), &path, flags)
         })
     }
@@ -168,15 +263,19 @@ impl FsOps for TimeoutFsOps {
         let dup = self.dup_opt(dir)?;
         let inner = self.inner.clone();
         let name: OsString = name.to_os_string();
-        run_bounded(self.timeout, move || {
+        let key = dir
+            .map(|d| d.path().join(name.as_os_str()))
+            .unwrap_or_else(|| PathBuf::from(name.as_os_str()));
+        self.bounded_keyed(&key, move || {
             inner.stat_at(dup.as_ref().map(as_dyn_fd), &name)
         })
     }
 
     fn stat_path(&self, path: &Path) -> Result<Option<FsMeta>, HmcmError> {
         let inner = self.inner.clone();
+        let key = path.to_path_buf();
         let path = path.to_path_buf();
-        run_bounded(self.timeout, move || inner.stat_path(&path))
+        self.bounded_keyed(&key, move || inner.stat_path(&path))
     }
 
     fn unlink_at(&self, dir: &dyn Fd, name: &OsStr, flags: UnlinkFlags) -> Result<(), HmcmError> {
@@ -213,20 +312,23 @@ impl FsOps for TimeoutFsOps {
 
     fn canonicalize(&self, path: &Path) -> Result<PathBuf, HmcmError> {
         let inner = self.inner.clone();
+        let key = path.to_path_buf();
         let path = path.to_path_buf();
-        run_bounded(self.timeout, move || inner.canonicalize(&path))
+        self.bounded_keyed(&key, move || inner.canonicalize(&path))
     }
 
     fn statfs(&self, path: &Path) -> Result<StatFs, HmcmError> {
         let inner = self.inner.clone();
+        let key = path.to_path_buf();
         let path = path.to_path_buf();
-        run_bounded(self.timeout, move || inner.statfs(&path))
+        self.bounded_keyed(&key, move || inner.statfs(&path))
     }
 
     fn exists_lstat(&self, path: &Path) -> Result<bool, HmcmError> {
         let inner = self.inner.clone();
+        let key = path.to_path_buf();
         let path = path.to_path_buf();
-        run_bounded(self.timeout, move || inner.exists_lstat(&path))
+        self.bounded_keyed(&key, move || inner.exists_lstat(&path))
     }
 
     fn caps(&self) -> FsCaps {
@@ -241,7 +343,7 @@ impl FsOps for TimeoutFsOps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct DummyFd;
     impl Fd for DummyFd {
@@ -358,5 +460,132 @@ mod tests {
         });
         let t = TimeoutFsOps::new(fs, Duration::from_secs(5));
         t.open_dir_pinned(Path::new("/ok")).expect("should succeed");
+    }
+
+    /// Counts open_dir_pinned calls; blocks while `block` is set.
+    struct CountFs {
+        block: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl FsOps for CountFs {
+        fn open_dir_pinned(&self, _canon: &Path) -> Result<SharedFd, HmcmError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.block.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+            Ok(Arc::new(DummyFd))
+        }
+        fn open_dir_at(&self, _d: &dyn Fd, _n: &OsStr) -> Result<SharedFd, HmcmError> {
+            unimplemented!()
+        }
+        fn open_file_at(
+            &self,
+            _d: Option<&dyn Fd>,
+            _p: &Path,
+            _f: OpenFlags,
+        ) -> Result<SharedFd, HmcmError> {
+            unimplemented!()
+        }
+        fn bulk_entries(&self, _d: &dyn Fd, _m: usize) -> Result<Vec<BulkEntry>, HmcmError> {
+            unimplemented!()
+        }
+        fn stat_at(
+            &self,
+            _d: Option<&dyn Fd>,
+            _n: &OsStr,
+        ) -> Result<Option<FsMeta>, HmcmError> {
+            unimplemented!()
+        }
+        fn stat_path(&self, _p: &Path) -> Result<Option<FsMeta>, HmcmError> {
+            unimplemented!()
+        }
+        fn unlink_at(&self, _d: &dyn Fd, _n: &OsStr, _f: UnlinkFlags) -> Result<(), HmcmError> {
+            unimplemented!()
+        }
+        fn rename_atx(
+            &self,
+            _s: &dyn Fd,
+            _sn: &OsStr,
+            _d: &dyn Fd,
+            _dn: &OsStr,
+            _f: RenameFlags,
+        ) -> Result<(), HmcmError> {
+            unimplemented!()
+        }
+        fn fullfsync_file(&self, _f: &dyn Fd) -> Result<(), HmcmError> {
+            unimplemented!()
+        }
+        fn fullfsync_dir(&self, _d: &dyn Fd) -> Result<(), HmcmError> {
+            unimplemented!()
+        }
+        fn write_at(&self, _f: &dyn Fd, _b: &[u8]) -> Result<usize, HmcmError> {
+            unimplemented!()
+        }
+        fn read_at(&self, _f: &dyn Fd, _b: &mut [u8]) -> Result<usize, HmcmError> {
+            unimplemented!()
+        }
+        fn canonicalize(&self, p: &Path) -> Result<PathBuf, HmcmError> {
+            Ok(p.to_path_buf())
+        }
+        fn statfs(&self, _p: &Path) -> Result<StatFs, HmcmError> {
+            unimplemented!()
+        }
+        fn exists_lstat(&self, _p: &Path) -> Result<bool, HmcmError> {
+            unimplemented!()
+        }
+        fn caps(&self) -> FsCaps {
+            FsCaps::empty()
+        }
+        fn probe_caps(&self) -> Result<FsCaps, HmcmError> {
+            Ok(FsCaps::empty())
+        }
+    }
+
+    #[test]
+    fn denial_cache_skips_reprobe() {
+        let block = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fs: Arc<dyn FsOps> = Arc::new(CountFs {
+            block,
+            calls: calls.clone(),
+        });
+        let deny = Arc::new(DenialCache::new(Duration::from_secs(60)));
+        let t = TimeoutFsOps::with_denial_cache(fs, Duration::from_millis(50), deny);
+        let p = Path::new("/tcc-protected");
+        // First call pays the timeout and records the denial.
+        assert!(t.open_dir_pinned(p).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Second call must NOT reach the inner fs — instant TimedOut.
+        let start = std::time::Instant::now();
+        match t.open_dir_pinned(p) {
+            Err(HmcmError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+            Err(other) => panic!("expected cached TimedOut io error"),
+            Ok(_) => panic!("expected cached TimedOut, got Ok"),
+        }
+        assert!(start.elapsed() < Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "inner must not be re-probed");
+        // A different path is unaffected.
+        assert!(t.open_dir_pinned(Path::new("/other")).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn denial_cache_ttl_expires() {
+        let block = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fs: Arc<dyn FsOps> = Arc::new(CountFs {
+            block,
+            calls: calls.clone(),
+        });
+        let deny = Arc::new(DenialCache::new(Duration::from_millis(120)));
+        let t = TimeoutFsOps::with_denial_cache(fs, Duration::from_millis(30), deny);
+        let p = Path::new("/ttl-path");
+        assert!(t.open_dir_pinned(p).is_err());
+        assert!(t.open_dir_pinned(p).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(t.open_dir_pinned(p).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "expired entry must re-probe");
     }
 }
