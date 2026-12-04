@@ -206,12 +206,11 @@ pub fn bundle_to_json(bundle: &EvidenceBundle) -> serde_json::Result<Value> {
 /// Build the `candidate` ledger-record PAYLOAD (spec §22.3 kind="candidate";
 /// store wraps it in the {v,kind,seq,ts,mono_ms,prev_hash,crc32c} envelope).
 ///
-/// Required fields per §22.3: id, path, canonical, category, size,
-/// allocated, reclaimable_est, certainty, tier, confidence, basis, factors,
-/// vetoes, evidence_hash, fs_flags, dataless.
-///
-/// SI-11: the estimate field is emitted as `reclaimable_est` (already
-/// `_est`-suffixed) AND `estimate_note` is always present.
+/// record_v=2 (slim, user ruling 2026-12-04): the inline EvidenceBundle
+/// bulk (~1.9KB/record → ~13GB/day projected) is dropped. Kept: identity
+/// + verdict + audit-chain fields — everything re-derivable from
+/// sweep_index + fs, or already duplicated in the paired `decision`
+/// record / DecisionRow. Pre-slim segments carry no `record_v` (=v1).
 pub fn to_ledger_candidate(
     bundle: &EvidenceBundle,
     verdict: &Verdict,
@@ -219,30 +218,11 @@ pub fn to_ledger_candidate(
     evidence_hash: &str,
 ) -> Value {
     let mut m = Map::new();
+    m.insert("record_v".into(), Value::from(2));
     m.insert("id".into(), Value::String(candidate_id.to_string()));
     m.insert(
         "path".into(),
         Value::String(bundle.path.to_string_lossy().to_string()),
-    );
-    m.insert(
-        "canonical".into(),
-        Value::String(bundle.canonical.to_string_lossy().to_string()),
-    );
-    m.insert(
-        "category".into(),
-        Value::String(bundle.category.as_str().to_string()),
-    );
-    m.insert("size".into(), Value::from(bundle.size_bytes));
-    m.insert("allocated".into(), Value::from(bundle.allocated_bytes));
-    // ESTIMATE — `_est` suffix is the SI-11 label; never renamed to a
-    // measurement-looking key.
-    m.insert(
-        "reclaimable_est".into(),
-        Value::from(bundle.reclaimable_bytes_est),
-    );
-    m.insert(
-        "estimate_note".into(),
-        Value::String(ESTIMATE_NOTE.to_string()),
     );
     m.insert(
         "certainty".into(),
@@ -273,17 +253,8 @@ pub fn to_ledger_candidate(
         Value::String(evidence_hash.to_string()),
     );
     m.insert(
-        "fs_flags".into(),
-        Value::String(format!("{:#x}", bundle.fs_flags.bits())),
-    );
-    m.insert("dataless".into(), Value::Bool(bundle.dataless));
-    m.insert(
         "collected_at_ms".into(),
         Value::from(bundle.collected_at.as_millis()),
-    );
-    m.insert(
-        "coverage".into(),
-        serde_json::to_value(&bundle.coverage).unwrap_or(Value::Null),
     );
     if let Some(class) = bundle.adapter_class {
         m.insert(
@@ -470,14 +441,11 @@ mod tests {
         };
         let payload = to_ledger_candidate(&b, &v, "cand-1", "hash123");
         let obj = payload.as_object().unwrap();
+        // record_v=2 slim shape: identity + verdict + audit-chain fields
         for key in [
+            "record_v",
             "id",
             "path",
-            "canonical",
-            "category",
-            "size",
-            "allocated",
-            "reclaimable_est",
             "certainty",
             "tier",
             "confidence",
@@ -485,15 +453,26 @@ mod tests {
             "factors",
             "vetoes",
             "evidence_hash",
-            "fs_flags",
-            "dataless",
+            "collected_at_ms",
         ] {
             assert!(obj.contains_key(key), "missing ledger field {key}");
         }
-        // SI-11: estimate labeled — key has _est suffix AND note present
-        assert!(obj.contains_key("estimate_note"));
-        assert_eq!(obj["reclaimable_est"], serde_json::json!(750_000));
+        assert_eq!(obj["record_v"], serde_json::json!(2));
         assert_eq!(obj["tier"], "uncertain");
+        // EvidenceBundle bulk dropped (user ruling: re-derivable)
+        for key in [
+            "canonical",
+            "category",
+            "size",
+            "allocated",
+            "reclaimable_est",
+            "estimate_note",
+            "fs_flags",
+            "dataless",
+            "coverage",
+        ] {
+            assert!(!obj.contains_key(key), "slim record keeps {key}");
+        }
     }
 
     #[test]
