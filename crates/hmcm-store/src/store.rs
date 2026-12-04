@@ -974,6 +974,10 @@ fn review_verdicts_for_request(
     Ok(rows)
 }
 
+/// Minimum freelist bytes that justify a full VACUUM rewrite — below
+/// this the rewrite costs far more I/O than it reclaims.
+const DB_GC_VACUUM_MIN_BYTES: i64 = 64 * 1024 * 1024;
+
 /// kx5 db_gc: WAL checkpoint + freelist report + VACUUM on the
 /// REBUILDABLE index (spec §22.1 — hmcm.db is derived state, never
 /// authoritative). Returns reclaimed-bytes estimate.
@@ -986,8 +990,15 @@ fn db_gc(conn: &mut rusqlite::Connection) -> Result<DbGcReport, HmcmError> {
         .map_err(|e| HmcmError::Internal(format!("db_gc freelist: {e}")))?;
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .map_err(|e| HmcmError::Internal(format!("db_gc checkpoint: {e}")))?;
-    conn.execute_batch("VACUUM;")
-        .map_err(|e| HmcmError::Internal(format!("db_gc vacuum: {e}")))?;
+    // VACUUM rewrites the entire DB regardless of how much it would
+    // reclaim — on a multi-GB index that's tens of minutes inside the
+    // single store worker (58617 stall). Skip it when the freelist is
+    // too small to be worth the rewrite.
+    let freelist_bytes = page_size * freelist_before;
+    if freelist_bytes >= DB_GC_VACUUM_MIN_BYTES {
+        conn.execute_batch("VACUUM;")
+            .map_err(|e| HmcmError::Internal(format!("db_gc vacuum: {e}")))?;
+    }
     let freelist_after: i64 = conn
         .query_row("PRAGMA freelist_count", [], |r| r.get(0))
         .unwrap_or(0);

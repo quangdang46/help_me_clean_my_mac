@@ -103,6 +103,14 @@ use hmcm::scheduler::{
 // happens in spawn_blocking outside the lock).
 // ---------------------------------------------------------------------------
 
+/// Minimum mono-ms between ledger maintenance runs (TriggerDbGc /
+/// DegradeTelemetryRetention). The ledger dir legitimately exceeds the
+/// 400MB monitor threshold for hours during active scanning, and each run
+/// blocks the single store worker on wal_checkpoint+VACUUM — without a
+/// cooldown the monitor refires it every tick and starves the scheduler
+/// (live stall on 58617, bead ilj).
+const LEDGER_MAINTENANCE_COOLDOWN_MS: u64 = 60 * 60 * 1000;
+
 pub struct DaemonShared {
     pub scheduler: SchedulerState,
     pub cycles: CycleTracker,
@@ -153,6 +161,10 @@ pub struct DaemonShared {
     /// Adaptive telemetry retention for ledger archival (kx5):
     /// 30d default per spec §47, degraded to 7d when ledger >512MB.
     pub telemetry_retention_ms: i64,
+    /// Mono-ms of last ledger maintenance run — cooldown gate so a
+    /// persistently-over-threshold ledger can't refire VACUUM every
+    /// monitor tick (58617 stall: >400MB active dir → VACUUM loop).
+    pub last_ledger_maintenance_mono: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -750,6 +762,7 @@ impl Daemon {
             tcc_fda,
             tcc_folders_denied,
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
+            last_ledger_maintenance_mono: 0,
         }));
 
         // 10. Lease manager — persisted via StoreLeaseStore.
@@ -1220,11 +1233,32 @@ impl Daemon {
                         &format!("action={a:?} level={}", level.as_str()),
                     );
                 }
-                monitor::MonitorAction::TriggerDbGc => {
-                    self.run_ledger_maintenance(false);
-                }
-                monitor::MonitorAction::DegradeTelemetryRetention => {
-                    self.run_ledger_maintenance(true);
+                monitor::MonitorAction::TriggerDbGc
+                | monitor::MonitorAction::DegradeTelemetryRetention => {
+                    // Cooldown: ledger_bytes stays over threshold whenever
+                    // the active dir legitimately exceeds 400MB (slim
+                    // records still ~450MB/day at scan rates), and each run
+                    // blocks the single store worker on VACUUM — refiring
+                    // every tick starves the scheduler (ilj). Run at most
+                    // once per LEDGER_MAINTENANCE_COOLDOWN_MS.
+                    let (degrade, due) = {
+                        let mut s = self.shared.lock().unwrap();
+                        let degrade =
+                            matches!(a, monitor::MonitorAction::DegradeTelemetryRetention);
+                        // Never VACUUM while a scan owns the I/O budget —
+                        // the sweep/scan is the workload being protected.
+                        let busy = s.scheduler.scan_in_flight;
+                        let due = !busy
+                            && now_mono.saturating_sub(s.last_ledger_maintenance_mono)
+                                >= LEDGER_MAINTENANCE_COOLDOWN_MS;
+                        if due {
+                            s.last_ledger_maintenance_mono = now_mono;
+                        }
+                        (degrade, due)
+                    };
+                    if due {
+                        self.run_ledger_maintenance(degrade);
+                    }
                 }
                 monitor::MonitorAction::Warn
                 | monitor::MonitorAction::ThrottleScan
