@@ -1462,7 +1462,7 @@ impl Daemon {
                                     dev: id.dev,
                                     ino: id.ino,
                                     file_id: fp.link_id.unwrap_or(id.ino),
-                                    path: c.walk.canonical.clone(),
+                                    path: c.walk.canonical.to_path_buf(),
                                     kind: format!("{:?}", c.walk.kind),
                                     size_bytes: c.walk.size_bytes,
                                     mtime_ns: fp.mtime_ns,
@@ -1985,7 +1985,8 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 .iter()
                 .filter(|l| {
                     let lp = &l.path;
-                    cand.walk.canonical == *lp || cand.walk.canonical.starts_with(lp)
+                    cand.walk.canonical.as_ref() == lp.as_path()
+                        || cand.walk.canonical.starts_with(lp)
                 })
                 .map(|l| hmcm_core::LeaseRef {
                     owner: l.owner.clone(),

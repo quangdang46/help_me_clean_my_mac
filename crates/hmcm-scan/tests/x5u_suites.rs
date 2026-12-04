@@ -1184,7 +1184,7 @@ mod walk_model {
             let actual: BTreeMap<PathBuf, hmcm_core::types::EntryKind> = res
                 .candidates
                 .iter()
-                .map(|c| (c.walk.canonical.clone(), c.walk.kind))
+                .map(|c| (c.walk.canonical.to_path_buf(), c.walk.kind))
                 .collect();
 
             assert_eq!(

@@ -18,6 +18,7 @@
 //! — this module never reads the clock itself.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hmcm_core::clock::Timestamp;
 use hmcm_core::coverage::Coverage;
@@ -41,11 +42,12 @@ pub const ESTIMATE_NOTE: &str =
 /// and hands us plain data.
 #[derive(Clone, Debug)]
 pub struct CandidateWalk {
-    /// Display/original path as discovered.
-    pub path: PathBuf,
+    /// Display/original path as discovered. `Arc`-shared with
+    /// `canonical` when they resolve equal (sgv: one alloc per path).
+    pub path: Arc<Path>,
     /// Canonical path (realpath — resolves symlinks AND firmlinks).
     /// If empty, [`assemble_evidence`] falls back to `path`.
-    pub canonical: PathBuf,
+    pub canonical: Arc<Path>,
     pub kind: EntryKind,
     /// Aggregate/entry fs flags (walker may OR descendant flags for trees —
     /// see `descendant_audit` on Classification for the per-entry detail).
@@ -65,8 +67,9 @@ pub struct CandidateWalk {
     /// Structural signals observed during the walk (Cargo.toml,
     /// package.json, CACHEDIR.TAG, …) — classifier step-6 inputs.
     pub structural: StructuralSignals,
-    /// Volume identity — VolumeKey, NEVER st_dev (§21.2).
-    pub volume: VolumeKey,
+    /// Volume identity — VolumeKey, NEVER st_dev (§21.2). `Arc`-shared
+    /// across candidates on the same volume (sgv).
+    pub volume: Arc<VolumeKey>,
     /// Scan-time fingerprint for exec-time revalidation (SI-2).
     pub fingerprint: Option<PathFingerprint>,
 }
@@ -78,11 +81,17 @@ impl CandidateWalk {
         path: PathBuf,
         canonical: PathBuf,
         meta: &hmcm_core::types::FsMeta,
-        volume: VolumeKey,
+        volume: impl Into<Arc<VolumeKey>>,
     ) -> Self {
+        let canonical_arc: Arc<Path> = Arc::from(canonical.as_path());
+        let path_arc = if path == canonical {
+            canonical_arc.clone()
+        } else {
+            Arc::from(path.as_path())
+        };
         CandidateWalk {
-            path,
-            canonical: canonical.clone(),
+            path: path_arc,
+            canonical: canonical_arc,
             kind: meta.kind,
             fs_flags: meta.fs_flags,
             dataless: meta.dataless,
@@ -96,9 +105,9 @@ impl CandidateWalk {
             },
             file_count: 1,
             structural: StructuralSignals::default(),
-            volume,
+            volume: volume.into(),
             fingerprint: Some(PathFingerprint::from_meta(
-                canonical.clone(),
+                canonical,
                 meta,
                 Timestamp::default(),
             )),
@@ -167,7 +176,7 @@ pub fn assemble_evidence(inputs: EvidenceInputs) -> EvidenceBundle {
             .contains(hmcm_core::types::FsFlags::SF_DATALESS);
 
     EvidenceBundle {
-        path: walk.path,
+        path: walk.path.to_path_buf(),
         canonical,
         fingerprint: walk.fingerprint,
         category: classification.category.clone(),
@@ -182,7 +191,7 @@ pub fn assemble_evidence(inputs: EvidenceInputs) -> EvidenceBundle {
         leases,
         fs_flags: walk.fs_flags,
         dataless,
-        volume: walk.volume,
+        volume: walk.volume.as_ref().clone(),
         coverage,
         adapter_class: classification.adapter_class,
         collected_at,
@@ -295,8 +304,8 @@ mod tests {
 
     fn walk() -> CandidateWalk {
         CandidateWalk {
-            path: PathBuf::from("/proj/target"),
-            canonical: PathBuf::from("/private/proj/target"),
+            path: Arc::from(Path::new("/proj/target")),
+            canonical: Arc::from(Path::new("/private/proj/target")),
             kind: EntryKind::Dir,
             fs_flags: FsFlags::empty(),
             dataless: false,
@@ -310,12 +319,12 @@ mod tests {
                 has_cachedir_tag: true,
                 ..Default::default()
             },
-            volume: VolumeKey {
+            volume: Arc::new(VolumeKey {
                 fstypename: "apfs".into(),
                 mount_uuid: Some("vol-uuid".into()),
                 container_id: Some("ctr".into()),
                 mount_point_display: Some(PathBuf::from("/")),
-            },
+            }),
             fingerprint: None,
         }
     }
@@ -409,7 +418,7 @@ mod tests {
     #[test]
     fn canonical_falls_back_to_path_when_empty() {
         let mut inp = inputs();
-        inp.walk.canonical = PathBuf::new();
+        inp.walk.canonical = Arc::from(Path::new(""));
         let b = assemble_evidence(inp);
         assert_eq!(b.canonical, b.path);
     }

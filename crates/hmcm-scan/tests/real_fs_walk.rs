@@ -132,7 +132,7 @@ fn real_pal_walk_matches_naive_model() {
     let actual: BTreeMap<PathBuf, EntryKind> = res
         .candidates
         .iter()
-        .map(|c| (c.walk.path.clone(), c.walk.kind))
+        .map(|c| (c.walk.path.to_path_buf(), c.walk.kind))
         .collect();
 
     let actual_only: Vec<_> = actual.keys().filter(|k| !model.contains_key(*k)).collect();

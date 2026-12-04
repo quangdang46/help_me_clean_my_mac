@@ -71,7 +71,9 @@ pub struct WalkedCandidate {
     /// Names inside each ancestor directory, NEAREST FIRST, at most
     /// [`ANCESTOR_DEPTH`] levels (spec §30 "ancestors ≤3"). Entries beyond
     /// the walked root come from the bounded above-root enumeration.
-    pub ancestor_names: Vec<Arc<Vec<OsString>>>,
+    /// `Arc`-shared per parent chain — siblings have identical ancestor
+    /// context (sgv).
+    pub ancestor_names: Arc<Vec<Arc<Vec<OsString>>>>,
     /// Names of the candidate's direct children (dirs only; empty for
     /// files/symlinks/unenumerated dirs).
     pub child_names: Arc<Vec<OsString>>,
@@ -89,8 +91,8 @@ impl WalkedCandidate {
         audit: Option<AuditReport>,
     ) -> ClassifyInput {
         ClassifyInput {
-            path: self.walk.path.clone(),
-            canonical: self.walk.canonical.clone(),
+            path: self.walk.path.to_path_buf(),
+            canonical: self.walk.canonical.to_path_buf(),
             kind: self.walk.kind,
             is_dir: self.walk.kind == EntryKind::Dir,
             fs_flags: self.walk.fs_flags,
@@ -221,7 +223,7 @@ struct VolumeResolver<'a> {
     vol: Option<&'a dyn VolumeOps>,
     mounts: Option<Vec<MountInfo>>,
     mount_keys: HashMap<PathBuf, VolumeKey>,
-    dev_keys: HashMap<u64, VolumeKey>,
+    dev_keys: HashMap<u64, Arc<VolumeKey>>,
 }
 
 impl<'a> VolumeResolver<'a> {
@@ -235,11 +237,11 @@ impl<'a> VolumeResolver<'a> {
         }
     }
 
-    fn key_for(&mut self, dev: u64, canon: &Path) -> VolumeKey {
+    fn key_for(&mut self, dev: u64, canon: &Path) -> Arc<VolumeKey> {
         if let Some(k) = self.dev_keys.get(&dev) {
             return k.clone();
         }
-        let k = self.resolve(dev, canon);
+        let k = Arc::new(self.resolve(dev, canon));
         self.dev_keys.insert(dev, k.clone());
         k
     }
@@ -462,6 +464,11 @@ fn build_candidates(
     }
 
     let mut out = Vec::with_capacity(n);
+    // sgv: ancestor context is identical for all entries sharing a parent
+    // (the chain is determined by the parent link) — intern one Arc'd Vec
+    // per parent index instead of a fresh Vec per candidate. NONE
+    // (u32::MAX) keys the above-root chain shared by all root entries.
+    let mut ancestor_cache: HashMap<u32, Arc<Vec<Arc<Vec<OsString>>>>> = HashMap::new();
     for (i, e) in entries.into_iter().enumerate() {
         // sibling_names = names inside parent dir (includes self — the
         // classifier uses it as a membership set; documented).
@@ -476,24 +483,30 @@ fn build_candidates(
 
         // ancestor_names: names inside each ancestor dir, nearest first,
         // ≤ ANCESTOR_DEPTH. Walk parent chain; once above the root, consume
-        // the pre-collected above_root lists in order.
-        let mut ancestor_names: Vec<Arc<Vec<OsString>>> = Vec::with_capacity(ANCESTOR_DEPTH);
-        let mut anc = e.parent;
-        let mut above_idx = 0usize;
-        while ancestor_names.len() < ANCESTOR_DEPTH {
-            if anc != NONE {
-                ancestor_names.push(child_lists[anc as usize].clone());
-                anc = parents[anc as usize];
-            } else {
-                match above_root_names.get(above_idx) {
-                    Some(l) => {
-                        ancestor_names.push(l.clone());
-                        above_idx += 1;
+        // the pre-collected above_root lists in order. Interned per parent.
+        let ancestor_names = ancestor_cache
+            .entry(e.parent)
+            .or_insert_with(|| {
+                let mut v: Vec<Arc<Vec<OsString>>> = Vec::with_capacity(ANCESTOR_DEPTH);
+                let mut anc = e.parent;
+                let mut above_idx = 0usize;
+                while v.len() < ANCESTOR_DEPTH {
+                    if anc != NONE {
+                        v.push(child_lists[anc as usize].clone());
+                        anc = parents[anc as usize];
+                    } else {
+                        match above_root_names.get(above_idx) {
+                            Some(l) => {
+                                v.push(l.clone());
+                                above_idx += 1;
+                            }
+                            None => break,
+                        }
                     }
-                    None => break,
                 }
-            }
-        }
+                Arc::new(v)
+            })
+            .clone();
 
         let child_names = child_lists[i].clone();
 
@@ -535,11 +548,12 @@ fn build_candidates(
             None
         };
 
+        // sgv: walker never follows symlinks below the root, so discovered
+        // == canonical for every entry — share ONE Arc<Path> alloc.
+        let canon_arc: Arc<Path> = Arc::from(e.canon.as_path());
         let walk = CandidateWalk {
-            // Documented: walker never follows symlinks, so discovered ==
-            // canonical below the root; root itself was canonicalized.
-            path: e.canon.clone(),
-            canonical: e.canon.clone(),
+            path: canon_arc.clone(),
+            canonical: canon_arc,
             kind: e.kind,
             fs_flags: e.agg_flags,
             // Aggregated: ANY descendant dataless ⇒ candidate flagged
@@ -1089,7 +1103,7 @@ mod tests {
             scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
         let proj = find(&res.candidates, "proj");
         let input = proj.classify_input(Path::new("/Users/x"), "macos", None, None);
-        assert_eq!(input.canonical, proj.walk.canonical);
+        assert_eq!(input.canonical, proj.walk.canonical.to_path_buf());
         assert!(input.is_dir);
         assert!(input.sibling_names.iter().any(|n| n == "link"));
         assert!(!input.ancestor_names.is_empty());
