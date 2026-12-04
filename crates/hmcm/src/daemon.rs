@@ -590,12 +590,14 @@ pub struct Daemon {
 impl Daemon {
     /// Full startup sequence. Returns the process exit code.
     pub async fn run(data_root_override: Option<PathBuf>) -> i32 {
+        eprintln!("hmcm boot: stage=dirs");
         // 1. dirs + single-instance flock.
         let root = data_root_override.unwrap_or_else(crate::paths::data_root);
         if let Err(e) = crate::paths::ensure_private_dir(&root) {
             eprintln!("hmcm daemon: data root {e}");
             return 1;
         }
+        eprintln!("hmcm boot: stage=lock");
         let lock_path = root.join("daemon.lock");
         let instance = match crate::instance::InstanceLock::acquire(&lock_path) {
             Ok(l) => l,
@@ -604,6 +606,7 @@ impl Daemon {
                 return 1;
             }
         };
+        eprintln!("hmcm boot: stage=policy");
         let clock = hmcm_core::system_clock();
 
         // 2. Policy load-or-fallback (§27.1/SI-12) BEFORE store so config
@@ -623,6 +626,7 @@ impl Daemon {
 
         // 4. Store open — journal torn-tail + quick_check inside;
         //    records feed §12.4 reconciliation.
+        eprintln!("hmcm boot: stage=store_open");
         let (store, _records) = match hmcm_store::Store::open(&root, clock.clone()) {
             Ok(v) => v,
             Err(e) => {
@@ -630,6 +634,7 @@ impl Daemon {
                 return 1;
             }
         };
+        eprintln!("hmcm boot: stage=journal_reconcile");
 
         // 5. Journal recovery on boot (§12.4): classify unresolved
         //    intents against live fs state; report into daemon_started.
@@ -660,6 +665,7 @@ impl Daemon {
             hmcm_scan::adapters::builtin_adapters()
         };
 
+        eprintln!("hmcm boot: stage=adapters");
         let cfg = SchedulerConfig::from(&guardian);
         let forecasters = ForecasterPool::new(forecast_config(&guardian));
 
@@ -703,10 +709,12 @@ impl Daemon {
         exclude_roots.sort();
         exclude_roots.dedup();
 
+        eprintln!("hmcm boot: stage=roots n={}", admitted_roots.len());
         // 9. Boot-time quiet TCC probes on admitted roots (never prompts).
         //    Denied ⇒ fda=Some(false) + folders_denied; otherwise fda=None
         //    (untested — FDA can't be proven silently; see module GAPs).
         let (tcc_fda, tcc_folders_denied) = tcc_probe_roots(&admitted_roots);
+        eprintln!("hmcm boot: stage=tcc_probe_done");
 
         let shared = Arc::new(Mutex::new(DaemonShared {
             scheduler: SchedulerState::new(clock.mono_ms()),
@@ -867,10 +875,21 @@ impl Daemon {
         }
 
         // 13. FSEvents watches on admitted roots — callbacks ONLY mark
-        //     dirty roots (never scan directly, §25.1).
-        daemon.start_fsevents();
+        //     dirty roots (never scan directly, §25.1). Runs on a
+        //     dedicated thread: FSEventStreamCreate is a synchronous
+        //     CoreServices call that can block indefinitely on
+        //     TCC-protected roots under launchd (u58) — boot must
+        //     never wait on it. Streams land in `fsevents` whenever
+        //     each watch resolves; a permanently-pended watch just
+        //     leaves fsevents coverage degraded for that root.
+        {
+            let d = daemon.clone();
+            std::thread::spawn(move || d.start_fsevents());
+        }
+        eprintln!("hmcm boot: stage=fsevents_spawned");
 
         // 14. IPC socket + dispatcher.
+        eprintln!("hmcm boot: stage=bind");
         let listener = match ipc::bind_socket(&daemon.sock) {
             Ok(l) => l,
             Err(e) => {
@@ -926,6 +945,7 @@ impl Daemon {
             s.admitted_roots.clone()
         };
         for root in roots {
+            eprintln!("hmcm boot: fsevents_watch root={}", root.display());
             let shared = self.shared.clone();
             let cb: Box<dyn FnMut(FsEvent) + Send> = Box::new(move |ev: FsEvent| {
                 let dropped = ev.has_drop_flags();
