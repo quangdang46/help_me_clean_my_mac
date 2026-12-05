@@ -855,7 +855,7 @@ mod tests {
             let l = load_file(&p).expect("example must load");
             assert!(l.warnings.is_empty(), "warnings: {:?}", l.warnings);
             assert_eq!(l.config.mode(), Ok(Mode::Observe)); // example sets mode: observe
-            assert_eq!(l.config.roots.len(), 31);
+            assert_eq!(l.config.roots.len(), 39); // 31 dev/agent + 8 full-Mac coverage
         }
     }
 

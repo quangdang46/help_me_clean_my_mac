@@ -149,6 +149,10 @@ const BUILTIN_TOMLS: &[(&str, &str)] = &[
         include_str!("../../../adapters/ecosystems/rust.toml"),
     ),
     (
+        "builtin:ecosystems/systemlog.toml",
+        include_str!("../../../adapters/ecosystems/systemlog.toml"),
+    ),
+    (
         "builtin:ecosystems/xcode.toml",
         include_str!("../../../adapters/ecosystems/xcode.toml"),
     ),
@@ -1177,6 +1181,29 @@ action = "report_only"
         assert!(load_adapters(&[Path::new("/nonexistent/hmcm/adapters")]).is_err());
     }
 
+    // -- system junk: logs/diagnostics are report-only inventory ----------
+
+    #[test]
+    fn systemlog_rows_classify_report_only() {
+        let clf = s265_classifier();
+        let home = std::env::var("HOME").unwrap();
+        for p in [
+            format!("{home}/Library/Logs"),
+            format!("{home}/Library/Logs/DiagnosticReports"),
+            format!("{home}/Library/Diagnostics"),
+        ] {
+            let r = s265_classify(&clf, &p, true);
+            assert_eq!(r.outcome, ClassOutcome::ReportOnly, "{p}");
+            assert_eq!(r.step, ClassifyStep::Adapter, "{p}");
+            assert_eq!(r.adapter_class, Some(AdapterClass::ReportOnly), "{p}");
+            assert_eq!(r.action, Some(AdapterAction::ReportOnly), "{p}");
+            assert_ne!(r.suggested_tier(), Tier::Safe, "{p}");
+        }
+        // floor still wins inside agent dirs (step order preserved)
+        let r = s265_classify(&clf, &format!("{home}/.claude/projects/p/.env.local"), false);
+        assert_eq!(r.step, ClassifyStep::Floor);
+    }
+
     #[test]
     fn certainty_and_action_strictness_via_public_parsers() {
         assert_eq!(
@@ -1211,6 +1238,7 @@ action = "report_only"
 
     use crate::classify::{ClassOutcome, Classification, ClassifyInput, ClassifyStep};
     use hmcm_core::types::EntryKind;
+    use hmcm_core::verdict::Tier;
 
     fn s265_classifier() -> crate::classify::Classifier {
         builtin_adapters().into_classifier_input()

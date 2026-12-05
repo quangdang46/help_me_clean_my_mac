@@ -1,0 +1,31 @@
+# adapters/ecosystems/systemlog.toml
+# System junk inventory: user-level logs and crash/diagnostic reports.
+# REPORT_ONLY by design — inventoried and sized, never a delete action
+# (the OS owns rotation; deleting live logs loses diagnostics).
+#
+# Patterns anchor on the `Library/` tail component: a bare name like
+# "Logs" suffix-matches ANY logs dir (incl. agent-harness ones, whose
+# regenerable subpaths are Candidate in step 5 — adapter rules run in
+# step 3 and would preempt them). Deeper nesting falls through to the
+# sized-inventory step.
+
+id = "systemlog"
+kind = "ecosystem"
+platforms = ["macos"]
+
+[[artifact]]
+name = "Library/{Logs,Diagnostics}"
+under = ["{home}/Library"]
+class = "report_only"
+action = "report_only"
+category = "system.logs"
+note = "system junk: logs and crash reports inventoried only — OS owns rotation, never delete"
+
+# Crash-report store inside ~/Library/Logs.
+[[artifact]]
+name = "Logs/DiagnosticReports"
+under = ["{home}/Library"]
+class = "report_only"
+action = "report_only"
+category = "system.logs"
+note = "crash reports inventoried only — diagnostic evidence, never delete"

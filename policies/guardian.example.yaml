@@ -38,8 +38,16 @@ roots:
   - "~/Library/Caches"
   - "~/Library/Developer/Xcode/DerivedData"
   - "~/Library/Containers"
-  - "~/Library/Logs"
+  - "~/Library/Logs"             # system junk — report-only adapter (systemlog)
+  - "~/Library/Diagnostics"      # crash reports — report-only adapter (systemlog)
+  - "~/Library/Application Support" # apps group — sized inventory; unmatched → ReportOnly
   - "~/Downloads"                # REPORT_ONLY floor — inventory only
+  - "~/Documents"                # REPORT_ONLY floor — loader allows (plain user dir)
+  - "~/Desktop"                  # REPORT_ONLY floor — loader allows (plain user dir)
+  - "~/Pictures"                 # REPORT_ONLY floor — loader allows (plain user dir)
+  - "~/Movies"                   # REPORT_ONLY floor — loader allows (plain user dir)
+  - "~/Music"                    # REPORT_ONLY floor — loader allows (plain user dir)
+  - "~/.claude"                  # agent state inventory — floor protects secrets/transcripts
   - "~/Projects"
   - "{tmpdir}"                   # expands to $TMPDIR, /private/tmp, /var/tmp
   - "~/.cache"

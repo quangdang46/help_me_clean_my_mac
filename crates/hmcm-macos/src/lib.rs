@@ -20,6 +20,7 @@
 //! - notify.rs  : os_log + osascript best-effort notifications
 //! - launchd.rs : launchctl bootstrap/bootout/print/kickstart wrapper
 //! - lsof.rs    : lsof subprocess fallback/parser (same-uid, 10s timeout)
+//! - tmutil.rs  : read-only snapshot/backup inventory (listlocalsnapshots)
 
 pub mod attrs;
 pub mod bulk;
@@ -37,6 +38,7 @@ pub mod sys;
 pub mod tcc;
 pub mod timeout_fs;
 pub mod timeout_proc;
+pub mod tmutil;
 pub mod vol;
 
 pub use error::{MacOsError, Result};
