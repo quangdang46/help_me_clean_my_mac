@@ -227,12 +227,17 @@ two independent reviewer agents vote → quorum decides; disagreement or timeout
 
 - **Implemented:** the quorum engine (`hmcm-scan/src/review.rs` — Single = quorum 1,
   Dual = quorum 2, any reject blocks, expiry defaults to 30 minutes), verdict/request storage
-  (`review_requests` / `review_verdicts`), the `hmcm review` CLI, and decide-time gating so
-  review-gated classes require a Dual request instead of auto-planning.
-- **Not implemented yet:** autonomous transport. Nothing in the daemon yet dispatches evidence
-  to external agents (e.g. Claude/Codex CLIs) and collects verdicts back automatically;
-  today verdicts are recorded through the CLI/IPC. Wiring that dispatch — with redaction of
-  paths/metadata before anything leaves the machine — is Phase 4 work.
+  (`review_requests` / `review_verdicts`), the `hmcm review` CLI, decide-time gating so
+  review-gated classes require a Dual request instead of auto-planning, AND the autonomous
+  transport: the daemon redacts the evidence bundle, dispatches it to the two reviewer CLIs
+  (Claude Code + Codex) concurrently, binds each vote to a signed candidate/evidence hash,
+  and persists request + verdicts (`CliDispatcher`, beads 54y steps 1–2).
+- **Not finished yet:** the scheduler does not yet trigger reviews automatically when a scan
+  finds review-gated candidates (today you start one with `hmcm review request`), and the
+  review→plan lifecycle has known integration defects being fixed before any mutating mode
+  uses it (prompt/parser contract alignment, stable candidate identity across scans,
+  gate re-pass parity — see beads `w16`/`xir`). Reviewer daily budgets are partially enforced.
+  Treat dual review as implemented-but-not-yet-autonomous in the scan loop.
 - **Hard limit (unchanged):** reviewers are advisory. A dual approval can allow a Tier-2 item
   to proceed to quarantine; it can never promote `PROTECTED`/`UNKNOWN` to `SAFE`, override the
   compiled floor, or authorize a mutation in `observe` mode.

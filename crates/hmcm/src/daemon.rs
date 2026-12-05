@@ -72,8 +72,9 @@ use hmcm_core::{
     TccCoverage, Verdict,
 };
 use hmcm_exec::{
-    never_cancel, ExecEngine, ExecLimits, ExecRequest, ExecWorker, L4Hooks, NoQuarantine,
-    OpExecContext, SharedCancel, VolumeView,
+    never_cancel, never_fragment_hit, version_gate, ExecEngine, ExecLimits, ExecRequest,
+    ExecWorker, L4Hooks, NoQuarantine, OpExecContext, SharedCancel, ToolPruneHooks,
+    ToolPruneRegistry, ToolPruneRunner, VersionGate, VolumeView,
 };
 use hmcm_scan::adapters::AdapterSet;
 use hmcm_scan::classify::{self, AuditEntry, AuditReport, ClassOutcome, Classifier, Provenance};
@@ -860,17 +861,30 @@ impl Daemon {
             max_items_per_cycle: guardian.exec.max_items_per_cycle,
             volume_reserve_bytes: guardian.exec.volume_reserve_bytes,
         };
-        let hooks = Arc::new(DaemonL4Hooks {
-            shared: shared.clone(),
-            leases: leases.clone(),
-            vol: pal.vol.clone(),
-            proc: Arc::new(hmcm_macos::timeout_proc::TimeoutProcOps::new(
-                pal.proc.clone(),
-                Duration::from_secs(10),
-            )),
-            mounts_cache: Mutex::new(Vec::new()),
-            clock: clock.clone(),
-        });
+        let hooks: Arc<dyn L4Hooks> = Arc::new(ToolPruneHooks::new(
+            Arc::new(DaemonL4Hooks {
+                shared: shared.clone(),
+                leases: leases.clone(),
+                vol: pal.vol.clone(),
+                proc: Arc::new(hmcm_macos::timeout_proc::TimeoutProcOps::new(
+                    pal.proc.clone(),
+                    Duration::from_secs(10),
+                )),
+                mounts_cache: Mutex::new(Vec::new()),
+                clock: clock.clone(),
+            }),
+            ToolPruneRegistry::builtin(),
+            // Explicit home (launchd env may lack $HOME) so the scrubbed
+            // child PATH includes ~/.local/bin etc. (bead 806 follow-up:
+            // PruneToolCache ops must actually execute, fail-closed preflight).
+            ToolPruneRunner::new(
+                Duration::from_secs(600),
+                hmcm_exec::default_path_env(
+                    Some(&crate::paths::home_dir().to_string_lossy()),
+                ),
+            ),
+            pal.fs.clone(),
+        ));
         let engine = ExecEngine::new(
             pal.fs.clone(),
             store.clone(),
@@ -2267,7 +2281,30 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             // Plan item ONLY for safe_eligible candidates with a
             // constructible op (fingerprint required).
             if verdict.tier == hmcm_core::Tier::Safe && verdict.safe_eligible && !review_gate_failed {
-                if let Some(fp) = bundle_fp.clone() {
+                // Bead 806 (P0): a ToolPrune-classified candidate must
+                // NEVER become a generic DeleteTree — tool-native caches
+                // (pnpm store, npm cacache, bun cache) are only safe to
+                // prune through the tool itself. If no typed
+                // PruneToolCache op can be constructed, skip honestly.
+                let tool_prune = matches!(classification.action, Some(classify::AdapterAction::ToolPrune));
+                if tool_prune {
+                    match build_tool_prune_op(&classification) {
+                        Ok(op) => plan_items.push(PlanItem {
+                            candidate_id: cid.clone(),
+                            op,
+                            tier: verdict.tier,
+                            size_bytes: bundle_bytes,
+                            evidence_hash: evidence_hash.clone(),
+                            volume: Some(bundle.volume.clone()),
+                        }),
+                        Err((reason, detail)) => skipped.push(SkippedItem {
+                            candidate_id: cid.clone(),
+                            path: bundle_canon.clone(),
+                            reason,
+                            detail,
+                        }),
+                    }
+                } else if let Some(fp) = bundle_fp.clone() {
                     let op = CleanOp::DeleteTree {
                         path: bundle_canon.clone(),
                         fingerprint: fp,
@@ -2282,6 +2319,8 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                         tier: verdict.tier,
                         size_bytes: bundle_bytes,
                         evidence_hash: evidence_hash.clone(),
+                        // q90: scan-time volume identity from the bundle.
+                        volume: Some(bundle.volume.clone()),
                     });
                 } else {
                     skipped.push(SkippedItem {
@@ -2821,6 +2860,177 @@ fn last_headroom_bytes(shared: &Arc<Mutex<DaemonShared>>) -> u64 {
             })
         })
         .unwrap_or(0)
+}
+
+/// Bead 806 (P0): build a typed `PruneToolCache` op for a
+/// ToolPrune-classified candidate, or explain why not. NEVER falls
+/// back to DeleteTree — generic deletion of a tool-native cache
+/// (pnpm store, npm cacache, bun cache) destroys referenced packages.
+///
+/// Mapping source: `Classification` carries no tool/argv (the adapter
+/// loader drops `tool=`/`argv_template`), but `rule_id` is
+/// `"adapter:<adapter_id>/<artifact_name>"` — a precise key into the
+/// table below, which mirrors the builtin `[[tool_prune]]` argv
+/// templates. Every candidate argv is then re-validated against the
+/// exec registry's fixed table (same source the worker enforces:
+/// NEVER-list, never-fragments, version gate), so a stale row here
+/// fails closed to a skip instead of reaching exec.
+fn build_tool_prune_op(
+    c: &classify::Classification,
+) -> Result<CleanOp, (hmcm_core::SkipReason, String)> {
+    use hmcm_core::ToolKind;
+    // (rule_id, ToolKind, argv) — argv[0] is the tool binary name.
+    const TOOL_PRUNE_MAP: &[(&str, ToolKind, &[&str])] = &[
+        ("adapter:node/.npm/_cacache", ToolKind::Npm, &["npm", "cache", "clean", "--force"]),
+        ("adapter:node/.pnpm-store", ToolKind::Pnpm, &["pnpm", "store", "prune"]),
+        ("adapter:node/.yarn/cache", ToolKind::YarnV1, &["yarn", "cache", "clean"]),
+        ("adapter:node/.bun/install/cache", ToolKind::Bun, &["bun", "pm", "cache", "prune"]),
+        ("adapter:brew/Homebrew", ToolKind::Brew, &["brew", "cleanup", "--prune=all"]),
+        ("adapter:go/pkg/mod/cache", ToolKind::Go, &["go", "clean", "-cache", "-testcache"]),
+        ("adapter:python/pip", ToolKind::Pip, &["pip", "cache", "purge"]),
+        ("adapter:python/uv", ToolKind::Uv, &["uv", "cache", "prune"]),
+        ("adapter:php/composer", ToolKind::Composer, &["composer", "clear-cache", "--gc"]),
+        ("adapter:android/caches", ToolKind::GradleCache, &["gradle", "--stop"]),
+        ("adapter:xcode/CoreSimulator/Caches", ToolKind::XcodeSimCache, &["xcrun", "simctl", "delete", "unavailable"]),
+        ("adapter:playwright/ms-playwright", ToolKind::Playwright, &["playwright", "uninstall"]),
+    ];
+    let rule_id = c.rule_id.as_deref().unwrap_or("");
+    let Some(&(_, kind, argv_ref)) = TOOL_PRUNE_MAP.iter().find(|(r, _, _)| *r == rule_id) else {
+        return Err((
+            hmcm_core::SkipReason::ToolNeverAllowed,
+            format!(
+                "tool_prune candidate has no typed prune mapping for rule '{rule_id}' — \
+                 generic delete refused (bead 806)"
+            ),
+        ));
+    };
+    let argv: Vec<String> = argv_ref.iter().map(|s| s.to_string()).collect();
+    if hmcm_core::is_never_tool_name(&argv[0]) {
+        return Err((
+            hmcm_core::SkipReason::ToolNeverAllowed,
+            format!("tool '{}' is on the NEVER-list", argv[0]),
+        ));
+    }
+    // Fixed-table validation against the SAME registry exec enforces.
+    // ponytail: builtin registry per ToolPrune candidate (a handful per
+    // cycle) instead of threading the daemon's AdapterSet here; swap to
+    // a shared registry if user adapters ever need custom prune tables.
+    let registry = ToolPruneRegistry::builtin();
+    let candidates = registry.resolve_candidates(kind, &argv).map_err(|e| {
+        (
+            hmcm_core::SkipReason::ToolNeverAllowed,
+            format!("prune argv for rule '{rule_id}' rejected by fixed table: {e}"),
+        )
+    })?;
+    if candidates.is_empty() {
+        return Err((
+            hmcm_core::SkipReason::ToolNeverAllowed,
+            format!("prune argv for rule '{rule_id}' matches no fixed-table command"),
+        ));
+    }
+    if let Some(frag) = never_fragment_hit(&argv, &candidates[0].never) {
+        return Err((
+            hmcm_core::SkipReason::ToolNeverAllowed,
+            format!("prune argv contains never-fragment '{frag}'"),
+        ));
+    }
+    // Version gate at plan time: exec treats an unknown version as
+    // REPORT_ONLY (never runs), so detect `<tool> --version` now and
+    // skip honestly when undetectable or out of the adapter's range.
+    let version = detect_tool_version(&argv[0]).unwrap_or_default();
+    let executes = candidates.iter().any(|cand| {
+        version_gate(&version, cand.min_version.as_deref(), cand.max_version.as_deref())
+            == VersionGate::Execute
+    });
+    if !executes {
+        return Err((
+            hmcm_core::SkipReason::ToolVersionUnknown,
+            format!(
+                "tool '{}' version '{version}' unknown or outside adapter range for rule '{rule_id}'",
+                argv[0]
+            ),
+        ));
+    }
+    Ok(CleanOp::PruneToolCache {
+        tool: kind,
+        argv,
+        cwd: None,
+        tool_version_detected: version,
+    })
+}
+
+/// Best-effort `<tool> --version` probe (stdout+stderr first line,
+/// 5s cap). None ⇒ caller skips the prune — never guesses a version.
+fn detect_tool_version(tool: &str) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(tool);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let text = if out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    } else {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    text.lines().next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+}
+
+/// q90 dispatch fallback: resolve a live `VolumeKey` for a legacy
+/// plan item (no scan-time volume) via the longest mount prefix of
+/// the op path. None + warn on any failure — never fabricates a uuid.
+fn resolve_dispatch_volume(
+    vol: &dyn VolumeOps,
+    path: Option<&Path>,
+) -> Option<hmcm_core::VolumeKey> {
+    let probe = path.unwrap_or(Path::new("/"));
+    let mounts = match vol.mounts() {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!("dispatch volume resolve: mounts failed: {e}");
+            return None;
+        }
+    };
+    let canon = probe.canonicalize().unwrap_or_else(|_| probe.to_path_buf());
+    let mount = mounts
+        .iter()
+        .filter(|m| canon.starts_with(&m.path))
+        .max_by_key(|m| m.path.components().count());
+    let Some(mount) = mount else {
+        tracing::warn!("dispatch volume resolve: no mount for {}", probe.display());
+        return None;
+    };
+    match vol.volume_attrs(&mount.path) {
+        Ok(attrs) => Some(hmcm_core::VolumeKey {
+            fstypename: if attrs.fstypename.is_empty() {
+                mount.fstype.clone()
+            } else {
+                attrs.fstypename.clone()
+            },
+            mount_uuid: attrs.uuid.clone(),
+            container_id: attrs.container_id.clone(),
+            mount_point_display: Some(mount.path.clone()),
+        }),
+        Err(e) => {
+            tracing::warn!("dispatch volume resolve: attrs for {} failed: {e}", mount.path.display());
+            None
+        }
+    }
 }
 
 fn class_assessment(c: &classify::Classification) -> ClassAssessment {
@@ -3395,6 +3605,15 @@ impl DaemonDispatcher {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             };
+            // q90: the scan-time volume key on the item is the expected
+            // identity; legacy plans without one resolve live at
+            // dispatch (volume_attrs on the op's mount) so revalidation
+            // still compares against a real key. Failure ⇒ None + warn
+            // (exec fails closed on mismatch until the parent's
+            // revalidate fix lands).
+            let expected_volume = item.volume.clone().or_else(|| {
+                resolve_dispatch_volume(self.daemon.pal.vol.as_ref(), item.op.primary_path())
+            });
             let ctx = OpExecContext {
                 cycle_id: 0, // GAP: plan doesn't carry cycle_id
                 candidate_id: item.candidate_id.clone(),
@@ -3402,7 +3621,7 @@ impl DaemonDispatcher {
                 policy_version: plan.policy_version.clone(),
                 mode,
                 admitted_roots: admitted_roots.clone(),
-                expected_volume: None, // GAP: volume not on PlanItem
+                expected_volume,
                 est_bytes: item.size_bytes,
                 artifact_class,
                 skip_class: None,
@@ -4625,6 +4844,87 @@ mod tests {
         let (bind3, _, _, _) =
             recompute_binding(&b, &v_single, "cand-1", "pol-v1", &cfg).unwrap();
         assert_ne!(bind1, bind3, "review level is part of the binding");
+    }
+
+    // ---- bead 806: ToolPrune candidates never become DeleteTree --------
+
+    fn tool_prune_classification(rule_id: &str) -> classify::Classification {
+        classify::Classification {
+            outcome: ClassOutcome::Candidate,
+            step: classify::ClassifyStep::Adapter,
+            category: hmcm_core::ArtifactCategory::new("node"),
+            adapter_class: Some(hmcm_core::AdapterClass::Regenerable),
+            certainty: Certainty::Definite,
+            deterministic: true,
+            action: Some(classify::AdapterAction::ToolPrune),
+            v1_uncertain_only: false,
+            tree_audit_required: false,
+            min_idle_days: None,
+            active_process_names: vec![],
+            factors: vec![],
+            vetoes: vec![],
+            rule_id: Some(rule_id.into()),
+            audit_status: None,
+            basis: "test".into(),
+            allocated_bytes: 0,
+        }
+    }
+
+    // PATH is process-global: the two tests that mutate it must not
+    // interleave (libtest runs them in parallel by default).
+    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn tool_prune_pnpm_yields_prune_op_never_delete_tree() {
+        let _guard = PATH_LOCK.lock().unwrap();
+        // Stub `pnpm` on PATH so plan-time version detection succeeds
+        // without depending on a real installation.
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("pnpm");
+        std::fs::write(&stub, "#!/bin/sh\necho 9.0.0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{}", dir.path().display(), old_path));
+
+        let op = build_tool_prune_op(&tool_prune_classification("adapter:node/.pnpm-store"))
+            .expect("pnpm tool_prune must construct a typed op");
+        std::env::set_var("PATH", &old_path);
+
+        match &op {
+            CleanOp::PruneToolCache { tool, argv, tool_version_detected, .. } => {
+                assert_eq!(*tool, hmcm_core::ToolKind::Pnpm);
+                assert_eq!(argv, &vec!["pnpm".to_string(), "store".to_string(), "prune".to_string()]);
+                assert_eq!(tool_version_detected, "9.0.0");
+            }
+            other => panic!("expected PruneToolCache, got {}", other.kind_name()),
+        }
+        assert_ne!(op.kind_name(), "delete_tree");
+    }
+
+    #[test]
+    fn tool_prune_unknown_rule_yields_skip_not_delete_tree() {
+        let (reason, detail) =
+            build_tool_prune_op(&tool_prune_classification("adapter:bogus/unknown")).unwrap_err();
+        assert_eq!(reason, hmcm_core::SkipReason::ToolNeverAllowed);
+        assert!(detail.contains("adapter:bogus/unknown"), "{detail}");
+    }
+
+    #[test]
+    fn tool_prune_missing_binary_yields_skip_not_delete_tree() {
+        let _guard = PATH_LOCK.lock().unwrap();
+        // A mapped rule whose binary cannot be version-probed must skip
+        // (ToolVersionUnknown), never fall back to generic deletion.
+        // Empty PATH ⇒ no `pnpm` resolves, regardless of the host.
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", "");
+        let err = build_tool_prune_op(&tool_prune_classification("adapter:node/.pnpm-store"))
+            .unwrap_err();
+        std::env::set_var("PATH", &old_path);
+        assert_eq!(err.0, hmcm_core::SkipReason::ToolVersionUnknown);
     }
 
     #[test]

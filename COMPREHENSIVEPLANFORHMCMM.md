@@ -2327,6 +2327,16 @@ install.sh                     # curl installer (arm64/x86_64)
 
 Dependency rule: `core ← store ← {scan, exec} ← macos(traits) ← hmcm(bin)`. `exec`→`scan` types OK; `scan` never→`exec`. Only `hmcm-macos` has `unsafe`. `hmcm-testkit` never in release deps.
 
+> **Errata (2026-12-05, bead `csr`):** the shipped workspace has 8 crates, not 5:
+> `hmcm-quarantine` exists as its own crate (quarantine transactions/restore/purge,
+> extracted from the planned `hmcm-exec/quarantine.rs`), and `hmcm-probe` is a standalone
+> probe binary crate with its own `[workspace]` table, intentionally outside the main
+> workspace (see root `Cargo.toml` comment). `hmcm-core` currently depends on `rusqlite`
+> for its error type — known boundary debt, tracked for extraction to `hmcm-store`.
+> Two `unsafe` boundary violations are also tracked: `libc::kill` in `hmcm-scan/review.rs`
+> and the `malloc_zone_pressure_relief` extern in `hmcm-scan/walker.rs` should move behind
+> `hmcm-macos`/PAL traits. The 5-crate list above remains the target shape, not reality.
+
 ## 30. Adapter TOML schema (v2)
 
 ```toml

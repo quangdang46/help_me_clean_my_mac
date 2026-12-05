@@ -50,6 +50,12 @@ pub struct PlanItem {
     pub tier: crate::verdict::Tier,
     pub size_bytes: u64,
     pub evidence_hash: String,
+    /// Scan-time volume identity (bead q90) — the exec revalidation
+    /// fails closed when it no longer matches. None only for plans
+    /// built before this field existed (serde default) or when no
+    /// volume identity was available at plan time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<crate::volume::VolumeKey>,
 }
 
 /// Item excluded from a plan, with the deterministic reason.
