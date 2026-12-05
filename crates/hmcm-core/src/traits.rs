@@ -126,6 +126,11 @@ pub struct VolumeAttrs {
     pub fstypename: String,
     /// APFS container id/reference when known
     pub container_id: Option<String>,
+    /// Mount is read-only (MNT_RDONLY from mount flags / statfs).
+    /// Bead q90: L4 volume checks need the real flag, never an
+    /// optimistic assumption. Defaults false for old payloads.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 // ---------------------------------------------------------------------------

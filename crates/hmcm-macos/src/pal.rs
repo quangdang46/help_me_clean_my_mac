@@ -1150,6 +1150,20 @@ impl VolumeOps for MacOsPal {
             reserved_size: set.vol_reserved_size,
             capabilities: fscaps_from_volcaps(set.vol_capabilities.as_ref()),
             fstypename: cstr_bytes(set.vol_fstypename.as_deref()).unwrap_or_default(),
+            // Bead q90: real read-only flag — ATTR_VOL_MOUNTFLAGS when
+            // vended, else the statfs flags of this mount from the
+            // mount table.
+            read_only: match set.vol_mountflags {
+                Some(f) => f & (libc::MNT_RDONLY as u32) != 0,
+                None => crate::vol::list_mounts()
+                    .ok()
+                    .and_then(|ms| {
+                        ms.iter()
+                            .find(|m| m.mount_point == mount)
+                            .map(|m| m.read_only())
+                    })
+                    .unwrap_or(false),
+            },
             // GAP: no getattrlist/statfs API exposes the APFS container
             // UUID (see vol.rs module docs); container pooling uses the
             // shared (total,free) statfs triple instead.

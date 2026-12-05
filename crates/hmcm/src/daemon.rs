@@ -311,10 +311,8 @@ impl L4Hooks for DaemonL4Hooks {
         };
         Ok(VolumeView {
             key,
-            // GAP: MountInfo/VolumeAttrs carry no read-only flag; statfs
-            // flags aren't reachable via VolumeOps. Optimistic false —
-            // the fs layer still fails closed on a genuinely RO volume.
-            read_only: false,
+            // Bead q90: real MNT_RDONLY from the volume attrs.
+            read_only: attrs.read_only,
             caps: attrs.capabilities,
         })
     }
