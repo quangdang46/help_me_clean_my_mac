@@ -54,7 +54,7 @@ Roots come from your policy file (`policies/guardian.example.yaml` is the annota
 - **Temp directories** — `$TMPDIR`, `/private/tmp`, `/var/tmp`.
 - **Containers tooling state** — Docker's home directory, as a report-only class.
 
-**Report-only areas** (measured and reported, never candidates for mutation): Downloads (a compiled floor root — see below), Docker state, simulator runtimes, APFS snapshots, and generic sized consumers that match no recognized class. Documents, Desktop, and Pictures are likewise floor-protected user directories.
+**Report-only areas** (measured and reported, never candidates for mutation): Downloads (a compiled floor root — see below), Docker state, simulator runtimes, and generic sized consumers that match no recognized class. Documents, Desktop, and Pictures are likewise floor-protected user directories. APFS snapshots and external volumes are **not yet measured at all** — no probe or `/Volumes` root exists yet (roadmap, not shipped behavior).
 
 **Never touched — the compiled floor.** A set of Rust constants, matched on the canonical path before any scoring, that no YAML config, adapter, or AI review can weaken. It protects, among other things: Git internals (`.git`), secrets and keys (`.env*`, `*.pem`, `*.key`, SSH/GPG/AWS credential stores, Keychains), databases (`*.db`, `*.sqlite*`, WAL/SHM sidecars), agent memory and transcripts, the quarantine directory itself, and system roots (`/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/private/var/db`). User files in Documents, Desktop, Downloads, Pictures, Movies, Music, Mail, Messages, and Safari are floor report-only roots.
 
@@ -247,7 +247,7 @@ two independent reviewer agents vote → quorum decides; disagreement or timeout
 - **macOS only**, Rust 1.85+. No supported release/installer beyond building from source and `./install.sh`.
 - **Default mode is `observe`: no mutation.** Cleanup requires explicit opt-in (`canary` with configured roots, later `enforce`).
 - **Incomplete coverage lowers safety.** Process inspection is limited by macOS permissions (TCC); a fresh install has no historical inactivity data, so nothing is treated as idle until coverage is continuous. Filesystem-event gaps demote candidates rather than letting them through.
-- **Report-only in v1 scope:** Downloads/Documents/Desktop/Pictures and other user dirs, Docker volumes, Xcode archives and simulator runtimes, APFS snapshots, device backups, network volumes, and external drives (observe/report first).
+- **Report-only in v1 scope:** Downloads/Documents/Desktop/Pictures and other user dirs, Docker volumes, Xcode archives and simulator runtimes. **Not yet instrumented:** APFS snapshots, device backups, network volumes, and external drives — planned as observe/report first, but no measuring code exists today.
 - **Worktrees are inventory-only.** No generic move/delete; Git-aware quarantine/removal is deferred and requires its own tested protocol.
 - **Out of automatic scope:** cross-volume quarantine, Trash emptying, snapshot thinning, system directories (`/System`, `/Library` system areas).
 - No system can prove every file is unneeded. When evidence is incomplete, HMCM preserves the file.
