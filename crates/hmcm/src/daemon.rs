@@ -1327,11 +1327,16 @@ impl Daemon {
     /// tick exactly when WAL churn peaked (full scans keep a scan in
     /// flight most of the time), and the 256MB MAX bound abandoned
     /// oversized WALs until shutdown — the 512MB WAL observed live.
-    /// The checkpoint rides the store-worker queue (ilj interleaves
-    /// normal cmds), so it is safe during scans; it blocks the worker
-    /// briefly, not the daemon loop. No upper bound: a busy reader
-    /// pins frames and we retry next interval — bounded by busy, not
-    /// by size.
+    /// The tick fires at the head of every scheduler tick (between
+    /// scans/sweeps — `run_scan` is awaited inline), so worst-case
+    /// delay is one scan duration, not indefinite. The checkpoint
+    /// rides the store-worker queue as a normal-class cmd (ilj
+    /// interleaves bulk sweep chunks behind it); it stalls the
+    /// worker — not the daemon loop — for a duration proportional
+    /// to WAL size (bounded by the 30min stamp; if a multi-GB WAL
+    /// ever bites, tier down to PASSIVE above a size threshold).
+    /// No upper bound: a busy reader pins frames and we retry next
+    /// interval — cost per retry is bounded by new churn, not size.
     fn wal_checkpoint_tick(&self, now_mono: u64) {
         const INTERVAL_MS: u64 = 30 * 60 * 1000;
         const MIN_WAL_BYTES: u64 = 8 << 20;
