@@ -4729,18 +4729,28 @@ impl DaemonDispatcher {
 
     /// `verify` IPC — run one post-op verification-resolution sweep
     /// on demand (same pass the scheduler's VerifySweep tick runs).
+    /// Runs in a background thread so heavy stores don't block the IPC
+    /// client; response acknowledges the request.
     fn verify_cmd(&self, _req: &Request) -> Result<Value, IpcError> {
         let d = &self.daemon;
         let fs = d.pal.fs.clone();
         let store = d.store.clone();
         let clock = d.clock.clone();
-        let mut s = d.shared.lock().unwrap();
-        let rep =
-            hmcm::verify_pass::run_verify_pass(&fs, &store, clock.as_ref(), &mut s.policy.regret);
+        let shared = d.shared.clone();
+        std::thread::spawn(move || {
+            let mut s = shared.lock().unwrap();
+            let rep =
+                hmcm::verify_pass::run_verify_pass(&fs, &store, clock.as_ref(), &mut s.policy.regret);
+            tracing::info!(
+                progressed = rep.progressed,
+                completed = rep.completed,
+                malformed = rep.malformed,
+                "verify pass (manual) complete"
+            );
+        });
         Ok(json!({
-            "progressed": rep.progressed,
-            "completed": rep.completed,
-            "malformed": rep.malformed,
+            "accepted": true,
+            "running": true,
         }))
     }
 
