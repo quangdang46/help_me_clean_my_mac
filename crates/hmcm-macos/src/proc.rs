@@ -784,7 +784,7 @@ pub fn proc_list_all() -> Result<ProcTable> {
     let mut buf: Vec<KinfoProcRaw> = Vec::new();
     let mut last_err: Option<MacOsError> = None;
     for _ in 0..3 {
-        let count = (size + rec_size - 1) / rec_size;
+        let count = size.div_ceil(rec_size);
         // SAFETY: KinfoProcRaw is a plain-old-data mirror; zeroed init then
         // overwritten by sysctl. Capacity covers `count` records.
         buf = vec![unsafe { std::mem::zeroed::<KinfoProcRaw>() }; count];

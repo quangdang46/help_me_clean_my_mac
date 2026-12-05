@@ -427,7 +427,7 @@ fn references_floor_pattern(s: &str) -> bool {
         ".hmcm-protect",
         "keychains",
     ] {
-        if comps.iter().any(|c| *c == stem) {
+        if comps.contains(&stem) {
             return true;
         }
     }
@@ -786,6 +786,8 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
 
 /// Parse + validate + resolve a guardian.yaml from raw text.
 /// `raw` is used verbatim for the policy_version hash.
+// Two-pass template resolution fills ResolvedPaths incrementally by design.
+#[allow(clippy::field_reassign_with_default)]
 pub fn load_from_str(raw: &str, source: &Path) -> Result<LoadedConfig, LoadError> {
     // 1. Parse to Value for unknown-key warnings.
     let value: serde_yaml::Value = serde_yaml::from_str(raw)?;

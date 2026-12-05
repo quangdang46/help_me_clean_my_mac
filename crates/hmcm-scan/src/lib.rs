@@ -1,3 +1,9 @@
+// Spec-shaped planner/reviewer signatures and hand-formatted spec notes are
+// intentional; keep clippy focused on correctness.
+#![allow(clippy::doc_lazy_continuation, clippy::too_many_arguments)]
+#![allow(clippy::type_complexity)]
+#![cfg_attr(test, allow(clippy::field_reassign_with_default))]
+
 // scaffold — implementation in progress
 pub mod adapter_toml;
 pub mod adapters;

@@ -5,7 +5,7 @@
 use hmcm_core::clock::Clock;
 use hmcm_core::error::HmcmError;
 use serde_json::{Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -197,7 +197,7 @@ impl Store {
     /// Returns (store, recovery_records) — journal records read on open
     /// for caller-side reconciliation (spec §12.4).
     pub fn open(
-        data_dir: &PathBuf,
+        data_dir: &Path,
         clock: Arc<dyn Clock>,
     ) -> Result<(Self, Vec<crate::journal::JournalRecord>), HmcmError> {
         let journal_dir = data_dir.join("journal");
@@ -933,7 +933,7 @@ fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(
                                 policy_version, mode, reason_codes)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         rusqlite::params![
-            r.ts.as_millis() as i64,
+            { r.ts.as_millis() },
             r.cycle_id as i64,
             r.candidate_id,
             r.tier.as_str(),
@@ -1038,7 +1038,7 @@ fn lease_upsert(conn: &mut rusqlite::Connection, r: &LeaseRecordRow) -> Result<(
     conn.execute(
         "INSERT INTO lease_records (lease_id, payload, expires_at) VALUES (?1,?2,?3)
          ON CONFLICT(lease_id) DO UPDATE SET payload=excluded.payload, expires_at=excluded.expires_at",
-        rusqlite::params![r.lease_id, r.payload, r.expires_at.as_millis() as i64],
+        rusqlite::params![r.lease_id, r.payload, { r.expires_at.as_millis() }],
     )?;
     Ok(())
 }
@@ -1091,18 +1091,18 @@ fn review_request_upsert(
            approved_at=excluded.approved_at, assurance=excluded.assurance",
         rusqlite::params![
             r.id,
-            r.ts.as_millis() as i64,
+            { r.ts.as_millis() },
             r.evidence_hash,
             candidate_ids,
             r.bundle_json,
             r.status,
             r.quorum_needed as i64,
-            r.expires_at.as_millis() as i64,
+            { r.expires_at.as_millis() },
             r.policy_version,
             r.prompt_sha256,
             r.binding,
             r.reviewers_json,
-            r.approved_at.map(|t| t.as_millis() as i64),
+            r.approved_at.map(|t| t.as_millis()),
             r.assurance,
         ],
     )?;
@@ -1203,7 +1203,7 @@ fn review_verdict_upsert(
             r.reasons,
             r.missing_evidence,
             r.latency_ms.map(|v| v as i64),
-            r.ts.as_millis() as i64,
+            { r.ts.as_millis() },
             r.binding,
         ],
     )?;

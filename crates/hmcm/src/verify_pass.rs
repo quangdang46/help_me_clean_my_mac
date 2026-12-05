@@ -239,7 +239,7 @@ mod tests {
     fn confirmed_reclaim_feeds_clean_outcome() {
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _r) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _r) = Store::open(dir.path(), clock.clone()).unwrap();
         let fs = FakeFs::new();
         let avail = fake_avail(&fs);
         // before_avail < current avail by `expected` ⇒ delta == expected
@@ -287,7 +287,7 @@ mod tests {
     fn no_reclaim_is_unknown_not_regret() {
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _r) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _r) = Store::open(dir.path(), clock.clone()).unwrap();
         let fs = FakeFs::new();
         let avail = fake_avail(&fs);
         // before == current ⇒ delta 0 ⇒ ConfirmedNoReclaim.
@@ -313,7 +313,7 @@ mod tests {
     fn not_due_points_wait() {
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _r) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _r) = Store::open(dir.path(), clock.clone()).unwrap();
         let fs = FakeFs::new();
         // only 10s elapsed — even the +30s point isn't due.
         seed_verification(&store, &clock, "op-3", 1_000_000, 500, 10_000);

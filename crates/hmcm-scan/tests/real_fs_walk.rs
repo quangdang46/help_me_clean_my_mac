@@ -1,3 +1,6 @@
+// Fixtures use spec-shaped structs and explicit field setup.
+#![allow(clippy::field_reassign_with_default, clippy::type_complexity)]
+
 //! Real-filesystem walker verification (macOS only): `scan_root` driven by
 //! the REAL `MacOsPal` (getattrlistbulk/openat/statfs syscalls) against a
 //! synthetic tempdir tree, compared entry-for-entry against an independent

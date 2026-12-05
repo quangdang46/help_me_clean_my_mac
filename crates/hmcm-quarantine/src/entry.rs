@@ -6,7 +6,7 @@
 //!   caller injects entropy).
 //! - basename sanitized to `[A-Za-z0-9._-]` (core `sanitize_basename`);
 //!   >100 bytes → hash-suffix scheme (never plain truncation — preserves
-//!   uniqueness); total path must stay < 1024 bytes.
+//!   > uniqueness); total path must stay < 1024 bytes.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -61,7 +61,7 @@ pub fn is_valid_plan_id(s: &str) -> bool {
 ///   (handles arbitrary Unicode safely — emoji/CJK/space/newline all become `_`).
 /// - Result that is empty, all-dots, or `.`/`..` collapses to `entry`.
 /// - >100 bytes → `<first-60B>-<sha256[..12hex]>` hash-suffix scheme
-///   (spec: hash-suffix INSTEAD of truncation, preserves uniqueness).
+///   > (spec: hash-suffix INSTEAD of truncation, preserves uniqueness).
 pub fn entry_basename(raw_name: &str) -> String {
     let san = hmcm_core::quarantine::sanitize_basename(raw_name);
     let san = if san.is_empty() || san.chars().all(|c| c == '.') {
@@ -249,13 +249,13 @@ pub fn compute_manifest_fd(
         for s in &per_entry {
             h.update(s.as_bytes());
         }
-        Some(hex::encode(&h.finalize()))
+        Some(hex::encode(h.finalize()))
     } else {
         let mut h = Sha256::new();
         for s in &per_entry {
             h.update(s.as_bytes());
         }
-        Some(hex::encode(&h.finalize()))
+        Some(hex::encode(h.finalize()))
     };
 
     Ok(EntryManifest {
@@ -343,7 +343,7 @@ pub fn fsid_for_path(path: &Path) -> u64 {
 /// Parent-dir identity (dev, ino) for restore verification (§8.2).
 pub fn parent_identity(fs: &dyn FsOps, parent: &Path) -> Result<(u64, u64), HmcmError> {
     match fs.stat_path(parent)? {
-        Some(FsMeta { dev, ino, .. }) => Ok((dev as u64, ino)),
+        Some(FsMeta { dev, ino, .. }) => Ok((dev, ino)),
         None => Err(HmcmError::NotFound(format!(
             "src parent {} does not exist",
             parent.display()

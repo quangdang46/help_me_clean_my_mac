@@ -93,7 +93,7 @@ fn class_key(ctx: &DecisionCtx) -> Option<&str> {
         .or(ctx.class.adapter_id.as_deref())
 }
 
-fn canon_of<'a>(cand: &'a EvidenceBundle) -> &'a Path {
+fn canon_of(cand: &EvidenceBundle) -> &Path {
     if cand.canonical.as_os_str().is_empty() {
         &cand.path
     } else {

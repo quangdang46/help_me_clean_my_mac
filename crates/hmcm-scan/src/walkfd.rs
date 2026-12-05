@@ -322,12 +322,7 @@ fn bulk_kind(e: &BulkEntry) -> EntryKind {
     } else if e.is_dir {
         EntryKind::Dir
     } else {
-        match e.kind_hint {
-            EntryKind::File => EntryKind::File,
-            EntryKind::Dir => EntryKind::Dir,
-            EntryKind::Symlink => EntryKind::Symlink,
-            EntryKind::Other => EntryKind::Other,
-        }
+        e.kind_hint
     }
 }
 

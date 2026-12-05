@@ -33,6 +33,9 @@ pub use phrase::*;
 pub use plan::*;
 pub use quarantine::*;
 pub use skipreason::*;
+// traits::ProcRelation is the process-index relation; verdict::ProcRelation
+// is the veto-layer relation. Callers import the module they mean explicitly.
+#[allow(ambiguous_glob_reexports)]
 pub use traits::*;
 pub use types::*;
 pub use verdict::*;

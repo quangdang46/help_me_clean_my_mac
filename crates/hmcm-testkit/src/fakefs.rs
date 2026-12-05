@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -335,10 +334,9 @@ impl FakeFs {
         if g.fail_next == Some(fp) || g.fail_next == Some(FailPoint::Any) {
             g.fail_next = None;
             g.calls.push(format!("FAILPOINT:{fp:?}"));
-            return Err(HmcmError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("injected failpoint {fp:?}"),
-            )));
+            return Err(HmcmError::Io(std::io::Error::other(format!(
+                "injected failpoint {fp:?}"
+            ))));
         }
         Ok(())
     }
@@ -354,11 +352,6 @@ impl FakeFs {
         g.nodes.insert(p.clone(), n);
         ensure_implicit_parents(&mut g, &p);
         ino
-    }
-
-    /// Resolve a path lexically (no symlink follow) → absolute normalized.
-    fn resolve(&self, path: &Path) -> PathBuf {
-        canonicalize_lexical(path)
     }
 
     /// Children of a dir path: immediate descendants (one level).
@@ -522,7 +515,6 @@ impl FsOps for FakeFs {
                     Some(t) => {
                         // rebuild: prefix-before-symlink + target + suffix
                         let mut np = PathBuf::new();
-                        let mut seen = false;
                         for c in resolved.components() {
                             np.push(c.as_os_str());
                             if np == cur
@@ -533,7 +525,6 @@ impl FsOps for FakeFs {
                                     np = PathBuf::new();
                                 }
                                 np.push(&t);
-                                seen = true;
                             }
                         }
                         resolved = canonicalize_lexical(&np);
@@ -648,7 +639,7 @@ impl FsOps for FakeFs {
                 return Err(HmcmError::InvalidInput("EISDIR".into()));
             }
             // ENOTEMPTY if children exist
-            if Self::children_of(&g, &p).is_empty() == false {
+            if !Self::children_of(&g, &p).is_empty() {
                 return Err(HmcmError::InvalidInput("ENOTEMPTY".into()));
             }
         }

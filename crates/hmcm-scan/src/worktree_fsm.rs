@@ -816,12 +816,9 @@ impl WorktreeFsm {
         let mut notes = Vec::new();
         let fs_days = ev.newest_mtime.map(|t| now.days_since(t));
         let sess_days = ev.last_session_activity.map(|t| now.days_since(t));
-        match (fs_days, sess_days) {
-            (None, None) => {
-                notes.push("no filesystem/session activity evidence".into());
-                return (false, notes);
-            }
-            _ => {}
+        if let (None, None) = (fs_days, sess_days) {
+            notes.push("no filesystem/session activity evidence".into());
+            return (false, notes);
         }
         let fs_ok = fs_days
             .map(|d| d >= self.config.idle_threshold_days)
@@ -1589,7 +1586,7 @@ mod tests {
     fn clock() -> (SharedClock, Arc<ManualClock>) {
         // mono starts ~400 days in so day-scale lease arithmetic never
         // underflows; wall stays at a fixed epoch for readable math.
-        let mc = Arc::new(ManualClock::new(400 * DAY_MS as u64, 1_700_000_000_000));
+        let mc = Arc::new(ManualClock::new(400 * DAY_MS, 1_700_000_000_000));
         (mc.clone() as SharedClock, mc)
     }
 

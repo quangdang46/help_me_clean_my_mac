@@ -495,7 +495,7 @@ mod tests {
             Yellow,
             "7 ticks < down_ticks"
         );
-        mono = feed_pct(&mut f, mono, 30.0, 1);
+        let _ = feed_pct(&mut f, mono, 30.0, 1);
         assert_eq!(f.last_forecast().unwrap().level, Green, "8th tick demotes");
     }
 
@@ -513,7 +513,7 @@ mod tests {
         // and hysteresis didn't accumulate: still need full down_ticks
         mono = feed_pct(&mut f, mono, 30.0, 7);
         assert_eq!(f.last_forecast().unwrap().level, Yellow);
-        mono = feed_pct(&mut f, mono, 30.0, 1);
+        let _ = feed_pct(&mut f, mono, 30.0, 1);
         assert_eq!(f.last_forecast().unwrap().level, Green);
     }
 
@@ -593,10 +593,10 @@ mod tests {
     #[test]
     fn trigger_map_follows_level() {
         let mut f = SimpleForecaster::new(POOL, ForecastConfig::default());
-        let mut mono = 0u64;
+        let mono = 0u64;
         // force Critical: avail 0.1% — below min_free/10 absolute floor
         // (pct ~1% lands Red because headroom < min_free_bytes dominates).
-        mono = feed_pct(&mut f, mono, 0.1, 1);
+        let _ = feed_pct(&mut f, mono, 0.1, 1);
         assert_eq!(f.last_forecast().unwrap().level, Critical);
         assert_eq!(f.last_forecast().unwrap().trigger, EmergencyReclaim);
     }

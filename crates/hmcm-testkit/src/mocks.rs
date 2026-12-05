@@ -5,11 +5,9 @@
 use hmcm_core::error::HmcmError;
 use hmcm_core::traits::{
     DeliveryStatus, FsEvent, FsEventOps, FsEventStream, LaunchdOps, LaunchdStatus, MountInfo,
-    NotifyChannel, NotifyOps, ProcInfo, ProcOps, ProcPathRef, SharedEventStream, VolumeAttrs,
-    VolumeOps,
+    NotifyOps, ProcInfo, ProcOps, ProcPathRef, SharedEventStream, VolumeAttrs, VolumeOps,
 };
-use hmcm_core::volume::{FsCaps, VolumeKey};
-use serde::{Deserialize, Serialize};
+use hmcm_core::volume::FsCaps;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -72,8 +72,8 @@ live_test!(caps_probe_all_self_consistent, {
     // Phase-0 probes verified these on macOS 26.4 arm64 — the snapshot
     // must at least be a coherent struct (no panic, Debug works).
     // getattrlistbulk support must agree with a real bulk_entries call
-    // (tested separately); here just record the snapshot.
-    assert!(c.fullfsync_file || !c.fullfsync_dir || true); // smoke only
+    // (tested separately); here just record the snapshot. The Debug line above
+    // is the smoke assertion — no capability is guaranteed on every Mac.
 });
 
 // ---------- volume sampling ----------

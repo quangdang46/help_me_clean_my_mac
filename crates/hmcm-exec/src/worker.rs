@@ -751,7 +751,7 @@ impl ExecEngine {
                 path,
                 fingerprint,
                 reason,
-                &tier_at_scan.as_str().to_string(),
+                tier_at_scan.as_str(),
                 evidence_hash,
             ) {
                 Ok(QuarantineMoveOutcome::Moved) => DispatchOutcome {
@@ -1061,6 +1061,9 @@ fn clean_op_ledger_payload(
 // ExecWorker — the single thread (SI-9)
 // ---------------------------------------------------------------------------
 
+// One worker owns the channel; boxing the request would add indirection
+// without changing peak memory or serialization semantics.
+#[allow(clippy::large_enum_variant)]
 enum WorkerMsg {
     Op(ExecRequest),
     Shutdown,
@@ -1213,7 +1216,7 @@ mod tests {
     use super::*;
     use crate::quarantine::NoQuarantine;
     use hmcm_core::PathFingerprint;
-    use hmcm_store::LedgerHealth;
+
     use hmcm_testkit::{manual_clock, FakeFs};
     use std::path::Path;
     use std::sync::Arc;
@@ -1259,7 +1262,7 @@ mod tests {
     fn engine_with(fs: FakeFs, settle_ms: u64) -> (ExecEngine, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _records) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _records) = Store::open(dir.path(), clock.clone()).unwrap();
         let engine = ExecEngine::new(
             Arc::new(fs),
             store,
@@ -1364,7 +1367,7 @@ mod tests {
         let fp = fp_for(&fs, &canon);
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _) = Store::open(dir.path(), clock.clone()).unwrap();
         store.shutdown(); // worker gone → journal_authoritative errors
         let mut engine = ExecEngine::new(
             Arc::new(fs.clone()),
@@ -1432,7 +1435,7 @@ mod tests {
         let fp = fp_for(&fs, &canon);
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _) = Store::open(dir.path(), clock.clone()).unwrap();
         // wire the SAME quarantine seam into L4Hooks so move_safe/
         // check_in_quarantine answers come from the txn impl
         let q: Arc<dyn QuarantineTxn> = Arc::new(Q);
@@ -1511,7 +1514,7 @@ commands = [
     fn prune_engine(fs: FakeFs, bindir: &Path) -> (ExecEngine, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _records) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _records) = Store::open(dir.path(), clock.clone()).unwrap();
         let doc = hmcm_scan::adapter_toml::parse_strict(PRUNE_TOML, "test").unwrap();
         let registry = crate::toolprune::ToolPruneRegistry::from_documents(&[doc]);
         let runner = crate::toolprune::ToolPruneRunner::new(

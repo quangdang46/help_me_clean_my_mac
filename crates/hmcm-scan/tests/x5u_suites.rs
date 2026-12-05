@@ -1,3 +1,6 @@
+// Fixtures use spec-shaped structs and explicit field setup.
+#![allow(clippy::field_reassign_with_default, clippy::type_complexity)]
+
 //! Bead x5u — hmcm-scan integration suites (spec S17/S32).
 //!
 //! Complements the per-module unit tests with PUBLIC-API integration

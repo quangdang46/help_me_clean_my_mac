@@ -1,3 +1,8 @@
+// Spec-shaped signatures and hand-formatted module maps are intentional;
+// keep clippy focused on correctness in this safety-critical crate.
+#![allow(clippy::doc_lazy_continuation, clippy::doc_overindented_list_items)]
+#![allow(clippy::too_many_arguments)]
+
 //! hmcm-quarantine — quarantine subsystem (beads o52, iy2, p52, xm1,
 //! adz, 76f, 46m; spec §8, §23.6, §52.2).
 //!

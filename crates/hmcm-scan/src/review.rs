@@ -752,7 +752,7 @@ impl ReviewDispatcher for CliDispatcher {
             .unwrap_or(usize::MAX);
         // Positional roles: [0] → forensic, [1+] → risk. Unknown
         // reviewer name falls back to forensic (index 0 default).
-        let prompt_text = if idx == 1 || idx > 1 {
+        let prompt_text = if idx >= 1 {
             self.prompts.risk.as_str()
         } else {
             self.prompts.forensic.as_str()
@@ -1598,7 +1598,7 @@ mod tests {
                 (
                     format!(
                         r#"{{"type":"result","result":{},"usage":{{"input_tokens":100,"output_tokens":10}}}}"#,
-                        serde_json::json!(inner).to_string()
+                        serde_json::json!(inner)
                     ),
                     true,
                 )

@@ -823,6 +823,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn ipc_timeout_bounds_worst_case() {
         // Sanity: worst-case wall time ≈ IPC_TIMEOUT (calls concurrent),
         // never stdin+ipc stacked unboundedly.

@@ -87,7 +87,7 @@ fn journal_append_reopen_replay() {
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[0].kind, "qintent");
     assert_eq!(recs[1].kind, "qcommit");
-    assert_eq!(recs[1].prev_hash.is_some(), true);
+    assert!(recs[1].prev_hash.is_some());
     assert_eq!(j2.next_seq(), 3);
 }
 
@@ -177,7 +177,7 @@ fn ledger_append_and_read_range() {
 fn store_worker_roundtrip_and_decision_index() {
     let d = tmpdir();
     let c = clock();
-    let (store, _recs) = Store::open(&d.path().to_path_buf(), c.clone()).unwrap();
+    let (store, _recs) = Store::open(d.path(), c.clone()).unwrap();
 
     let seq = store
         .journal_authoritative("qintent", payload(&[("entry_id", json!("e9"))]))
@@ -215,7 +215,7 @@ fn store_worker_roundtrip_and_decision_index() {
     drop(db);
 
     // reopen store: journal replays, seq continues
-    let (store2, recs2) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let (store2, recs2) = Store::open(d.path(), c).unwrap();
     assert_eq!(recs2.len(), 1);
     let seq2 = store2
         .journal_authoritative("qcommit", payload(&[("entry_id", json!("e9"))]))
@@ -358,10 +358,9 @@ fn db_quick_check_rebuilds_on_corruption() {
     // open must not crash; rebuilt flag or error — Db::open returns rebuilt=true
     // or rusqlite error. Our impl drops tables on quick_check failure; a fully
     // corrupt file may fail at open → either acceptable per "rebuildable".
-    match Db::open(&dbp) {
-        Ok((_, rebuilt)) => assert!(rebuilt || true),
-        Err(_) => {} // caller escalates to delete+rebuild
-    }
+    if let Ok((_, rebuilt)) = Db::open(&dbp) {
+        assert!(rebuilt, "corrupt index must be rebuilt on open");
+    } // Err is also acceptable: caller escalates to delete+rebuild.
 }
 
 #[test]
@@ -393,7 +392,7 @@ fn sweep_row(root: &Path, dev: u64, ino: u64, path: &str) -> SweepIndexRow {
 fn sweep_index_replace_snapshot_and_root_isolation() {
     let d = tmpdir();
     let c = clock();
-    let (store, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let (store, _) = Store::open(d.path(), c).unwrap();
     let root_a = Path::new("/root/a");
     let root_b = Path::new("/root/b");
 
@@ -427,7 +426,7 @@ fn sweep_index_replace_snapshot_and_root_isolation() {
     store.shutdown();
 
     // durability: reopen store, snapshot survives (sqlite persisted)
-    let (store2, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let (store2, _) = Store::open(d.path(), clock()).unwrap();
     assert_eq!(store2.sweep_snapshot(root_a).unwrap().len(), 1);
     assert_eq!(store2.sweep_snapshot(root_b).unwrap().len(), 1);
     store2.shutdown();
@@ -437,7 +436,7 @@ fn sweep_index_replace_snapshot_and_root_isolation() {
 fn sweep_replace_crosses_chunk_boundary() {
     let d = tmpdir();
     let c = clock();
-    let (store, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let (store, _) = Store::open(d.path(), c).unwrap();
     let root = Path::new("/root/big");
     // > SWEEP_INSERT_CHUNK (20k) forces multiple insert transactions.
     let rows: Vec<_> = (0..20_500u64)
@@ -458,7 +457,7 @@ fn sweep_replace_crosses_chunk_boundary() {
 fn sweep_replace_streaming_matches_replace() {
     let d = tmpdir();
     let c = clock();
-    let (store, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let (store, _) = Store::open(d.path(), c).unwrap();
     let root = Path::new("/root/stream");
     // > SWEEP_INSERT_CHUNK forces multiple SweepInsertChunk cmds.
     let rows: Vec<_> = (0..45_000u64)
@@ -479,7 +478,7 @@ fn sweep_replace_streaming_matches_replace() {
 fn lease_records_upsert_delete_load_expiring() {
     let d = tmpdir();
     let c = clock();
-    let (store, _) = Store::open(&d.path().to_path_buf(), c.clone()).unwrap();
+    let (store, _) = Store::open(d.path(), c.clone()).unwrap();
 
     let mk = |id: &str, exp_ms: i64| LeaseRecordRow {
         lease_id: id.into(),
@@ -514,7 +513,7 @@ fn lease_records_upsert_delete_load_expiring() {
     store.shutdown();
 
     // survives reopen
-    let (store2, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let (store2, _) = Store::open(d.path(), c).unwrap();
     assert_eq!(store2.lease_load_all().unwrap().len(), 2);
     store2.shutdown();
 }
@@ -562,7 +561,7 @@ fn verdict_row(req: &str, reviewer: &str, decision: &str, ts_ms: i64) -> ReviewV
 fn review_request_verdict_lifecycle() {
     let d = tmpdir();
     let c = clock();
-    let (store, _) = Store::open(&d.path().to_path_buf(), c.clone()).unwrap();
+    let (store, _) = Store::open(d.path(), c.clone()).unwrap();
     let now = c.wall().as_millis();
 
     // absent → None
@@ -639,7 +638,7 @@ fn review_request_verdict_lifecycle() {
     store.shutdown();
 
     // durability across reopen
-    let (store2, _) = Store::open(&d.path().to_path_buf(), c).unwrap();
+    let (store2, _) = Store::open(d.path(), c).unwrap();
     assert_eq!(
         store2.review_request_get("R1").unwrap().unwrap().status,
         "completed"
@@ -720,7 +719,7 @@ fn review_schema_migration_on_legacy_db() {
         assert_eq!(vb, None);
     }
     // The store API reads the migrated legacy row back cleanly.
-    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let (store, _) = Store::open(d.path(), clock()).unwrap();
     let got = store.review_request_get("old-1").unwrap().unwrap();
     assert_eq!(got.status, "completed");
     assert_eq!(got.binding, None);
@@ -731,7 +730,7 @@ fn review_schema_migration_on_legacy_db() {
 #[test]
 fn meta_kv_get_set_upsert() {
     let d = tmpdir();
-    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let (store, _) = Store::open(d.path(), clock()).unwrap();
 
     assert_eq!(store.meta_get("notify.throttle").unwrap(), None);
     store
@@ -758,7 +757,7 @@ fn meta_kv_get_set_upsert() {
     store.shutdown();
 
     // durable across reopen
-    let (store2, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let (store2, _) = Store::open(d.path(), clock()).unwrap();
     assert_eq!(
         store2.meta_get("notify.throttle").unwrap().as_deref(),
         Some("{\"cat\":{\"n\":4}}")
@@ -772,7 +771,7 @@ fn store_clone_drop_does_not_kill_shared_worker() {
     // NOT shut it down for the survivors (smoke bug: per-connection
     // StoreLeaseStore drop -> "store worker gone" on lease persist).
     let d = tmpdir();
-    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let (store, _) = Store::open(d.path(), clock()).unwrap();
     {
         let clone = store.clone();
         clone.meta_set("clone.key", "x").unwrap();
@@ -801,8 +800,7 @@ fn ledger_archive_moves_only_old_closed_segments() {
     // ledger.0002: becomes the OPEN segment via Ledger::open — never archives
     let now_ms = SystemClock::new().wall().as_millis();
     let seg = |name: &str, ts: i64| {
-        let mut line =
-            json!({"v":2,"kind":"candidate","seq":1,"ts_ms":ts,"mono_ms":1,"payload":{}});
+        let line = json!({"v":2,"kind":"candidate","seq":1,"ts_ms":ts,"mono_ms":1,"payload":{}});
         // minimal valid-ish record; crc not verified by segment_last_ts
         fs::write(
             ledger_dir.join(name),
@@ -851,7 +849,7 @@ fn ledger_archive_moves_only_old_closed_segments() {
 #[test]
 fn store_db_gc_and_ledger_stats_roundtrip() {
     let d = tmpdir();
-    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let (store, _) = Store::open(d.path(), clock()).unwrap();
 
     // seed some ledger + sqlite rows
     store
@@ -876,7 +874,7 @@ fn store_db_gc_and_ledger_stats_roundtrip() {
 fn wal_checkpoint_truncates_and_preserves_rows() {
     let d = tmpdir();
     let c = clock();
-    let (store, _) = Store::open(&d.path().to_path_buf(), c.clone()).unwrap();
+    let (store, _) = Store::open(d.path(), c.clone()).unwrap();
 
     // Grow the WAL with real writes — each upsert is its own txn through
     // the store worker. ~3k rows is enough for a non-trivial WAL file.
@@ -947,7 +945,7 @@ fn long_sweep_streaming_does_not_starve_normal_cmd() {
     // meta_set reply would only arrive once every chunk ahead of it
     // in the FIFO queue has executed.
     let d = tmpdir();
-    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let (store, _) = Store::open(d.path(), clock()).unwrap();
     let root = Path::new("/root/starve");
     // 10 chunks of 20k — large enough that the drain deterministically
     // outlasts a single meta_set round-trip, small enough to stay fast.
@@ -967,7 +965,7 @@ fn long_sweep_streaming_does_not_starve_normal_cmd() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let n: i64 = {
-            let (db, _) = Db::open_fast(&store.db_path()).unwrap();
+            let (db, _) = Db::open_fast(store.db_path()).unwrap();
             db.conn()
                 .query_row("SELECT COUNT(*) FROM sweep_index", [], |r| r.get(0))
                 .unwrap_or(0)

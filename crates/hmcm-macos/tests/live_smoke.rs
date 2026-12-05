@@ -6,7 +6,6 @@
 
 use std::path::Path;
 
-use hmcm_core::traits::{FsOps, ProcOps, VolumeOps};
 use hmcm_core::types::EntryKind;
 use hmcm_macos::pal::MacOsPal;
 
@@ -81,7 +80,7 @@ fn pal_volume_ops_smoke() {
     let data = mounts
         .iter()
         .find(|m| m.path == Path::new("/System/Volumes/Data"))
-        .or_else(|| mounts.iter().nth(1));
+        .or_else(|| mounts.get(1));
     if let Some(m) = data {
         let attrs = vol.volume_attrs(&m.path).expect("volume_attrs");
         println!(

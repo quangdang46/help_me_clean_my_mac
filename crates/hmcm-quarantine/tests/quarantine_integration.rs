@@ -1,3 +1,6 @@
+// Fixture mirrors the production wiring; a few ports stay unused in some cases.
+#![allow(dead_code)]
+
 //! Quarantine integration tests (bead 46m; spec S17/S32 'quarantine-txn').
 //!
 //! Covers on a REAL filesystem (tempdir on APFS):

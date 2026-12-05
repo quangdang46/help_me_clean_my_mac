@@ -1,19 +1,16 @@
 //! Testkit self-tests — prove the fakes behave like the real PAL surface
 //! well enough for downstream crates' suites (bead gyn acceptance).
 
-use hmcm_core::traits::{
-    Fd, FsOps, NotifyOps, OpenFlags, ProcOps, RenameFlags, UnlinkFlags, VolumeOps,
-};
+use hmcm_core::traits::{FsOps, OpenFlags, ProcOps, RenameFlags, UnlinkFlags};
 use hmcm_core::types::{EntryKind, FsFlags, HARD_VETO_FLAGS};
 use hmcm_testkit::fakeclock::ManualClock;
 use hmcm_testkit::fakefs::{FailPoint, FakeFs};
 use hmcm_testkit::mockgit::GitFixture;
 use hmcm_testkit::mockreview::{MockReviewOutcome, MockReviewer};
+use hmcm_testkit::mocks::MockPal;
 use hmcm_testkit::mocks::MockProcOps;
-use hmcm_testkit::mocks::{MockPal, MockVolumeOps};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 fn fs_with_tree() -> FakeFs {
     let fs = FakeFs::new();

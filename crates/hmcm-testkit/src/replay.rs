@@ -411,9 +411,7 @@ pub fn fixture_from_ledger_records(records: &[LedgerRecord], meta: FixtureMeta) 
                 let evidence = ev_idx
                     .map(|i| {
                         let (_, pay) = pending.remove(i);
-                        pay.get("evidence")
-                            .cloned()
-                            .unwrap_or_else(|| Value::Object(pay))
+                        pay.get("evidence").cloned().unwrap_or(Value::Object(pay))
                     })
                     .or_else(|| p.get("evidence").cloned().filter(|v| !v.is_null()))
                     .unwrap_or_else(|| Value::Object(Map::new()));
@@ -452,10 +450,7 @@ pub fn fixture_from_ledger_records(records: &[LedgerRecord], meta: FixtureMeta) 
             cycle_id: cycle,
             candidate_id: cand,
             path,
-            evidence: pay
-                .get("evidence")
-                .cloned()
-                .unwrap_or_else(|| Value::Object(pay)),
+            evidence: pay.get("evidence").cloned().unwrap_or(Value::Object(pay)),
             decision: Value::Object(Map::new()),
             expected_verdict: Value::Null,
             note: "candidate without decision record".into(),

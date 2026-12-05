@@ -728,7 +728,7 @@ note = "prune note"
             .unwrap();
         assert_eq!(r2.note.as_deref(), Some("plural notes variant"));
         assert_eq!(r2.certainty_hint, CertaintyHint::Likely);
-        assert_eq!(r2.v1_uncertain_only, false); // action=report_only
+        assert!(!r2.v1_uncertain_only); // action=report_only
     }
 
     #[test]

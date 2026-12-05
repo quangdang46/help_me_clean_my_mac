@@ -319,18 +319,15 @@ fn journal_fullfsync_cost_under_load() {
     let b = batch.summary();
     let ba = batch_amortized.summary();
 
-    report.metric_json(
-        "authoritative_per_record",
-        serde_json::to_value(&a).unwrap(),
-    );
+    report.metric_json("authoritative_per_record", serde_json::to_value(a).unwrap());
     report.metric_json(
         "note_unbatched_per_record",
-        serde_json::to_value(&n).unwrap(),
+        serde_json::to_value(n).unwrap(),
     );
-    report.metric_json("note_batched_per_flush", serde_json::to_value(&b).unwrap());
+    report.metric_json("note_batched_per_flush", serde_json::to_value(b).unwrap());
     report.metric_json(
         "note_batched_amortized_per_record",
-        serde_json::to_value(&ba).unwrap(),
+        serde_json::to_value(ba).unwrap(),
     );
     report.metric(
         "journal_file_bytes",

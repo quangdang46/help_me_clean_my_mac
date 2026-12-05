@@ -297,10 +297,11 @@ pub fn lsof_pid_paths_timeout(pid: u32, timeout: Duration) -> Result<LsofReport>
             // Genuine error (bad args, missing binary handled at spawn).
             return Err(MacOsError::Process {
                 context: "lsof -p",
-                source: io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("exit {:?}: {}", out.status.code(), stderr.trim()),
-                ),
+                source: io::Error::other(format!(
+                    "exit {:?}: {}",
+                    out.status.code(),
+                    stderr.trim()
+                )),
             });
         }
     }
@@ -348,10 +349,7 @@ pub fn lsof_dir_users(dir: &Path, timeout: Duration) -> Result<LsofUsersReport> 
         }
         return Err(MacOsError::Process {
             context: "lsof +D",
-            source: io::Error::new(
-                io::ErrorKind::Other,
-                format!("exit {:?}: {}", out.status.code(), stderr.trim()),
-            ),
+            source: io::Error::other(format!("exit {:?}: {}", out.status.code(), stderr.trim())),
         });
     }
     let stdout = String::from_utf8_lossy(&out.stdout);

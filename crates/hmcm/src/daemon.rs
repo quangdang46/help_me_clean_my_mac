@@ -564,10 +564,8 @@ impl QuarantineSvc {
                     IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}"))
                 })?;
             let mut out = Vec::new();
-            for r in mapped {
-                if let Ok(v) = r {
-                    out.push(v);
-                }
+            for v in mapped.flatten() {
+                out.push(v);
             }
             Ok(out)
         }
@@ -1640,7 +1638,7 @@ impl Daemon {
     /// retention to 7d then archives. Audit data is MOVED to
     /// `ledger.archive/`, never deleted (spec §22.1).
     fn run_ledger_maintenance(&self, degrade_retention: bool) {
-        let now_ms = self.clock.wall().as_millis() as i64;
+        let now_ms = self.clock.wall().as_millis();
         let before_ms = {
             let mut s = self.shared.lock().unwrap();
             if degrade_retention {
@@ -3933,7 +3931,7 @@ impl DaemonDispatcher {
         let s = d.shared.lock().unwrap();
         let paused: Vec<Value> = s
             .pause
-            .active_list(s.scheduler.boot_mono_ms.max(0))
+            .active_list(s.scheduler.boot_mono_ms)
             .iter()
             .map(|(scope, secs)| json!({"scope": scope.as_str(), "resume_in_secs": secs}))
             .collect();

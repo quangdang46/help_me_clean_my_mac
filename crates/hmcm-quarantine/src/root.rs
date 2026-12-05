@@ -79,7 +79,7 @@ pub fn parent_mode_ok(owner: u32, mode: u32, euid: u32) -> bool {
     let perm = mode & 0o7777;
     let group_or_world_writable = perm & 0o022 != 0;
     let sticky = perm & 0o1000 != 0;
-    !(group_or_world_writable && !sticky)
+    !group_or_world_writable || sticky
 }
 
 /// Order raw candidate paths: all `*/Library/Application Support/...`
@@ -448,7 +448,7 @@ impl QuarantineRootResolver {
 // needs to avoid colliding with a leftover probe file in the same dir).
 use std::sync::atomic::AtomicU64;
 thread_local! {
-    static PROBE_N: AtomicU64 = AtomicU64::new(0);
+    static PROBE_N: AtomicU64 = const { AtomicU64::new(0) };
 }
 
 impl QuarantineRootResolver {

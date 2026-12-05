@@ -587,28 +587,25 @@ mod tests {
                             },
                             ts(1),
                         );
-                        match r {
-                            Ok(_) => {
-                                if to == Mode::Enforce {
-                                    // Legal arrival at enforce: only via
-                                    // canary with full evidence + manual
-                                    // (auto_promote=false ⇒ auto impossible).
-                                    let legal = cur == Mode::Canary
-                                        && manual
-                                        && e.canary_cycles_met
-                                        && e.regret_rate_ok
-                                        && e.zero_safety_incidents;
-                                    if legal {
-                                        reached_enforce_legal = true;
-                                    } else {
-                                        illegal_enforce_edges += 1;
-                                    }
-                                }
-                                if !visited.contains(&to) {
-                                    stack.push(to);
+                        if r.is_ok() {
+                            if to == Mode::Enforce {
+                                // Legal arrival at enforce: only via
+                                // canary with full evidence + manual
+                                // (auto_promote=false ⇒ auto impossible).
+                                let legal = cur == Mode::Canary
+                                    && manual
+                                    && e.canary_cycles_met
+                                    && e.regret_rate_ok
+                                    && e.zero_safety_incidents;
+                                if legal {
+                                    reached_enforce_legal = true;
+                                } else {
+                                    illegal_enforce_edges += 1;
                                 }
                             }
-                            Err(_) => {}
+                            if !visited.contains(&to) {
+                                stack.push(to);
+                            }
                         }
                     }
                 }
@@ -923,6 +920,6 @@ exec:
         );
         assert_eq!(boot.source, PolicySource::ObserveOnly);
         assert_eq!(boot.policy.mode(), Mode::Observe);
-        assert!(boot.policy.policy_view().op_allowed("delete_tree") == false);
+        assert!(!boot.policy.policy_view().op_allowed("delete_tree"));
     }
 }

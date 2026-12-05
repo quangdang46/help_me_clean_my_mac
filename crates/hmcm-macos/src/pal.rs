@@ -353,7 +353,7 @@ fn bulk_entry_to_core(set: &AttrSet) -> Option<CoreBulkEntry> {
         ctime_ns: ts_to_ns(set.chgtime),
         ino,
         dev: set.devid.map(u64::from).unwrap_or(0),
-        nlink: set.file_linkcount.or(set.dir_linkcount).unwrap_or(0) as u32,
+        nlink: set.file_linkcount.or(set.dir_linkcount).unwrap_or(0),
         file_id: set.linkid.or(set.fileid).unwrap_or(ino),
     })
 }
@@ -383,7 +383,7 @@ fn meta_from_attrs(set: &AttrSet, name_fallback: &OsStr, volume_id: VolumeId) ->
         ctime_ns: ts_to_ns(set.chgtime),
         ino,
         dev: set.devid.map(u64::from).unwrap_or(0),
-        nlink: set.file_linkcount.or(set.dir_linkcount).unwrap_or(0) as u32,
+        nlink: set.file_linkcount.or(set.dir_linkcount).unwrap_or(0),
         volume_id,
         file_id: set.linkid.or(set.fileid).unwrap_or(ino),
     }
@@ -710,6 +710,8 @@ impl MacOsPal {
     /// Also triggers the runtime capability probe (`caps::caps()`)
     /// lazily on first use — call [`caps::Caps::probe_all`] eagerly at
     /// startup if you want probe cost off the hot path.
+    // This constructor intentionally returns the assembled trait bundle, not Self.
+    #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Pal {
         let shared = Arc::new(MacOsPal::default());
         Pal::new(
@@ -1592,6 +1594,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn bulk_entry_conversion() {
         let mut set = AttrSet::default();
         set.name = Some(b"foo.txt\0".to_vec());

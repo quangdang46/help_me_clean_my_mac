@@ -1828,7 +1828,6 @@ mod tests {
 
     #[test]
     fn descendant_veto_downgrades_whole_tree() {
-        let c = classifier();
         // adapter rule: regenerable+deterministic delete_tree dir
         let rule = AdapterRule {
             adapter_id: "rust".into(),

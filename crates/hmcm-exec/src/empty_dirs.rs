@@ -220,7 +220,7 @@ pub fn delete_empty_dirs(
                         stop = true;
                         break;
                     }
-                    if !(entry.is_dir && !entry.is_symlink) {
+                    if !entry.is_dir || entry.is_symlink {
                         continue; // files/symlinks/other: leave; ENOTEMPTY handles
                     }
                     if dir.depth >= max_depth {
@@ -322,10 +322,11 @@ pub fn delete_empty_dirs(
     }
 
     // root fsync if mutated
-    if stats.outcome.is_none() && root_dirty.load(Ordering::SeqCst) {
-        if fs.fullfsync_dir(&*root_fd).is_ok() {
-            stats.fsynced_dirs += 1;
-        }
+    if stats.outcome.is_none()
+        && root_dirty.load(Ordering::SeqCst)
+        && fs.fullfsync_dir(&*root_fd).is_ok()
+    {
+        stats.fsynced_dirs += 1;
     }
 
     // root removal via parent fd — only when empty (ENOTEMPTY → false).
@@ -709,7 +710,7 @@ mod tests {
         assert!(meta.logical_data_bytes <= 1024);
         // tmp removed
         assert!(stats.tmp_path.is_some());
-        assert!(fs.exists_lstat(stats.tmp_path.as_ref().unwrap()).unwrap() == false);
+        assert!(!fs.exists_lstat(stats.tmp_path.as_ref().unwrap()).unwrap());
     }
 
     #[test]

@@ -560,7 +560,7 @@ mod tests {
         let start = std::time::Instant::now();
         match t.open_dir_pinned(p) {
             Err(HmcmError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
-            Err(other) => panic!("expected cached TimedOut io error"),
+            Err(_other) => panic!("expected cached TimedOut io error"),
             Ok(_) => panic!("expected cached TimedOut, got Ok"),
         }
         assert!(start.elapsed() < Duration::from_millis(50));

@@ -480,6 +480,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn exit_timeout_exceeds_shutdown_timeout() {
         // Edge #88 invariant.
         assert!(EXIT_TIMEOUT_SECS > SHUTDOWN_TIMEOUT_SECS);

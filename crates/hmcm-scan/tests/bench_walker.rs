@@ -1,3 +1,6 @@
+// Fixtures use spec-shaped structs and explicit field setup.
+#![allow(clippy::field_reassign_with_default, clippy::type_complexity)]
+
 //! Bench: walker throughput on a synthetic ~1M-entry tree (bead kj5.1,
 //! measurement 1; spec S32 "walker throughput 1M files", S36 "Walker
 //! throughput ≥50k entries/sec warm", S49 `fixtures/fs/deep_tree` scaled

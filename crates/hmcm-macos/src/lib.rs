@@ -1,3 +1,6 @@
+// Module maps and spec notes use hand-formatted bullet continuations.
+#![allow(clippy::doc_lazy_continuation, clippy::doc_overindented_list_items)]
+
 //! hmcm-macos — the ONLY crate allowed `unsafe` FFI (spec S6).
 //!
 //! Layering rule (S4.1/S29): this crate implements the platform traits

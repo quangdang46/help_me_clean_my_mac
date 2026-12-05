@@ -471,7 +471,7 @@ impl LeaseManager {
                 k.owner == owner
                     && k.session_id == sess
                     && !e.is_released()
-                    && canon_filter.as_ref().map_or(true, |c| *c == k.path)
+                    && canon_filter.as_ref().is_none_or(|c| *c == k.path)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -614,7 +614,7 @@ impl LeaseManager {
                 k.owner == owner
                     && k.session_id == sess
                     && !e.is_released()
-                    && canon_filter.as_ref().map_or(true, |c| *c == k.path)
+                    && canon_filter.as_ref().is_none_or(|c| *c == k.path)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -892,7 +892,7 @@ mod tests {
         let old_id = e0.lease_id.clone();
 
         // Heartbeat just past the 24h cap → rotation, not expiry.
-        mc.advance(24 * 3600_000 + 1_000);
+        mc.advance(24 * 3_600_000 + 1_000);
         let out = m.heartbeat("devin", Some("long-session"), None);
         let HeartbeatOutcome::Rotated {
             old_lease_id,
@@ -930,11 +930,11 @@ mod tests {
         let (mut m, mc) = mgr();
         let e0 = acquire(&mut m, "/a/b", "s1");
         // 23h59m in: now+ttl would exceed acquired+24h → expiry capped at max.
-        mc.advance(24 * 3600_000 - 800_000);
+        mc.advance(24 * 3_600_000 - 800_000);
         let out = m.heartbeat("devin", Some("s1"), None);
         assert!(matches!(out[0], HeartbeatOutcome::Extended { .. }));
         let e = &m.all_entries()[0];
-        assert_eq!(e.expires_mono_ms, e0.acquired_mono_ms + 24 * 3600_000);
+        assert_eq!(e.expires_mono_ms, e0.acquired_mono_ms + 24 * 3_600_000);
     }
 
     // ---------- cleanup lock ----------

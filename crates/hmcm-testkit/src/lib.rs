@@ -1,3 +1,7 @@
+// Test doubles mirror production signatures and keep small helpers for future cases.
+#![allow(clippy::len_without_is_empty, clippy::should_implement_trait)]
+#![allow(clippy::type_complexity)]
+
 //! hmcm-testkit — shared test infrastructure (bead gyn, spec S29/S49).
 //!
 //! DEV-DEPENDENCY ONLY — never linked into release builds. Provides:

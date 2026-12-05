@@ -168,7 +168,7 @@ fn claude_settings_preexisting_hooks_merge_preserves_foreign() {
     .expect("claude install #1");
     assert!(r1.changed_any(), "first install must change the file");
     let f1 = &r1.files[0];
-    assert!(f1.created == false);
+    assert!(!f1.created);
     assert!(f1.backup.is_some(), ".bak must be taken before modifying");
     // .bak is byte-identical to the pre-merge file.
     assert_eq!(
@@ -631,7 +631,7 @@ fn hook_stdin_malformed_garbage_truncated_always_exit_zero() {
     ];
     // Oversized: > MAX_STDIN_BYTES (64 KiB) — must truncate+no-op, exit 0.
     let mut big = b"{\"hook_event_name\":\"SessionStart\",\"pad\":\"".to_vec();
-    big.extend(std::iter::repeat(b'a').take(100 * 1024));
+    big.extend(std::iter::repeat_n(b'a', 100 * 1024));
     big.extend(b"\"}".iter());
     cases.push(("oversized 100KiB", big));
 

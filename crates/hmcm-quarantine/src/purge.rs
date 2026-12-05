@@ -413,6 +413,10 @@ fn delete_bulk(
     cap: u64,
     stats: &mut DeleteStats,
 ) -> Result<(), DeleteError> {
+    // Bulk recursion must honor the same entry cap as delete_node.
+    if stats.entries >= cap {
+        return Err(DeleteError::EntryCap);
+    }
     if e.is_symlink {
         fs.unlink_at(
             dirfd,

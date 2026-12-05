@@ -42,7 +42,7 @@ pub fn basis_ok(basis: &str) -> bool {
 fn contains_banned_phrase(lower: &str) -> bool {
     BANNED_PHRASES.iter().any(|p| {
         lower.match_indices(p).any(|(i, _)| {
-            let bounded = |c: Option<char>| c.map_or(true, |c| !c.is_ascii_alphanumeric());
+            let bounded = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphanumeric());
             bounded(lower[..i].chars().next_back()) && bounded(lower[i + p.len()..].chars().next())
         })
     })

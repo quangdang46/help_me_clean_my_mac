@@ -1,3 +1,14 @@
+// Spec-note formatting, wide typed callbacks, and hand-written retry loops are
+// intentional; keep clippy focused on correctness and safety invariants.
+#![allow(clippy::doc_lazy_continuation, clippy::doc_overindented_list_items)]
+#![allow(clippy::cloned_ref_to_slice_refs, clippy::manual_clamp)]
+#![allow(
+    clippy::manual_try_fold,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+#![cfg_attr(test, allow(clippy::field_reassign_with_default))]
+
 //! hmcm — one binary: daemon, CLI, IPC server/client, hooks, doctor.
 //!
 //! Module map (beads):

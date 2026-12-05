@@ -648,7 +648,7 @@ mod tests {
         let fs = FakeFs::new();
         fs.insert_dir("/root");
         for i in 0..10 {
-            fs.insert_file(&format!("/root/f{i}"), b"x");
+            fs.insert_file(format!("/root/f{i}"), b"x");
         }
         let canon = fs.canonicalize(Path::new("/root")).unwrap();
         let fp = fp_for(&fs, &canon);
@@ -662,7 +662,7 @@ mod tests {
         let fs = FakeFs::new();
         fs.insert_dir("/root");
         for i in 0..10_000 {
-            fs.insert_file(&format!("/root/f{i}"), b"x");
+            fs.insert_file(format!("/root/f{i}"), b"x");
         }
         let canon = fs.canonicalize(Path::new("/root")).unwrap();
         let fp = fp_for(&fs, &canon);

@@ -5,7 +5,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Wall-clock timestamp, milliseconds since unix epoch.
 /// Serialized as integer millis everywhere; RFC3339 rendering is a
 /// presentation-layer concern (store/bin), never used for TTL math.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct Timestamp(pub i64);
 
@@ -22,21 +24,18 @@ impl Timestamp {
     pub fn as_millis(self) -> i64 {
         self.0
     }
+    // Kept as named helpers: callers use them for TTL arithmetic, not std::ops semantics.
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, d: Duration) -> Self {
         Timestamp(self.0 + d.as_millis() as i64)
     }
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, other: Timestamp) -> Duration {
         Duration::from_millis((self.0 - other.0).max(0) as u64)
     }
     /// Days difference (floating), for idle-day thresholds.
     pub fn days_since(self, earlier: Timestamp) -> f64 {
         (self.0 - earlier.0) as f64 / 86_400_000.0
-    }
-}
-
-impl Default for Timestamp {
-    fn default() -> Self {
-        Timestamp(0)
     }
 }
 

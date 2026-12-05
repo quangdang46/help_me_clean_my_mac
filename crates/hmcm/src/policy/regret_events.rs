@@ -117,7 +117,7 @@ mod tests {
     fn record_persists_authoritative_regret_event() {
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _rec) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _rec) = Store::open(dir.path(), clock.clone()).unwrap();
         let mut t = tracker();
         let cell = cell_for("safe", "executed", "npm_cache");
         let sig = RegretSignal {
@@ -150,7 +150,7 @@ mod tests {
     fn record_clean_does_not_trip_regret_zero() {
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _rec) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _rec) = Store::open(dir.path(), clock.clone()).unwrap();
         let mut t = tracker();
         let cell = cell_for("safe", "executed", "npm_cache");
         for i in 0..3 {
@@ -186,7 +186,7 @@ mod tests {
     fn record_regret_fails_regret_zero() {
         let dir = tempfile::tempdir().unwrap();
         let clock = manual_clock();
-        let (store, _rec) = Store::open(&dir.path().to_path_buf(), clock.clone()).unwrap();
+        let (store, _rec) = Store::open(dir.path(), clock.clone()).unwrap();
         let mut t = tracker();
         let sig = RegretSignal {
             cell: cell_for("safe", "quarantine", "unknown"),

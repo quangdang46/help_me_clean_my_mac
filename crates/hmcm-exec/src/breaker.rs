@@ -26,7 +26,7 @@ pub enum BreakerState {
     HalfOpen,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct KindState {
     /// Consecutive failures since last success.
     consecutive_failures: u32,
@@ -34,16 +34,6 @@ struct KindState {
     open_until_mono_ms: Option<u64>,
     /// A half-open probe is currently in flight.
     probe_in_flight: bool,
-}
-
-impl Default for KindState {
-    fn default() -> Self {
-        KindState {
-            consecutive_failures: 0,
-            open_until_mono_ms: None,
-            probe_in_flight: false,
-        }
-    }
 }
 
 pub struct CircuitBreaker {

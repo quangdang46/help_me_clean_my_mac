@@ -349,6 +349,7 @@ impl VolCapabilities {
     /// `VOL_CAP_INT_CLONE`. NB: named `clone` deliberately — pal.rs calls
     /// `caps.clone()` for this capability check; it shadows `Clone::clone`
     /// (this type is `Copy`, so the inherent method wins).
+    #[allow(clippy::should_implement_trait)]
     pub fn clone(&self) -> bool {
         self.has(1, VOL_CAP_INT_CLONE)
     }

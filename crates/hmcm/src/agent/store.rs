@@ -190,7 +190,7 @@ mod tests {
     fn store_backed_roundtrip_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let clock = hmcm_testkit::manual_clock();
-        let (store, _) = hmcm_store::Store::open(&dir.path().to_path_buf(), clock).unwrap();
+        let (store, _) = hmcm_store::Store::open(dir.path(), clock).unwrap();
         let ls = StoreLeaseStore::new(store.clone());
 
         let r = sample();
@@ -204,7 +204,7 @@ mod tests {
         drop(ls);
         drop(store);
         let clock2 = hmcm_testkit::manual_clock();
-        let (store2, _) = hmcm_store::Store::open(&dir.path().to_path_buf(), clock2).unwrap();
+        let (store2, _) = hmcm_store::Store::open(dir.path(), clock2).unwrap();
         let ls2 = StoreLeaseStore::new(store2);
         assert_eq!(ls2.load_all().unwrap().len(), 1);
 

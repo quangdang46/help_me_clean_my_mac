@@ -1255,13 +1255,13 @@ mod tests {
 
     #[test]
     fn codesign_adhoc_warns() {
-        assert_eq!(codesign_check(Some("adhoc")).warn, true);
+        assert!(codesign_check(Some("adhoc")).warn);
         assert_eq!(codesign_check(Some("signed")).ok, Some(true));
     }
 
     #[test]
     fn disk_check_warns_below_10pct() {
-        assert_eq!(disk_check(42.0, "/x").warn, false);
-        assert_eq!(disk_check(5.0, "/x").warn, true);
+        assert!(!disk_check(42.0, "/x").warn);
+        assert!(disk_check(5.0, "/x").warn);
     }
 }

@@ -1,3 +1,6 @@
+// Fixtures use spec-shaped structs and explicit field setup.
+#![allow(clippy::field_reassign_with_default, clippy::type_complexity)]
+
 //! End-to-end replay test with the REAL classifier: `hmcm_scan::decide`
 //! (bead avk; spec S23.8/S32). Records an EvidenceBundle + DecisionCtx
 //! snapshot + Verdict to a fixture via hmcm-testkit, replays through
@@ -148,8 +151,7 @@ fn scan_decider(policy_under_test: StaticPolicy) -> impl Fn(&ReplayCase) -> Resu
         let snap: DecisionCtxSnapshot = serde_json::from_value(case.decision.clone())
             .map_err(|e| format!("decision deserialize: {e}"))?;
         let ctx = snap.restore(Arc::new(policy_under_test.clone()));
-        Ok(serde_json::to_value(decide(&bundle, &ctx))
-            .map_err(|e| format!("verdict serialize: {e}"))?)
+        serde_json::to_value(decide(&bundle, &ctx)).map_err(|e| format!("verdict serialize: {e}"))
     }
 }
 

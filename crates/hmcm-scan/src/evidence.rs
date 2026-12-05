@@ -295,7 +295,7 @@ mod tests {
     use super::*;
     use crate::classify::{ClassOutcome, Classification, ClassifyStep};
     use hmcm_core::clock::Timestamp;
-    use hmcm_core::skipreason::SkipReason;
+
     use hmcm_core::verdict::{
         AdapterClass, ArtifactCategory, Certainty, ReviewLevel, Tier, Verdict,
     };
