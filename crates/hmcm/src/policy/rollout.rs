@@ -70,8 +70,17 @@ pub fn ledger_records(dir: &Path, kinds: &[&str]) -> Result<Vec<LedgerRecord>, H
     Ok(out)
 }
 
-fn records_for_report(dir: &Path) -> Result<Vec<LedgerRecord>, HmcmError> {
-    ledger_records(dir, REPORT_KINDS)
+/// Stream report-kind records one segment at a time. Gate reports only
+/// aggregate counts and ids; materializing a multi-GB ledger as one Vec
+/// would breach the daemon memory budget.
+fn for_each_report_record<F>(dir: &Path, mut visit: F) -> Result<(), HmcmError>
+where
+    F: FnMut(&LedgerRecord) -> Result<(), HmcmError>,
+{
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    Ledger::open(dir)?.for_each_range(i64::MIN, i64::MAX, REPORT_KINDS, |rec| visit(rec))
 }
 
 // ---------------------------------------------------------------------------
@@ -174,14 +183,12 @@ pub struct SoakReport {
 /// Phase-1 soak gate over `<data_root>/ledger` (or any ledger dir).
 /// `required_days` defaults to [`SOAK_REQUIRED_DAYS`] at call sites.
 pub fn soak_report(ledger_dir: &Path, required_days: u64) -> Result<SoakReport, HmcmError> {
-    let recs = records_for_report(ledger_dir)?;
-
     let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_status: BTreeMap<String, u64> = BTreeMap::new();
     let mut mutating = 0u64;
     let mut first_ts: Option<i64> = None;
     let mut last_ts: Option<i64> = None;
-    for r in &recs {
+    for_each_report_record(ledger_dir, |r| {
         *by_kind.entry(r.kind.clone()).or_insert(0) += 1;
         if r.kind == kinds::CLEAN_OP {
             let st = op_status(r);
@@ -192,7 +199,8 @@ pub fn soak_report(ledger_dir: &Path, required_days: u64) -> Result<SoakReport, 
         }
         first_ts = Some(first_ts.map_or(r.ts_ms, |f: i64| f.min(r.ts_ms)));
         last_ts = Some(last_ts.map_or(r.ts_ms, |l: i64| l.max(r.ts_ms)));
-    }
+        Ok(())
+    })?;
     let span_ms = match (first_ts, last_ts) {
         (Some(f), Some(l)) => (l - f).max(0),
         _ => 0,
@@ -309,19 +317,18 @@ pub fn phase2_exit_report(
     ledger_dir: &Path,
     criteria: &Phase2Criteria,
 ) -> Result<Phase2Report, HmcmError> {
-    let recs = records_for_report(ledger_dir)?;
-
     let mut by_status: BTreeMap<String, u64> = BTreeMap::new();
     let mut committed = 0u64;
-    // op_id → last-seen status (records sorted by seq).
-    let mut last_status: HashMap<String, String> = HashMap::new();
+    // op_id → (highest seq seen, status at that seq). Seq guard keeps the
+    // result correct even if segment enumeration is ever out of order.
+    let mut last_status: HashMap<String, (u64, String)> = HashMap::new();
     let mut verification_op_ids: BTreeSet<String> = BTreeSet::new();
     let mut verification_records = 0u64;
     let mut confirmed_reclaimed = 0u64;
     let mut restore_roundtrips = 0u64;
     let mut regret_events = 0u64;
 
-    for r in &recs {
+    for_each_report_record(ledger_dir, |r| {
         match r.kind.as_str() {
             kinds::CLEAN_OP => {
                 let st = op_status(r).to_string();
@@ -330,7 +337,12 @@ pub fn phase2_exit_report(
                     committed += 1;
                 }
                 if let Some(id) = op_id(r) {
-                    last_status.insert(id.to_string(), st);
+                    let entry = last_status
+                        .entry(id.to_string())
+                        .or_insert((0, String::new()));
+                    if r.seq >= entry.0 {
+                        *entry = (r.seq, st);
+                    }
                 }
             }
             kinds::VERIFICATION => {
@@ -369,18 +381,19 @@ pub fn phase2_exit_report(
             }
             _ => {}
         }
-    }
+        Ok(())
+    })?;
 
     // verified_ops = committed ops with ≥1 verification record.
     let verified_ops = last_status
         .iter()
-        .filter(|(id, st)| st.as_str() == "committed" && verification_op_ids.contains(*id))
+        .filter(|(id, (_, st))| st == "committed" && verification_op_ids.contains(*id))
         .count() as u64;
 
     // Unexplained bad outcomes: final status bad AND no verification record.
     let mut unexplained: Vec<String> = last_status
         .iter()
-        .filter(|(id, st)| {
+        .filter(|(id, (_, st))| {
             BAD_FINAL_STATES.contains(&st.as_str()) && !verification_op_ids.contains(*id)
         })
         .map(|(id, _)| id.clone())

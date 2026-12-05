@@ -384,17 +384,37 @@ impl Ledger {
         kinds: &[&str],
     ) -> Result<Vec<LedgerRecord>, HmcmError> {
         let mut out = Vec::new();
+        self.for_each_range(from_ms, to_ms, kinds, |rec| {
+            out.push(rec.clone());
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Stream records in [from,to) one segment at a time. Aggregators that
+    /// only need counts/op ids must use this instead of `read_range`: a
+    /// multi-GB ledger must not be materialized as one giant `Vec`.
+    pub fn for_each_range<F>(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+        kinds: &[&str],
+        mut visit: F,
+    ) -> Result<(), HmcmError>
+    where
+        F: FnMut(&LedgerRecord) -> Result<(), HmcmError>,
+    {
         for (_, path, gz) in all_segment_files(&self.dir, &self.archive_dirs())? {
             // A segment may be archived/rotated between listing and
             // read — NotFound means it left the active dir, not lost.
             match read_segment(&path, gz) {
                 Ok(recs) => {
-                    for rec in recs {
+                    for rec in &recs {
                         if rec.ts_ms >= from_ms
                             && rec.ts_ms < to_ms
                             && kinds.contains(&rec.kind.as_str())
                         {
-                            out.push(rec);
+                            visit(rec)?;
                         }
                     }
                 }
@@ -402,7 +422,7 @@ impl Ledger {
                 Err(e) => return Err(e),
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Archive dirs that may hold `.jsonl.gz` segments, existing ones
@@ -663,3 +683,48 @@ fn gzip_segment_to(src: &Path, dst: &Path) -> Result<(), HmcmError> {
 }
 
 pub type LedgerHandle = std::sync::Arc<std::sync::Mutex<Ledger>>;
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use hmcm_core::clock::SystemClock;
+
+    #[test]
+    fn stream_range_matches_read_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let clock = SystemClock::new();
+        for (kind, name) in [
+            (kinds::CANDIDATE, "a"),
+            (kinds::DECISION, "skip"),
+            (kinds::CANDIDATE, "b"),
+        ] {
+            ledger
+                .append(
+                    kind,
+                    serde_json::json!({"name": name})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    &clock,
+                    true,
+                )
+                .unwrap();
+        }
+        let batch = ledger
+            .read_range(i64::MIN, i64::MAX, &[kinds::CANDIDATE])
+            .unwrap();
+        let mut streamed = Vec::new();
+        ledger
+            .for_each_range(i64::MIN, i64::MAX, &[kinds::CANDIDATE], |rec| {
+                streamed.push(rec.clone());
+                Ok(())
+            })
+            .unwrap();
+        let seqs = |rs: &[LedgerRecord]| rs.iter().map(|r| r.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&batch), seqs(&streamed));
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed[0].payload["name"], "a");
+        assert_eq!(streamed[1].payload["name"], "b");
+    }
+}
