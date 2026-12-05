@@ -124,10 +124,32 @@ use hmcm::scheduler::{
 /// (live stall on 58617, bead ilj).
 const LEDGER_MAINTENANCE_COOLDOWN_MS: u64 = 60 * 60 * 1000;
 
-/// A gate-report worker is in-process: a marker left `running` across a
-/// daemon restart has no worker behind it. Re-run after this ceiling
-/// (generous for multi-GB ledgers, bounded for operators).
-const GATE_REPORT_STALE_MS: i64 = 10 * 60 * 1000;
+/// A gate-report worker is in-process. A `running` marker belongs to a live
+/// worker only while the owning daemon process is alive; an age ceiling would
+/// spawn duplicate workers on multi-GB ledgers and never let one finish.
+fn gate_report_running_for_owner(v: &Value, pid: u32) -> bool {
+    v.get("status").and_then(Value::as_str) == Some("running")
+        && v.get("owner_pid").and_then(Value::as_u64) == Some(pid as u64)
+}
+
+#[cfg(test)]
+mod gate_report_tests {
+    use super::*;
+
+    #[test]
+    fn running_marker_is_stale_only_for_another_owner() {
+        let mine = json!({"status":"running","owner_pid":std::process::id()});
+        let other = json!({"status":"running","owner_pid":std::process::id() + 1});
+        let legacy = json!({"status":"running","started_ms":0});
+        assert!(gate_report_running_for_owner(&mine, std::process::id()));
+        assert!(!gate_report_running_for_owner(&other, std::process::id()));
+        assert!(!gate_report_running_for_owner(&legacy, std::process::id()));
+        assert!(!gate_report_running_for_owner(
+            &json!({"status":"ok","owner_pid":std::process::id()}),
+            std::process::id()
+        ));
+    }
+}
 
 /// Bead a8i: bounded auto-review work queue. `push` never blocks on
 /// reviewer CLIs — it does a short lock, then notifies one sleeping
@@ -5255,36 +5277,34 @@ impl DaemonDispatcher {
         let key = format!("soak:{days}");
         let meta_key = format!("hmcm.gate_report.{key}");
         let now_ms = self.daemon.clock.wall().as_millis();
+        let pid = std::process::id();
         if let Ok(Some(raw)) = self.daemon.store.meta_get(&meta_key) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if gate_report_running_for_owner(&v, pid) {
+                    return Ok(json!({"accepted": true, "running": true, "key": key}));
+                }
                 if v.get("status").and_then(Value::as_str) != Some("running") {
                     return Ok(v);
-                }
-                // A worker dies with its daemon process. A marker left
-                // "running" across a restart (or longer than the scan
-                // ceiling) is stale — re-run instead of polling forever.
-                let started = v
-                    .get("started_ms")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MIN);
-                if now_ms.saturating_sub(started) < GATE_REPORT_STALE_MS {
-                    return Ok(json!({"accepted": true, "running": true, "key": key}));
                 }
             }
         }
         let _ = self.daemon.store.meta_set(
             &meta_key,
-            &json!({"status":"running","key":key,"started_ms":now_ms}).to_string(),
+            &json!({"status":"running","key":key,"started_ms":now_ms,"owner_pid":pid}).to_string(),
         );
         let dir = self.daemon.store.ledger_dir().clone();
         let store = self.daemon.store.clone();
         let mk = meta_key.clone();
         std::thread::spawn(move || {
-            let v = match policy::rollout::soak_report(&dir, days)
-                .and_then(|r| serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json))
-            {
-                Ok(v) => v,
-                Err(e) => json!({"status":"error","error": e.to_string()}),
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                policy::rollout::soak_report(&dir, days).and_then(|r| {
+                    serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json)
+                })
+            }));
+            let v = match result {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => json!({"status":"error","error": e.to_string()}),
+                Err(_) => json!({"status":"error","error":"gate report worker panicked"}),
             };
             let _ = store.meta_set(&mk, &v.to_string());
         });
@@ -5301,33 +5321,34 @@ impl DaemonDispatcher {
         let key = format!("phase2:{}", criteria.min_verified_ops);
         let meta_key = format!("hmcm.gate_report.{key}");
         let now_ms = self.daemon.clock.wall().as_millis();
+        let pid = std::process::id();
         if let Ok(Some(raw)) = self.daemon.store.meta_get(&meta_key) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if gate_report_running_for_owner(&v, pid) {
+                    return Ok(json!({"accepted": true, "running": true, "key": key}));
+                }
                 if v.get("status").and_then(Value::as_str) != Some("running") {
                     return Ok(v);
-                }
-                let started = v
-                    .get("started_ms")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MIN);
-                if now_ms.saturating_sub(started) < GATE_REPORT_STALE_MS {
-                    return Ok(json!({"accepted": true, "running": true, "key": key}));
                 }
             }
         }
         let _ = self.daemon.store.meta_set(
             &meta_key,
-            &json!({"status":"running","key":key,"started_ms":now_ms}).to_string(),
+            &json!({"status":"running","key":key,"started_ms":now_ms,"owner_pid":pid}).to_string(),
         );
         let dir = self.daemon.store.ledger_dir().clone();
         let store = self.daemon.store.clone();
         let mk = meta_key.clone();
         std::thread::spawn(move || {
-            let v = match policy::rollout::phase2_exit_report(&dir, &criteria)
-                .and_then(|r| serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json))
-            {
-                Ok(v) => v,
-                Err(e) => json!({"status":"error","error": e.to_string()}),
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                policy::rollout::phase2_exit_report(&dir, &criteria).and_then(|r| {
+                    serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json)
+                })
+            }));
+            let v = match result {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => json!({"status":"error","error": e.to_string()}),
+                Err(_) => json!({"status":"error","error":"gate report worker panicked"}),
             };
             let _ = store.meta_set(&mk, &v.to_string());
         });
