@@ -119,6 +119,10 @@ const _: () = {
     assert!(consts::ENOTCAPABLE == 107);
 };
 
+fn is_eintr() -> bool {
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+}
+
 /// `openat(dirfd, name, flags, mode)`.
 ///
 /// `flags`/`mode` pass through raw — compose with [`consts`] plus
@@ -132,8 +136,12 @@ pub fn openat(dirfd: RawFd, name: &CStr, flags: libc::c_int, mode: libc::mode_t)
     // caller's contract (documented above); variadic `mode` is always
     // supplied as `c_int` (C default argument promotion of `mode_t`),
     // which openat ignores unless O_CREAT/O_TMPFILE is set.
-    let ret = unsafe { libc::openat(dirfd, name.as_ptr(), flags, mode as libc::c_int) };
-    check(ret, "openat").map(|fd| fd as RawFd)
+    loop {
+        let ret = unsafe { libc::openat(dirfd, name.as_ptr(), flags, mode as libc::c_int) };
+        if ret >= 0 || !is_eintr() {
+            return check(ret, "openat").map(|fd| fd as RawFd);
+        }
+    }
 }
 
 /// `unlinkat(dirfd, name, flags)`.
@@ -195,6 +203,10 @@ pub fn renameatx_np(
 pub fn fstatat(dirfd: RawFd, name: &CStr, stat: &mut libc::stat, flags: libc::c_int) -> Result<()> {
     // SAFETY: `name` NUL-terminated via CStr; `stat` is a valid out
     // pointer for the duration of the call; `dirfd` per caller contract.
-    let ret = unsafe { libc::fstatat(dirfd, name.as_ptr(), stat, flags) };
-    check(ret, "fstatat").map(|_| ())
+    loop {
+        let ret = unsafe { libc::fstatat(dirfd, name.as_ptr(), stat, flags) };
+        if ret >= 0 || !is_eintr() {
+            return check(ret, "fstatat").map(|_| ());
+        }
+    }
 }

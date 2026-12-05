@@ -144,7 +144,12 @@ fn fgetpath(fd: RawFd) -> Result<PathBuf, MacOsError> {
     // SAFETY: buf is writable for the call; F_GETPATH writes a
     // NUL-terminated path or fails. `fd` validity is the caller's
     // contract (EBADF surfaces as an error, never UB).
-    let ret = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr() as *mut libc::c_void) };
+    let ret = loop {
+        let r = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr() as *mut libc::c_void) };
+        if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break r;
+        }
+    };
     if ret != 0 {
         return Err(crate::error::last_errno("fcntl(F_GETPATH)"));
     }
@@ -1048,14 +1053,25 @@ impl FsOps for MacOsPal {
     }
 
     fn canonicalize(&self, path: &Path) -> Result<PathBuf, HmcmError> {
-        std::fs::canonicalize(path).map_err(HmcmError::Io)
+        loop {
+            match std::fs::canonicalize(path) {
+                Ok(p) => return Ok(p),
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(e) => return Err(HmcmError::Io(e)),
+            }
+        }
     }
 
     fn statfs(&self, path: &Path) -> Result<StatFs, HmcmError> {
         let c = cstr_path(path).map_err(to_hmcm)?;
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: c NUL-terminated; st is a valid out-pointer.
-        let ret = unsafe { libc::statfs(c.as_ptr(), &mut st) };
+        let ret = loop {
+            let r = unsafe { libc::statfs(c.as_ptr(), &mut st) };
+            if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break r;
+            }
+        };
         if ret != 0 {
             return Err(to_hmcm(crate::error::last_errno("statfs")));
         }

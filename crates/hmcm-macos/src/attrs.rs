@@ -1054,6 +1054,9 @@ where
         let ret = call(&mut buf);
         if ret < 0 {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EINTR {
+                continue;
+            }
             if errno == libc::ERANGE && cap < (1 << 20) {
                 cap *= 4;
                 continue;

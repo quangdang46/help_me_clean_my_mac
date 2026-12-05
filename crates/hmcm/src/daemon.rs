@@ -1070,6 +1070,19 @@ impl Daemon {
             s.scheduler.plan_tick(&self.cfg, &input)
         };
 
+        // ponytail: a user-requested scan must not starve behind the
+        // (potentially very long) boot reconcile sweep — run Scan first.
+        let actions = {
+            let mut scans: Vec<_> =
+                actions.iter().filter(|a| matches!(a, TickAction::Scan(_))).copied().collect();
+            let mut rest: Vec<_> = actions
+                .into_iter()
+                .filter(|a| !matches!(a, TickAction::Scan(_)))
+                .collect();
+            scans.append(&mut rest);
+            scans
+        };
+
         for action in actions {
             match action {
                 TickAction::Scan(kind) => {

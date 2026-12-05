@@ -47,7 +47,12 @@ use hmcm_core::volume::FsCaps;
 /// hazards. Caller owns the returned fd.
 fn dup_cloexec(fd: i32) -> Result<i32, HmcmError> {
     // SAFETY: fcntl on a valid fd; F_DUPFD_CLOEXEC is standard on macOS.
-    let ret = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    let ret = loop {
+        let r = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if r >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break r;
+        }
+    };
     if ret < 0 {
         return Err(HmcmError::Io(io::Error::last_os_error()));
     }
