@@ -102,19 +102,45 @@ impl QuarantineTxn for NoQuarantine {
 
 /// Bridge: expose a `QuarantineTxn` through the `L4Hooks` surface so the
 /// daemon can wire ONE object for both L4 checks and dispatch mutations.
-/// Only the quarantine-related hooks delegate; everything else keeps the
-/// `L4Hooks` defaults — if the daemon also needs real proc/lease/volume
-/// hooks it must compose them itself (GAP: a two-field composite
-/// `{inner_hooks, quarantine}` is the natural next step once the daemon
-/// wiring lands).
-pub struct QuarantineL4Hooks(pub std::sync::Arc<dyn QuarantineTxn>);
+/// Quarantine hooks come from the txn; everything else delegates to
+/// `inner` (the daemon's real proc/lease/volume hooks). Bead q90 made
+/// L4 fail closed without volume_view, so an inner-less bridge would
+/// silently block every quarantine move — delegation is mandatory.
+pub struct QuarantineL4Hooks {
+    pub txn: std::sync::Arc<dyn QuarantineTxn>,
+    pub inner: std::sync::Arc<dyn crate::revalidate::L4Hooks>,
+}
 
 impl crate::revalidate::L4Hooks for QuarantineL4Hooks {
+    fn leases(&self) -> Vec<hmcm_core::Lease> {
+        self.inner.leases()
+    }
+    fn open_files(&self) -> Result<Vec<hmcm_core::traits::ProcPathRef>, HmcmError> {
+        self.inner.open_files()
+    }
+    fn open_files_stale(&self) -> bool {
+        self.inner.open_files_stale()
+    }
+    fn refresh_open_files(&self) -> Result<(), HmcmError> {
+        self.inner.refresh_open_files()
+    }
+    fn policy_recheck(
+        &self,
+        op: &hmcm_core::CleanOp,
+    ) -> Result<(), hmcm_core::SkipReason> {
+        self.inner.policy_recheck(op)
+    }
+    fn volume_view(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<crate::revalidate::VolumeView, HmcmError> {
+        self.inner.volume_view(path)
+    }
     fn quarantine_move_safe(&self, path: &Path) -> Result<bool, HmcmError> {
-        self.0.move_safe(path)
+        self.txn.move_safe(path)
     }
     fn check_in_quarantine(&self, entry_id: &str) -> Result<bool, HmcmError> {
-        self.0.check_in_quarantine(entry_id)
+        self.txn.check_in_quarantine(entry_id)
     }
 }
 

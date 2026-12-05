@@ -1218,6 +1218,31 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    /// Bead q90: production binds a VolumeKey at plan time and L4 fails
+    /// closed without one — tests bind the same test key the hooks report.
+    fn test_volume_key() -> VolumeKey {
+        VolumeKey {
+            fstypename: "apfs".into(),
+            mount_uuid: Some("test-uuid".into()),
+            container_id: None,
+            mount_point_display: None,
+        }
+    }
+
+    struct TestHooks;
+    impl crate::revalidate::L4Hooks for TestHooks {
+        fn volume_view(
+            &self,
+            _path: &Path,
+        ) -> Result<crate::revalidate::VolumeView, hmcm_core::error::HmcmError> {
+            Ok(crate::revalidate::VolumeView {
+                key: test_volume_key(),
+                read_only: false,
+                caps: hmcm_core::volume::FsCaps::CLONE,
+            })
+        }
+    }
+
     /// Test limits: huge budgets + zero reserve so FakeFs's small statfs
     /// (~1.6GB avail) doesn't trip volume_reserve_breached.
     fn test_limits() -> ExecLimits {
@@ -1239,7 +1264,7 @@ mod tests {
             Arc::new(fs),
             store,
             clock,
-            Arc::new(crate::revalidate::NoopL4Hooks),
+            Arc::new(TestHooks),
             Arc::new(NoQuarantine),
             test_limits(),
         )
@@ -1262,6 +1287,7 @@ mod tests {
             OpExecContext {
                 mode: Mode::Enforce,
                 admitted_roots: vec![PathBuf::from("/")],
+                expected_volume: Some(test_volume_key()),
                 ..Default::default()
             },
             crate::cancel::never_cancel(),
@@ -1344,7 +1370,7 @@ mod tests {
             Arc::new(fs.clone()),
             store,
             clock,
-            Arc::new(crate::revalidate::NoopL4Hooks),
+            Arc::new(TestHooks),
             Arc::new(NoQuarantine),
             test_limits(),
         )
@@ -1411,7 +1437,10 @@ mod tests {
         // check_in_quarantine answers come from the txn impl
         let q: Arc<dyn QuarantineTxn> = Arc::new(Q);
         let hooks: Arc<dyn crate::revalidate::L4Hooks> =
-            Arc::new(crate::quarantine::QuarantineL4Hooks(q.clone()));
+            Arc::new(crate::quarantine::QuarantineL4Hooks {
+                txn: q.clone(),
+                inner: Arc::new(TestHooks),
+            });
         let mut engine =
             ExecEngine::new(Arc::new(fs), store, clock, hooks, q, test_limits()).with_settle_ms(0);
         let op = CleanOp::QuarantineMove {
@@ -1424,6 +1453,7 @@ mod tests {
         let ctx = OpExecContext {
             mode: Mode::Enforce,
             admitted_roots: vec![PathBuf::from("/")],
+            expected_volume: Some(test_volume_key()),
             est_bytes: 10,
             ..Default::default()
         };
@@ -1495,7 +1525,7 @@ commands = [
         let fs_arc: Arc<dyn hmcm_core::traits::FsOps> = Arc::new(fs);
         let hooks: Arc<dyn crate::revalidate::L4Hooks> =
             Arc::new(crate::toolprune::ToolPruneHooks::new(
-                Arc::new(crate::revalidate::NoopL4Hooks),
+                Arc::new(TestHooks),
                 registry,
                 runner,
                 fs_arc.clone(),

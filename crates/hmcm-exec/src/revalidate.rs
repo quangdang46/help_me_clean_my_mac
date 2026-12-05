@@ -84,10 +84,14 @@ pub trait L4Hooks: Send + Sync {
         false
     }
 
-    /// Trigger a fresh sweep (called when stale). Default: no-op — the
-    /// index is whatever `open_files()` last returned.
+    /// Trigger a fresh sweep (called when stale). Default: Err — an impl
+    /// that cannot refresh must say so, and L4 fails closed on Err
+    /// (bead hyi). Returning Ok(()) on a stale cache would silently
+    /// pass L4 with old process evidence.
     fn refresh_open_files(&self) -> Result<(), HmcmError> {
-        Ok(())
+        Err(HmcmError::Unsupported(
+            "open-file refresh not implemented by hooks".into(),
+        ))
     }
 
     /// policy.recheck(op, mode, pressure) → PolicyChanged if the policy
@@ -201,10 +205,10 @@ pub struct ToolRunOutput {
     pub duration_ms: u64,
 }
 
-/// Permissive hooks for tests: no leases, no open files, no volume view
-/// (volume check is skipped when the hook can't provide one — GAP: this
-/// is deliberately lenient for unit tests; production MUST wire a real
-/// volume_view or the volume check is a no-op).
+/// Permissive hooks for tests: no leases, no open files. NOTE (bead
+/// q90): there is NO volume leniency anymore — volume_view Err or a
+/// missing expected_volume fails L4 closed. Tests that reach the
+/// volume check must provide a real VolumeView.
 pub struct NoopL4Hooks;
 
 impl L4Hooks for NoopL4Hooks {}
@@ -414,8 +418,15 @@ fn revalidate_path_op(ctx: &L4Context, fp: &PathFingerprint) -> Result<(), SkipR
     }
 
     // ---- 9. open-file index (fresh if stale >60s) ------------------------
+    // Bead hyi: a stale cache must never be treated as fresh evidence.
+    // Refresh failure (or a still-stale index after refresh) aborts the op.
     if ctx.hooks.open_files_stale() {
-        let _ = ctx.hooks.refresh_open_files(); // best-effort; check below uses latest
+        ctx.hooks
+            .refresh_open_files()
+            .map_err(|_| SkipReason::OpenScanIncomplete)?;
+        if ctx.hooks.open_files_stale() {
+            return Err(SkipReason::OpenScanIncomplete);
+        }
     }
     let open_files = ctx
         .hooks
@@ -445,7 +456,9 @@ fn check_ancestors(fs: &dyn FsOps, canon: &Path) -> Result<(), SkipReason> {
     while let Some(dir) = cur {
         depth += 1;
         if depth > MAX_ANCESTOR_DEPTH {
-            break;
+            // Bead g0k: unchecked ancestors remain — cannot prove no
+            // marker/symlink above. Fail closed, never fall through to Ok.
+            return Err(SkipReason::IdentityUnavailable);
         }
         // .hmcm-protect marker on this ancestor?
         let marker = dir.join(".hmcm-protect");
@@ -459,7 +472,10 @@ fn check_ancestors(fs: &dyn FsOps, canon: &Path) -> Result<(), SkipReason> {
             Ok(Some(m)) if m.kind == EntryKind::Symlink => {
                 return Err(SkipReason::SymlinkEscape);
             }
-            Ok(_) => {}
+            // Bead g0k: Ok(None) = ancestor vanished/unprovable — not proof
+            // of "no symlink, no marker". Fail closed.
+            Ok(None) => return Err(SkipReason::IdentityUnavailable),
+            Ok(Some(_)) => {}
             Err(_) => return Err(SkipReason::IdentityUnavailable),
         }
         if dir == Path::new("/") {
@@ -473,11 +489,15 @@ fn check_ancestors(fs: &dyn FsOps, canon: &Path) -> Result<(), SkipReason> {
 /// Volume checks: same VolumeKey (when expected known), !read_only,
 /// caps non-empty (a volume reporting zero caps can't prove support).
 fn check_volume(ctx: &L4Context, canon: &Path) -> Result<(), SkipReason> {
+    // Bead q90: volume identity is mandatory in production. A missing
+    // expected_volume means the scan-time identity was never bound —
+    // fail closed instead of skipping the comparison (the old
+    // expected==None leniency leaked from tests into production).
+    if ctx.expected_volume.is_none() {
+        return Err(SkipReason::IdentityUnavailable);
+    }
     let view = match ctx.hooks.volume_view(canon) {
         Ok(v) => v,
-        // No volume info wired → cannot prove volume safety. Fail closed
-        // UNLESS expected_volume is also None (test leniency, documented).
-        Err(_) if ctx.expected_volume.is_none() => return Ok(()),
         Err(_) => return Err(SkipReason::IdentityUnavailable),
     };
     if view.read_only {
@@ -528,14 +548,37 @@ mod tests {
         )
     }
 
+    fn test_volume_key() -> VolumeKey {
+        VolumeKey {
+            fstypename: "apfs".into(),
+            mount_uuid: Some("test-uuid".into()),
+            container_id: None,
+            mount_point_display: None,
+        }
+    }
+
+    /// Hooks with a working volume view matching `test_volume_key()`
+    /// (bead q90 removed the expected_volume==None leniency, so tests
+    /// must bind a key like production).
+    struct VolHooks;
+    impl L4Hooks for VolHooks {
+        fn volume_view(&self, _path: &Path) -> Result<VolumeView, HmcmError> {
+            Ok(VolumeView {
+                key: test_volume_key(),
+                read_only: false,
+                caps: FsCaps::CLONE,
+            })
+        }
+    }
+
     fn ctx_for(fs: &FakeFs) -> L4Context {
         L4Context {
             fs: Arc::new(fs.clone()),
             now: hmcm_core::Timestamp::from_millis(1_000),
             mode: Mode::Enforce,
             admitted_roots: vec![PathBuf::from("/")],
-            expected_volume: None,
-            hooks: Arc::new(NoopL4Hooks),
+            expected_volume: Some(test_volume_key()),
+            hooks: Arc::new(VolHooks),
         }
     }
 
@@ -635,6 +678,13 @@ mod tests {
     fn active_lease_blocks() {
         struct LeaseHooks;
         impl L4Hooks for LeaseHooks {
+            fn volume_view(&self, _p: &Path) -> Result<VolumeView, HmcmError> {
+                Ok(VolumeView {
+                    key: test_volume_key(),
+                    read_only: false,
+                    caps: FsCaps::CLONE,
+                })
+            }
             fn leases(&self) -> Vec<Lease> {
                 vec![Lease {
                     path: PathBuf::from("/root"),
@@ -664,6 +714,13 @@ mod tests {
     fn open_file_blocks() {
         struct ProcHooks;
         impl L4Hooks for ProcHooks {
+            fn volume_view(&self, _p: &Path) -> Result<VolumeView, HmcmError> {
+                Ok(VolumeView {
+                    key: test_volume_key(),
+                    read_only: false,
+                    caps: FsCaps::CLONE,
+                })
+            }
             fn open_files(&self) -> Result<Vec<ProcPathRef>, HmcmError> {
                 Ok(vec![ProcPathRef {
                     pid: 1,
@@ -685,6 +742,74 @@ mod tests {
         assert_eq!(
             revalidate_l4(&dt_op(&canon, fp), &ctx),
             Err(SkipReason::ProcessUsing)
+        );
+    }
+
+    #[test]
+    fn missing_expected_volume_fails_closed() {
+        // Bead q90: no scan-time volume identity bound → cannot prove
+        // same-volume → IdentityUnavailable (never skip the check).
+        let fs = FakeFs::new();
+        fs.insert_dir("/root");
+        let canon = fs.canonicalize(Path::new("/root")).unwrap();
+        let fp = fp_for(&fs, &canon);
+        let mut ctx = ctx_for(&fs);
+        ctx.expected_volume = None;
+        assert_eq!(
+            revalidate_l4(&dt_op(&canon, fp), &ctx),
+            Err(SkipReason::IdentityUnavailable)
+        );
+    }
+
+    #[test]
+    fn stale_open_files_refresh_failure_fails_closed() {
+        // Bead hyi: stale cache + refresh Err → OpenScanIncomplete,
+        // never evaluate against the old index.
+        struct StaleHooks;
+        impl L4Hooks for StaleHooks {
+            fn volume_view(&self, _p: &Path) -> Result<VolumeView, HmcmError> {
+                Ok(VolumeView {
+                    key: test_volume_key(),
+                    read_only: false,
+                    caps: FsCaps::CLONE,
+                })
+            }
+            fn open_files_stale(&self) -> bool {
+                true
+            }
+            fn refresh_open_files(&self) -> Result<(), HmcmError> {
+                Err(HmcmError::Io(std::io::Error::from_raw_os_error(5)))
+            }
+        }
+        let fs = FakeFs::new();
+        fs.insert_dir("/root");
+        let canon = fs.canonicalize(Path::new("/root")).unwrap();
+        let fp = fp_for(&fs, &canon);
+        let mut ctx = ctx_for(&fs);
+        ctx.hooks = Arc::new(StaleHooks);
+        assert_eq!(
+            revalidate_l4(&dt_op(&canon, fp), &ctx),
+            Err(SkipReason::OpenScanIncomplete)
+        );
+    }
+
+    #[test]
+    fn deep_ancestor_path_fails_closed() {
+        // Bead g0k: more ancestors than MAX_ANCESTOR_DEPTH → the walk
+        // cannot finish → IdentityUnavailable, not Ok.
+        let fs = FakeFs::new();
+        let mut p = String::new();
+        for i in 0..80 {
+            p.push_str(&format!("/d{i}"));
+            fs.insert_dir(&p);
+        }
+        let canon = fs.canonicalize(Path::new(&p)).unwrap();
+        let fp = fp_for(&fs, &canon);
+        let mut ctx = ctx_for(&fs);
+        ctx.admitted_roots = vec![PathBuf::from("/")];
+        assert_eq!(
+            revalidate_l4(&dt_op(&canon, fp), &ctx),
+            Err(SkipReason::IdentityUnavailable)
         );
     }
 
