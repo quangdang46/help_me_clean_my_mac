@@ -856,6 +856,7 @@ impl Daemon {
             review_token_day: -1,
             review_tokens_today: 0,
             review_in_flight: 0,
+            gate_reports: HashMap::new(),
         }));
 
         // 10. Lease manager — persisted via StoreLeaseStore.
@@ -4932,20 +4933,69 @@ impl DaemonDispatcher {
     fn replay(&self, req: &Request) -> Result<Value, IpcError> {
         let from = req.args.get("from").and_then(Value::as_i64).unwrap_or(i64::MIN);
         let to = req.args.get("to").and_then(Value::as_i64).unwrap_or(i64::MAX);
-        let kinds = ["candidate", "decision"];
+        let limit = req
+            .args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .min(1000) as usize;
         let dir = self.daemon.store.ledger_dir().clone();
-        let rows = std::thread::spawn(move || hmcm_store::ledger::Ledger::open(&dir).and_then(|l| l.read_range(from, to, &kinds)))
-            .join()
-            .map_err(|_| IpcError::protocol(codes::E_JOURNAL, "replay panicked".to_string()))?
-            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("replay: {e}")))?;
-        let mut candidates = 0u64;
-        let mut decisions = 0u64;
-        let mut items = Vec::new();
-        for r in rows.into_iter().rev().take(200).collect::<Vec<_>>().into_iter().rev() {
-            if r.kind == "candidate" { candidates += 1; } else { decisions += 1; }
-            items.push(json!({"seq": r.seq, "ts_ms": r.ts_ms, "kind": r.kind, "payload": r.payload}));
-        }
-        Ok(json!({"from": from, "to": to, "candidates": candidates, "decisions": decisions, "items": items}))
+        let rows = std::thread::spawn(move || {
+            // Read newest segments first and stop once we have `limit`
+            // matching rows. Full-ledger scans are too slow on real
+            // machines (multi-GB ledgers).
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("ledger.") && n.ends_with(".jsonl"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            files.sort();
+            files.reverse();
+            let mut candidates = 0u64;
+            let mut decisions = 0u64;
+            let mut items: Vec<Value> = Vec::new();
+            'outer: for path in files {
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let mut lines: Vec<&str> = text.lines().collect();
+                lines.reverse();
+                for line in lines {
+                    let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                    let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+                    if kind != "candidate" && kind != "decision" {
+                        continue;
+                    }
+                    let ts = v.get("ts_ms").and_then(Value::as_i64).unwrap_or(0);
+                    if ts < from || ts >= to {
+                        continue;
+                    }
+                    if kind == "candidate" { candidates += 1; } else { decisions += 1; }
+                    items.push(json!({
+                        "seq": v.get("seq"),
+                        "ts_ms": ts,
+                        "kind": kind,
+                        "payload": v.get("payload").cloned().unwrap_or(Value::Null),
+                    }));
+                    if items.len() >= limit {
+                        break 'outer;
+                    }
+                }
+            }
+            items.reverse(); // chronological
+            Ok::<_, hmcm_core::error::HmcmError>((items, candidates, decisions))
+        })
+        .join()
+        .map_err(|_| IpcError::protocol(codes::E_JOURNAL, "replay panicked".to_string()))?
+        .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("replay: {e}")))?;
+        let (items, candidates, decisions) = rows;
+        Ok(json!({"from": from, "to": to, "candidates": candidates, "decisions": decisions, "items": items, "bounded": true}))
     }
 
     fn regret_report(&self) -> Result<Value, IpcError> {
@@ -5039,38 +5089,70 @@ impl DaemonDispatcher {
 
     /// Phase-1 gate (E13): ≥`days` (default 7) of candidates+verdicts+
     /// coverage with ZERO mutating clean_ops. args.days overrides.
+    /// Runs async because real ledgers can be multi-GB.
     fn soak_report(&self, req: &Request) -> Result<Value, IpcError> {
         let days = req
             .args
             .get("days")
             .and_then(Value::as_u64)
             .unwrap_or(policy::SOAK_REQUIRED_DAYS);
+        let key = format!("soak:{days}");
+        if let Some(v) = self.daemon.shared.lock().unwrap().gate_reports.get(&key).cloned() {
+            if v.get("status").and_then(Value::as_str) != Some("running") {
+                return Ok(v);
+            }
+            return Ok(json!({"accepted": true, "running": true, "key": key}));
+        }
+        {
+            let mut s = self.daemon.shared.lock().unwrap();
+            s.gate_reports.insert(key.clone(), json!({"status":"running","key":key}));
+        }
         let dir = self.daemon.store.ledger_dir().clone();
-        // Heavy: scans the full ledger (can be GBs). Run off the IPC
-        // handler thread to avoid dropping the client connection.
-        let report = std::thread::spawn(move || policy::rollout::soak_report(&dir, days))
-            .join()
-            .map_err(|_| IpcError::protocol(codes::E_JOURNAL, "soak_report panicked".to_string()))?
-            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("soak_report: {e}")))?;
-        serde_json::to_value(&report)
-            .map_err(|e| IpcError::Frame(format!("soak_report serialize: {e}")))
+        let shared = self.daemon.shared.clone();
+        let k = key.clone();
+        std::thread::spawn(move || {
+            let v = match policy::rollout::soak_report(&dir, days)
+                .and_then(|r| serde_json::to_value(&r).map_err(|e| hmcm_core::error::HmcmError::LedgerParse(e.to_string())))
+            {
+                Ok(v) => v,
+                Err(e) => json!({"status":"error","error": e.to_string()}),
+            };
+            shared.lock().unwrap().gate_reports.insert(k, v);
+        });
+        Ok(json!({"accepted": true, "running": true, "key": key}))
     }
 
     /// Phase-2 gate (E13): ≥50 verified ops, restore roundtrip, reclaim
     /// confirmed, regret=0 AND zero unexplained bad outcomes.
-    /// args.min_verified_ops overrides the default threshold.
     fn phase2_report(&self, req: &Request) -> Result<Value, IpcError> {
         let mut criteria = policy::Phase2Criteria::default();
         if let Some(n) = req.args.get("min_verified_ops").and_then(Value::as_u64) {
             criteria.min_verified_ops = n;
         }
+        let key = format!("phase2:{}", criteria.min_verified_ops);
+        if let Some(v) = self.daemon.shared.lock().unwrap().gate_reports.get(&key).cloned() {
+            if v.get("status").and_then(Value::as_str) != Some("running") {
+                return Ok(v);
+            }
+            return Ok(json!({"accepted": true, "running": true, "key": key}));
+        }
+        {
+            let mut s = self.daemon.shared.lock().unwrap();
+            s.gate_reports.insert(key.clone(), json!({"status":"running","key":key}));
+        }
         let dir = self.daemon.store.ledger_dir().clone();
-        let report = std::thread::spawn(move || policy::rollout::phase2_exit_report(&dir, &criteria))
-            .join()
-            .map_err(|_| IpcError::protocol(codes::E_JOURNAL, "phase2_report panicked".to_string()))?
-            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("phase2_report: {e}")))?;
-        serde_json::to_value(&report)
-            .map_err(|e| IpcError::Frame(format!("phase2_report serialize: {e}")))
+        let shared = self.daemon.shared.clone();
+        let k = key.clone();
+        std::thread::spawn(move || {
+            let v = match policy::rollout::phase2_exit_report(&dir, &criteria)
+                .and_then(|r| serde_json::to_value(&r).map_err(|e| hmcm_core::error::HmcmError::LedgerParse(e.to_string())))
+            {
+                Ok(v) => v,
+                Err(e) => json!({"status":"error","error": e.to_string()}),
+            };
+            shared.lock().unwrap().gate_reports.insert(k, v);
+        });
+        Ok(json!({"accepted": true, "running": true, "key": key}))
     }
 
     fn journal_tail(&self, req: &Request) -> Result<Value, IpcError> {
