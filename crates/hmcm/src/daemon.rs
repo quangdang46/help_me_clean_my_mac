@@ -207,8 +207,6 @@ pub struct DaemonShared {
     /// Count of review dispatches running daemon-wide right now —
     /// global bound alongside the per-request `max_concurrency` (0p2).
     pub review_in_flight: u32,
-    /// Async gate reports (soak/phase2) for large ledgers.
-    pub gate_reports: HashMap<String, Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -858,7 +856,6 @@ impl Daemon {
             review_token_day: -1,
             review_tokens_today: 0,
             review_in_flight: 0,
-            gate_reports: HashMap::new(),
         }));
 
         // 10. Lease manager — persisted via StoreLeaseStore.
@@ -5097,19 +5094,19 @@ impl DaemonDispatcher {
             .and_then(Value::as_u64)
             .unwrap_or(policy::SOAK_REQUIRED_DAYS);
         let key = format!("soak:{days}");
-        if let Some(v) = self.daemon.shared.lock().unwrap().gate_reports.get(&key).cloned() {
-            if v.get("status").and_then(Value::as_str) != Some("running") {
-                return Ok(v);
+        let meta_key = format!("hmcm.gate_report.{key}");
+        if let Ok(Some(raw)) = self.daemon.store.meta_get(&meta_key) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if v.get("status").and_then(Value::as_str) != Some("running") {
+                    return Ok(v);
+                }
             }
             return Ok(json!({"accepted": true, "running": true, "key": key}));
         }
-        {
-            let mut s = self.daemon.shared.lock().unwrap();
-            s.gate_reports.insert(key.clone(), json!({"status":"running","key":key}));
-        }
+        let _ = self.daemon.store.meta_set(&meta_key, &json!({"status":"running","key":key}).to_string());
         let dir = self.daemon.store.ledger_dir().clone();
-        let shared = self.daemon.shared.clone();
-        let k = key.clone();
+        let store = self.daemon.store.clone();
+        let mk = meta_key.clone();
         std::thread::spawn(move || {
             let v = match policy::rollout::soak_report(&dir, days)
                 .and_then(|r| serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json))
@@ -5117,7 +5114,7 @@ impl DaemonDispatcher {
                 Ok(v) => v,
                 Err(e) => json!({"status":"error","error": e.to_string()}),
             };
-            shared.lock().unwrap().gate_reports.insert(k, v);
+            let _ = store.meta_set(&mk, &v.to_string());
         });
         Ok(json!({"accepted": true, "running": true, "key": key}))
     }
@@ -5130,19 +5127,19 @@ impl DaemonDispatcher {
             criteria.min_verified_ops = n;
         }
         let key = format!("phase2:{}", criteria.min_verified_ops);
-        if let Some(v) = self.daemon.shared.lock().unwrap().gate_reports.get(&key).cloned() {
-            if v.get("status").and_then(Value::as_str) != Some("running") {
-                return Ok(v);
+        let meta_key = format!("hmcm.gate_report.{key}");
+        if let Ok(Some(raw)) = self.daemon.store.meta_get(&meta_key) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if v.get("status").and_then(Value::as_str) != Some("running") {
+                    return Ok(v);
+                }
             }
             return Ok(json!({"accepted": true, "running": true, "key": key}));
         }
-        {
-            let mut s = self.daemon.shared.lock().unwrap();
-            s.gate_reports.insert(key.clone(), json!({"status":"running","key":key}));
-        }
+        let _ = self.daemon.store.meta_set(&meta_key, &json!({"status":"running","key":key}).to_string());
         let dir = self.daemon.store.ledger_dir().clone();
-        let shared = self.daemon.shared.clone();
-        let k = key.clone();
+        let store = self.daemon.store.clone();
+        let mk = meta_key.clone();
         std::thread::spawn(move || {
             let v = match policy::rollout::phase2_exit_report(&dir, &criteria)
                 .and_then(|r| serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json))
@@ -5150,7 +5147,7 @@ impl DaemonDispatcher {
                 Ok(v) => v,
                 Err(e) => json!({"status":"error","error": e.to_string()}),
             };
-            shared.lock().unwrap().gate_reports.insert(k, v);
+            let _ = store.meta_set(&mk, &v.to_string());
         });
         Ok(json!({"accepted": true, "running": true, "key": key}))
     }
