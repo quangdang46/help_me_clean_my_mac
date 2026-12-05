@@ -288,6 +288,11 @@ impl Store {
                                 StoreCmd::SweepReplace { .. }
                                     | StoreCmd::SweepDeleteRoot { .. }
                                     | StoreCmd::SweepInsertChunk { .. }
+                                    // ilj: multi-segment gzip archiving
+                                    // runs to completion once started;
+                                    // demote behind normal cmds the same
+                                    // way bulk sweep chunks are.
+                                    | StoreCmd::LedgerArchive { .. }
                             )
                         });
                     for cmd in normal.into_iter().chain(bulk.drain(..)) {
@@ -433,7 +438,24 @@ impl Store {
                             let _ = reply.send(r);
                         }
                         StoreCmd::DbGc { reply } => {
-                            let r = db_gc(db.conn_mut());
+                            // ilj: VACUUM rewrites the whole index
+                            // (tens of minutes on multi-GB under disk
+                            // pressure) and cannot be preempted once
+                            // started — it used to wedge every cmd
+                            // queued behind it. Run the checkpoint +
+                            // freelist read inline (O(WAL), not
+                            // O(db)); when a VACUUM is genuinely
+                            // warranted, hand it to a detached thread
+                            // on its own read-write connection (the
+                            // u58 db-check pattern) and reply now with
+                            // the pre-vacuum freelist counts. The
+                            // VACUUM thread blocks behind the worker's
+                            // write txns via busy_timeout instead of
+                            // blocking them; the next DbGc sees the
+                            // reclaimed freelist. VACUUM is a
+                            // maintenance hint on a rebuildable index
+                            // — losing one at process exit is harmless.
+                            let r = db_gc(db.conn_mut(), &db_path_w);
                             let _ = reply.send(r);
                         }
                         StoreCmd::Checkpoint { reply } => {
@@ -608,16 +630,35 @@ impl Store {
     }
 
     /// §46: snapshot the sweep index for `root`.
+    ///
+    /// ilj: pure read — served on a dedicated read-only connection
+    /// instead of the single store worker. A snapshot over a ~2M-row
+    /// root materializes the whole result set and used to occupy the
+    /// worker for the full read, starving ledger appends behind it.
+    /// WAL mode lets this reader proceed concurrently with the
+    /// worker's writes (it sees the last committed state, same
+    /// snapshot semantics as the queued read had). Never writes —
+    /// `mode=ro` enforces it.
     pub fn sweep_snapshot(&self, root: &std::path::Path) -> Result<Vec<SweepIndexRow>, HmcmError> {
-        let (tx, rx) = channel();
-        self.tx
-            .send(StoreCmd::SweepSnapshot {
-                root: root.to_path_buf(),
-                reply: tx,
-            })
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        let conn = self.read_conn()?;
+        sweep_snapshot(&conn, root)
+    }
+
+    /// Dedicated read-only connection for pure reads that bypass the
+    /// store worker (ilj). WAL-aware `mode=ro` open — reads committed
+    /// frames via the shared -wal/-shm; the worker remains the sole
+    /// writer. `open_with_flags` read-only pattern reused from the
+    /// devin session poller.
+    fn read_conn(&self) -> Result<rusqlite::Connection, HmcmError> {
+        let uri = format!("file:{}?mode=ro", self.db_path.display());
+        let conn = rusqlite::Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| HmcmError::Internal(format!("store read open: {e}")))?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(|e| HmcmError::Internal(format!("store read busy_timeout: {e}")))?;
+        Ok(conn)
     }
 
     /// Upsert a lease record by lease_id.
@@ -1135,10 +1176,19 @@ fn wal_checkpoint(conn: &rusqlite::Connection) -> Result<CheckpointReport, HmcmE
     .map_err(|e| HmcmError::Internal(format!("wal_checkpoint: {e}")))
 }
 
-/// kx5 db_gc: WAL checkpoint + freelist report + VACUUM on the
-/// REBUILDABLE index (spec §22.1 — hmcm.db is derived state, never
-/// authoritative). Returns reclaimed-bytes estimate.
-fn db_gc(conn: &mut rusqlite::Connection) -> Result<DbGcReport, HmcmError> {
+/// kx5 db_gc: WAL checkpoint + freelist report on the REBUILDABLE
+/// index (spec §22.1 — hmcm.db is derived state, never authoritative).
+/// Returns reclaimed-bytes estimate.
+///
+/// ilj: VACUUM used to run inline here — a whole-DB rewrite on the
+/// single store worker, un-preemptible once started (tens of minutes
+/// on a multi-GB index under disk pressure; every queued cmd —
+/// ledger appends, sweep chunks, checkpoints — stalled behind it).
+/// Now the checkpoint + freelist read stay inline (bounded by WAL
+/// size + one pragma, not DB size) and a warranted VACUUM is handed
+/// to a detached thread with its own connection, replying with the
+/// pre-vacuum counts. Same pattern as the u58 async db-check open.
+fn db_gc(conn: &mut rusqlite::Connection, db_path: &std::path::Path) -> Result<DbGcReport, HmcmError> {
     let page_size: i64 = conn
         .query_row("PRAGMA page_size", [], |r| r.get(0))
         .map_err(|e| HmcmError::Internal(format!("db_gc page_size: {e}")))?;
@@ -1148,20 +1198,28 @@ fn db_gc(conn: &mut rusqlite::Connection) -> Result<DbGcReport, HmcmError> {
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .map_err(|e| HmcmError::Internal(format!("db_gc checkpoint: {e}")))?;
     // VACUUM rewrites the entire DB regardless of how much it would
-    // reclaim — on a multi-GB index that's tens of minutes inside the
-    // single store worker (58617 stall). Skip it when the freelist is
-    // too small to be worth the rewrite.
+    // reclaim — on a multi-GB index that's tens of minutes. Skip it
+    // when the freelist is too small to be worth the rewrite; when
+    // warranted, run it detached (see fn doc) so the worker keeps
+    // serving normal cmds meanwhile.
     let freelist_bytes = page_size * freelist_before;
     if freelist_bytes >= DB_GC_VACUUM_MIN_BYTES {
-        conn.execute_batch("VACUUM;")
-            .map_err(|e| HmcmError::Internal(format!("db_gc vacuum: {e}")))?;
+        let path = db_path.to_path_buf();
+        std::thread::Builder::new()
+            .name("hmcm-db-vacuum".into())
+            .spawn(move || match Db::open_fast(&path) {
+                Ok((mut vacuum_db, _)) => {
+                    if let Err(e) = vacuum_db.conn_mut().execute_batch("VACUUM;") {
+                        eprintln!("hmcm store: db_gc vacuum failed: {e}");
+                    }
+                }
+                Err(e) => eprintln!("hmcm store: db_gc vacuum open failed: {e}"),
+            })
+            .ok();
     }
-    let freelist_after: i64 = conn
-        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-        .unwrap_or(0);
     Ok(DbGcReport {
         freelist_before,
-        freelist_after,
-        bytes_reclaimed: page_size * (freelist_before - freelist_after).max(0),
+        freelist_after: freelist_before,
+        bytes_reclaimed: 0,
     })
 }

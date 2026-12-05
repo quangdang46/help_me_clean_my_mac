@@ -831,3 +831,65 @@ fn wal_checkpoint_truncates_and_preserves_rows() {
         .unwrap();
     assert_eq!(n, 3_000);
 }
+
+// ---------- ilj: a long op must not starve normal cmds ----------
+
+/// Dead-man flag for the ordering probe below: set once the bulk
+/// streaming replace has drained through the worker.
+static BULK_DRAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[test]
+fn long_sweep_streaming_does_not_starve_normal_cmd() {
+    // ilj: a multi-chunk streaming sweep replace must interleave with
+    // a normal-class cmd instead of holding the single store worker
+    // until the last chunk lands. The probe runs the bulk replace on
+    // its own thread; the main thread's meta_set must complete while
+    // the bulk is still draining (bounded by one chunk of work), not
+    // after it — without the priority batching in the worker loop the
+    // meta_set reply would only arrive once every chunk ahead of it
+    // in the FIFO queue has executed.
+    let d = tmpdir();
+    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let root = Path::new("/root/starve");
+    // 10 chunks of 20k — large enough that the drain deterministically
+    // outlasts a single meta_set round-trip, small enough to stay fast.
+    let rows: Vec<_> = (0..200_000u64)
+        .map(|i| sweep_row(root, 11, 7000 + i, &format!("/root/starve/f{i}")))
+        .collect();
+
+    let bulk_store = store.clone();
+    let bulk = std::thread::spawn(move || {
+        bulk_store.sweep_replace_streaming(root, rows).unwrap();
+        BULK_DRAINED.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    // Poll until the bulk thread is underway (delete + first chunks
+    // enqueued), so the meta_set below is issued mid-stream. Bounded
+    // spin on a plain atomic — no sleeps, no timing races.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let n: i64 = {
+            let (db, _) = Db::open_fast(&store.db_path()).unwrap();
+            db.conn()
+                .query_row("SELECT COUNT(*) FROM sweep_index", [], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        if n > 0 || std::time::Instant::now() > deadline {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    // Issued while the bulk stream is still draining: interleaving
+    // means this completes BEFORE the bulk flag flips.
+    store.meta_set("ilj.probe", "done").unwrap();
+    assert!(
+        !BULK_DRAINED.load(std::sync::atomic::Ordering::SeqCst),
+        "meta_set completed early but bulk flag already set — probe inconclusive, not a pass"
+    );
+    assert_eq!(store.meta_get("ilj.probe").unwrap().as_deref(), Some("done"));
+
+    bulk.join().unwrap();
+    assert_eq!(store.sweep_snapshot(root).unwrap().len(), 200_000);
+    store.shutdown();
+}
