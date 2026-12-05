@@ -5140,10 +5140,15 @@ mod tests {
     fn sweep_fingerprint_detects_changes() {
         let base = vec![row(1, 1, "/r/a", 1), row(1, 2, "/r/b", 2)];
         let fp = sweep_rows_fingerprint(&base);
-        // mtime change
+        // mtime-only change: deliberately IGNORED (touched-but-unchanged
+        // files must not force root rewrites — bead umi).
         let mut m = base.clone();
         m[0].mtime_ns = 99;
-        assert_ne!(fp, sweep_rows_fingerprint(&m));
+        assert_eq!(fp, sweep_rows_fingerprint(&m));
+        // size change still detected
+        let mut s = base.clone();
+        s[0].size_bytes += 1;
+        assert_ne!(fp, sweep_rows_fingerprint(&s));
         // path change
         let mut p = base.clone();
         p[0].path = PathBuf::from("/r/renamed");
