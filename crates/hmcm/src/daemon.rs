@@ -1316,25 +1316,28 @@ impl Daemon {
             .dispatch(Category::ModeChange, "hmcm: mode → fallback_safe", note);
     }
 
-    /// fyo: periodic idle WAL checkpoint. `wal_autocheckpoint` runs
-    /// PASSIVE on commit but never truncates, and a reader pin (db-check,
+    /// fyo: periodic WAL checkpoint. `wal_autocheckpoint` runs PASSIVE
+    /// on commit but never truncates, and a reader pin (db-check,
     /// sweep_snapshot) can stall it indefinitely — a crash then pays the
     /// full WAL replay at next boot (58617→28129: 1.4GB ≈ 3h in
-    /// store_open). Every WAL_CHECKPOINT_INTERVAL_MS, when no scan is in
-    /// flight and the WAL is between MIN and MAX bounds, run
-    /// `wal_checkpoint(TRUNCATE)` off the async worker. The MAX bound
-    /// caps the in-worker checkpoint cost — a giant WAL is left for the
-    /// shutdown checkpoint (ee19d7b) rather than becoming an ilj-class
-    /// store-worker stall.
+    /// store_open). Every WAL_CHECKPOINT_INTERVAL_MS, run
+    /// `wal_checkpoint(TRUNCATE)` off the async worker.
+    ///
+    /// umi (2026-12-05): the old `!scan_in_flight` gate starved this
+    /// tick exactly when WAL churn peaked (full scans keep a scan in
+    /// flight most of the time), and the 256MB MAX bound abandoned
+    /// oversized WALs until shutdown — the 512MB WAL observed live.
+    /// The checkpoint rides the store-worker queue (ilj interleaves
+    /// normal cmds), so it is safe during scans; it blocks the worker
+    /// briefly, not the daemon loop. No upper bound: a busy reader
+    /// pins frames and we retry next interval — bounded by busy, not
+    /// by size.
     fn wal_checkpoint_tick(&self, now_mono: u64) {
         const INTERVAL_MS: u64 = 30 * 60 * 1000;
         const MIN_WAL_BYTES: u64 = 8 << 20;
-        const MAX_WAL_BYTES: u64 = 256 << 20;
         let due = {
             let mut s = self.shared.lock().unwrap();
-            if s.scheduler.scan_in_flight
-                || now_mono.saturating_sub(s.last_wal_checkpoint_mono) < INTERVAL_MS
-            {
+            if now_mono.saturating_sub(s.last_wal_checkpoint_mono) < INTERVAL_MS {
                 false
             } else {
                 s.last_wal_checkpoint_mono = now_mono;
@@ -1349,7 +1352,7 @@ impl Daemon {
         let wal_size = std::fs::metadata(std::path::PathBuf::from(wal))
             .map(|m| m.len())
             .unwrap_or(0);
-        if !(MIN_WAL_BYTES..=MAX_WAL_BYTES).contains(&wal_size) {
+        if wal_size < MIN_WAL_BYTES {
             return;
         }
         let store = self.store.clone();
