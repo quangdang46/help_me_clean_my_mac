@@ -207,6 +207,8 @@ pub struct DaemonShared {
     /// Count of review dispatches running daemon-wide right now —
     /// global bound alongside the per-request `max_concurrency` (0p2).
     pub review_in_flight: u32,
+    /// Async gate reports (soak/phase2) for large ledgers.
+    pub gate_reports: HashMap<String, Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -5112,7 +5114,7 @@ impl DaemonDispatcher {
         let k = key.clone();
         std::thread::spawn(move || {
             let v = match policy::rollout::soak_report(&dir, days)
-                .and_then(|r| serde_json::to_value(&r).map_err(|e| hmcm_core::error::HmcmError::LedgerParse(e.to_string())))
+                .and_then(|r| serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json))
             {
                 Ok(v) => v,
                 Err(e) => json!({"status":"error","error": e.to_string()}),
@@ -5145,7 +5147,7 @@ impl DaemonDispatcher {
         let k = key.clone();
         std::thread::spawn(move || {
             let v = match policy::rollout::phase2_exit_report(&dir, &criteria)
-                .and_then(|r| serde_json::to_value(&r).map_err(|e| hmcm_core::error::HmcmError::LedgerParse(e.to_string())))
+                .and_then(|r| serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json))
             {
                 Ok(v) => v,
                 Err(e) => json!({"status":"error","error": e.to_string()}),
