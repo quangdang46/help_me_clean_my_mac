@@ -4979,12 +4979,10 @@ impl DaemonDispatcher {
                         continue;
                     }
                     if kind == "candidate" { candidates += 1; } else { decisions += 1; }
-                    items.push(json!({
-                        "seq": v.get("seq"),
-                        "ts_ms": ts,
-                        "kind": kind,
-                        "payload": v.get("payload").cloned().unwrap_or(Value::Null),
-                    }));
+                    // Ledger records are FLAT JSONL rows (the `payload`
+                    // shape exists only after `LedgerRecord` decode). Never
+                    // fabricate a nested payload — return the raw record.
+                    items.push(v);
                     if items.len() >= limit {
                         break 'outer;
                     }
