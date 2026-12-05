@@ -3491,8 +3491,8 @@ fn fresh_decide_for_gate(
 /// `aggregate_quorum` — concurrency changes nothing about the outcome.
 /// ponytail: ceiling on scheduler-auto-dispatched reviews per scan
 /// cycle. The daily cycle budget is the real bound; this only stops one
-/// huge scan from serializing thousands of 120s CLI calls into the
-/// blocking thread. Raise when dispatch runs off the scan thread.
+/// huge scan from queuing an unbounded batch. Dispatch runs off the scan
+/// blocking thread (background worker) so CLI latency does not stall scans.
 const AUTO_REVIEW_PER_CYCLE: usize = 16;
 
 /// Bead xir scheduler auto-trigger: same budgets + dispatch batch as the
@@ -5005,7 +5005,11 @@ impl DaemonDispatcher {
             .and_then(Value::as_u64)
             .unwrap_or(policy::SOAK_REQUIRED_DAYS);
         let dir = self.daemon.store.ledger_dir().clone();
-        let report = policy::rollout::soak_report(&dir, days)
+        // Heavy: scans the full ledger (can be GBs). Run off the IPC
+        // handler thread to avoid dropping the client connection.
+        let report = std::thread::spawn(move || policy::rollout::soak_report(&dir, days))
+            .join()
+            .map_err(|_| IpcError::protocol(codes::E_JOURNAL, "soak_report panicked".to_string()))?
             .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("soak_report: {e}")))?;
         serde_json::to_value(&report)
             .map_err(|e| IpcError::Frame(format!("soak_report serialize: {e}")))
@@ -5020,7 +5024,9 @@ impl DaemonDispatcher {
             criteria.min_verified_ops = n;
         }
         let dir = self.daemon.store.ledger_dir().clone();
-        let report = policy::rollout::phase2_exit_report(&dir, &criteria)
+        let report = std::thread::spawn(move || policy::rollout::phase2_exit_report(&dir, &criteria))
+            .join()
+            .map_err(|_| IpcError::protocol(codes::E_JOURNAL, "phase2_report panicked".to_string()))?
             .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("phase2_report: {e}")))?;
         serde_json::to_value(&report)
             .map_err(|e| IpcError::Frame(format!("phase2_report serialize: {e}")))
