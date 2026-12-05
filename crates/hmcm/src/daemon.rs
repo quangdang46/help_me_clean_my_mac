@@ -897,22 +897,35 @@ impl Daemon {
             max_items_per_cycle: guardian.exec.max_items_per_cycle,
             volume_reserve_bytes: guardian.exec.volume_reserve_bytes,
         };
-        let hooks: Arc<dyn L4Hooks> = Arc::new(ToolPruneHooks::new(
-            Arc::new(DaemonL4Hooks {
-                shared: shared.clone(),
-                leases: leases.clone(),
-                vol: pal.vol.clone(),
-                proc: Arc::new(hmcm_macos::timeout_proc::TimeoutProcOps::new(
-                    pal.proc.clone(),
-                    Duration::from_secs(10),
-                )),
-                mounts_cache: Mutex::new(Vec::new()),
-                clock: clock.clone(),
-            }),
-            ToolPruneRegistry::builtin(),
-            // Explicit home (launchd env may lack $HOME) so the scrubbed
-            // child PATH includes ~/.local/bin etc. (bead 806 follow-up:
-            // PruneToolCache ops must actually execute, fail-closed preflight).
+        let proc_ops: Arc<dyn ProcOps> = Arc::new(hmcm_macos::timeout_proc::TimeoutProcOps::new(
+            pal.proc.clone(),
+            Duration::from_secs(10),
+        ));
+        let hooks: Arc<dyn L4Hooks> = Arc::new(
+            ToolPruneHooks::new(
+                Arc::new(DaemonL4Hooks {
+                    shared: shared.clone(),
+                    leases: leases.clone(),
+                    vol: pal.vol.clone(),
+                    proc: proc_ops.clone(),
+                    mounts_cache: Mutex::new(Vec::new()),
+                    clock: clock.clone(),
+                }),
+                ToolPruneRegistry::builtin(),
+                // Explicit home (launchd env may lack $HOME) so the scrubbed
+                // child PATH includes ~/.local/bin etc. (bead 806 follow-up:
+                // PruneToolCache ops must actually execute, fail-closed preflight).
+                ToolPruneRunner::new(
+                    std::time::Duration::from_secs(600),
+                    toolprune::default_path_env(pal.paths.home_dir().as_path()),
+                ),
+                pal.fs.clone(),
+            )
+            // Bead adj: thread the bounded ProcOps so typed
+            // `no_running_procs:*` preconditions evaluate against the
+            // real host process table (fail-closed when absent).
+            .with_proc_ops(proc_ops),
+        );
             ToolPruneRunner::new(
                 Duration::from_secs(600),
                 hmcm_exec::default_path_env(

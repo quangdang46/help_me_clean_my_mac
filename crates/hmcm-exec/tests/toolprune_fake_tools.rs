@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use hmcm_core::traits::{FsOps, ProcPathRef, ProcRelation};
+use hmcm_core::traits::{FsOps, ProcInfo, ProcOps, ProcPathRef, ProcRelation};
 use hmcm_core::{is_never_tool_name, SkipReason, ToolKind, NEVER_TOOL_KEYS};
 use hmcm_exec::revalidate::L4Hooks;
 use hmcm_exec::toolprune::{
@@ -184,6 +184,34 @@ impl FakeToolDir {
     }
 }
 
+/// Scripted process table for `NoRunningProcesses` preconditions
+/// (bead adj): comms only — the evaluator matches on comm basename.
+struct ScriptedProcs {
+    comms: Vec<String>,
+}
+
+impl ProcOps for ScriptedProcs {
+    fn list_processes(&self) -> Result<Vec<ProcInfo>, hmcm_core::error::HmcmError> {
+        Ok(self
+            .comms
+            .iter()
+            .map(|c| ProcInfo {
+                pid: 4242,
+                ppid: 1,
+                uid: 501,
+                comm: c.clone(),
+                start_time_ns: 0,
+                boot_uuid: None,
+                denied: false,
+                zombie: false,
+            })
+            .collect())
+    }
+    fn proc_paths(&self, _pid: u32) -> Result<Vec<ProcPathRef>, hmcm_core::error::HmcmError> {
+        Ok(Vec::new())
+    }
+}
+
 /// Inner L4Hooks with a scripted open-file index (for the
 /// no-active-process/cwd gate). Everything else uses trait defaults.
 struct ScriptedInner {
@@ -319,10 +347,15 @@ fn every_s11_executable_row_runs_with_exact_argv_and_scrubbed_env() {
     ] {
         fake.install(t);
     }
-    let h = builtin_hooks(&fake);
+    // Bead adj: npm/pip rows carry `no_running_procs` — wire an empty
+    // scripted process table so the evaluable gate passes honestly.
+    let h = builtin_hooks(&fake).with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     let runner = fake.runner();
 
-    // (kind, argv, version-that-passes-gate)
+    // (kind, argv, version-that-passes-gate). Bead adj: only rows whose
+    // `requires` preconditions pass fail-closed evaluation spawn here
+    // (no-precondition rows + pip's process gate with an empty scripted
+    // process table); fail-closed rows are refused in section 7 below.
     let cases: &[(ToolKind, &[&str], &str)] = &[
         (
             ToolKind::Npm,
@@ -330,23 +363,12 @@ fn every_s11_executable_row_runs_with_exact_argv_and_scrubbed_env() {
             "10.9.2",
         ),
         (ToolKind::Pnpm, &["pnpm", "store", "prune"], "9.15.0"),
-        // yarn version split — v1 auto_safe row and berry policy_scoped row
-        (ToolKind::YarnV1, &["yarn", "cache", "clean"], "1.22.22"),
-        (ToolKind::YarnV1, &["yarn", "cache", "clean"], "4.5.1"),
         (ToolKind::Bun, &["bun", "pm", "cache", "prune"], "1.1.29"),
-        (ToolKind::Brew, &["brew", "cleanup", "--prune=all"], "4.4.0"),
-        (
-            ToolKind::Go,
-            &["go", "clean", "-cache", "-testcache"],
-            "1.22.5",
-        ),
         (
             ToolKind::CargoProject,
             &["cargo-cache", "--autoclean", "once"],
             "0.3.7",
         ),
-        (ToolKind::Uv, &["uv", "cache", "prune"], "0.5.11"),
-        (ToolKind::Uv, &["uv", "cache", "clean"], "0.5.11"),
         (ToolKind::Pip, &["pip", "cache", "purge"], "24.3.1"),
         (
             ToolKind::Composer,
@@ -354,40 +376,6 @@ fn every_s11_executable_row_runs_with_exact_argv_and_scrubbed_env() {
             "2.7.9",
         ),
         (ToolKind::Composer, &["composer", "clear-cache"], "2.7.9"),
-        (ToolKind::GradleCache, &["gradle", "--stop"], "8.9"),
-        (
-            ToolKind::DockerBuilder,
-            &["docker", "builder", "prune", "-f"],
-            "24.0.7",
-        ),
-        (
-            ToolKind::DockerImages,
-            &["docker", "image", "prune", "-f"],
-            "24.0.7",
-        ),
-        (
-            ToolKind::DockerImages,
-            &["docker", "image", "prune", "-a", "-f"],
-            "24.0.7",
-        ),
-        (
-            ToolKind::DockerImages,
-            &["docker", "system", "prune", "-f"],
-            "24.0.7",
-        ),
-        (
-            ToolKind::XcodeSimCache,
-            &["xcrun", "simctl", "delete", "unavailable"],
-            "15.4",
-        ),
-        (ToolKind::HfCache, &["hf", "cache", "prune"], "0.34.4"),
-        (
-            ToolKind::HfCache,
-            &["hf", "cache", "rm", "{repo}"],
-            "0.34.4",
-        ),
-        (ToolKind::Ollama, &["ollama", "rm", "{model}"], "0.5.4"),
-        (ToolKind::Playwright, &["playwright", "uninstall"], "1.48.2"),
     ];
 
     let mut outputs = Vec::new();
@@ -498,7 +486,9 @@ fn version_gate_matrix_at_dispatch_never_best_effort() {
     fake.install("docker").install("yarn");
     let h = builtin_hooks(&fake);
 
-    // docker min_version = "23.0" (inclusive)
+    // docker min_version = "23.0" (inclusive). Bead adj: the docker
+    // table's `requires` gate has no evidence source yet, so even a
+    // gate-passing version is REFUSED (fail-closed) and never spawns.
     for v in [
         "24.0.7",
         "23.0",
@@ -506,16 +496,14 @@ fn version_gate_matrix_at_dispatch_never_best_effort() {
         "Docker version 24.0.7, build afdd53b",
     ] {
         let before = fake.invocations().len();
-        let out = h
-            .run_tool_prune(
-                ToolKind::DockerBuilder,
-                &s(&["docker", "builder", "prune", "-f"]),
-                None,
-                v,
-            )
-            .unwrap_or_else(|e| panic!("version {v:?} should execute: {e}"));
-        assert_eq!(out.report_only_reason, None, "{v}");
-        assert_eq!(fake.invocations().len(), before + 1, "{v} must spawn");
+        let r = h.run_tool_prune(
+            ToolKind::DockerBuilder,
+            &s(&["docker", "builder", "prune", "-f"]),
+            None,
+            v,
+        );
+        assert!(r.is_err(), "version {v:?} must be refused fail-closed");
+        assert_eq!(fake.invocations().len(), before, "{v} must not spawn");
     }
 
     // below min → REPORT_ONLY reason, no spawn
@@ -574,11 +562,15 @@ fn version_gate_matrix_at_dispatch_never_best_effort() {
             })
             .unwrap_or_else(|| panic!("no yarn row gates Execute for {v}"));
         assert_eq!(picked.cls, want_cls, "yarn {v}");
-        // and dispatch actually spawns the fake for both
+        // dispatch refuses fail-closed (bead adj: global-cache-path
+        // preconditions have no evidence source yet) — never spawns
         let before = fake.invocations().len();
-        h.run_tool_prune(ToolKind::YarnV1, &s(&["yarn", "cache", "clean"]), None, v)
-            .unwrap();
-        assert_eq!(fake.invocations().len(), before + 1, "yarn {v} must spawn");
+        assert!(
+            h.run_tool_prune(ToolKind::YarnV1, &s(&["yarn", "cache", "clean"]), None, v)
+                .is_err(),
+            "yarn {v} must be refused fail-closed"
+        );
+        assert_eq!(fake.invocations().len(), before, "yarn {v} must not spawn");
     }
     // yarn garbage version → refused, no spawn
     let before = fake.invocations().len();
@@ -907,21 +899,25 @@ fn preflight_binary_safety_and_cwd_process_gate() {
     let reg = ToolPruneRegistry::builtin();
     let argv = s(&["npm", "cache", "clean", "--force"]);
 
-    // happy path: fake binary + no cwd → preflight Ok
-    let h = hooks(&fake, reg.clone(), Vec::new());
+    // happy path: fake binary + no cwd + no npm running → preflight Ok
+    // (bead adj: npm's `no_running_procs:npm` needs a process source)
+    let h = hooks(&fake, reg.clone(), Vec::new())
+        .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert!(h
         .tool_preflight(ToolKind::Npm, &argv, None, "10.0.0")
         .is_ok());
 
     // binary MISSING → CoverageDegraded (fail closed). Isolated PATH so a
-    // real npm on the host can't satisfy the lookup.
+    // real npm on the host can't satisfy the lookup. (Proc source wired
+    // empty so only the binary check can fail.)
     let empty = FakeToolDir::new();
     let h_missing = ToolPruneHooks::new(
         Arc::new(ScriptedInner { files: Vec::new() }),
         reg.clone(),
         ToolPruneRunner::new(Duration::from_secs(10), empty.isolated_path_env()),
         Arc::new(FakeFs::new()) as Arc<dyn FsOps>,
-    );
+    )
+    .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert_eq!(
         h_missing.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0"),
         Err(SkipReason::CoverageDegraded)
@@ -938,7 +934,8 @@ fn preflight_binary_safety_and_cwd_process_gate() {
         )
         .unwrap();
     }
-    let h_ww = hooks(&ww, reg.clone(), Vec::new());
+    let h_ww = hooks(&ww, reg.clone(), Vec::new())
+        .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert_eq!(
         h_ww.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0"),
         Err(SkipReason::ToolNeverAllowed)
@@ -948,12 +945,15 @@ fn preflight_binary_safety_and_cwd_process_gate() {
     // blocks preflight; outside it does not.
     let target = tempfile::tempdir().unwrap();
     let inside = proc_ref(&target.path().join("sub"), ProcRelation::Cwd);
-    let h_busy = hooks(&fake, reg.clone(), vec![inside]);
+    let h_busy = hooks(&fake, reg.clone(), vec![inside])
+        .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert_eq!(
         h_busy.tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0"),
         Err(SkipReason::ToolProcessActive)
     );
-    // same index, cwd=None → no cwd-scoped check applies
+    // same index, cwd=None → no cwd-scoped check applies (proc source
+    // wired so the bead-adj process precondition can pass)
+    let h_busy = h_busy.with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert!(h_busy
         .tool_preflight(ToolKind::Npm, &argv, None, "10.0.0")
         .is_ok());
@@ -962,13 +962,17 @@ fn preflight_binary_safety_and_cwd_process_gate() {
         &fake,
         reg.clone(),
         vec![proc_ref(&target.path().join("sub"), ProcRelation::Fd)],
-    );
+    )
+    .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert!(h_fd
         .tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0")
         .is_ok());
 
     // report_only cls PASSES preflight (dispatch produces the record).
-    let h2 = hooks(&fake, reg.clone(), Vec::new());
+    // (npm table's `no_running_procs` gate applies at preflight too —
+    // proc source wired empty.)
+    let h2 = hooks(&fake, reg.clone(), Vec::new())
+        .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert!(h2
         .tool_preflight(
             ToolKind::Npm,
@@ -1018,7 +1022,7 @@ fn fake_tool_failure_and_timeout_surface_honestly() {
 
     // non-zero exit → recorded in ToolRunOutput, stderr tail captured
     let reg = ToolPruneRegistry::builtin();
-    let h = hooks(&fake, reg, Vec::new());
+    let h = hooks(&fake, reg, Vec::new()).with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     let out = h
         .run_tool_prune(
             ToolKind::Npm,
@@ -1041,6 +1045,7 @@ fn fake_tool_failure_and_timeout_surface_honestly() {
         min_version: None,
         max_version: None,
         requires: None,
+        preconditions: vec![],
         never: vec![],
     };
     let runner = ToolPruneRunner::new(Duration::from_millis(300), fake.path_env());
@@ -1050,6 +1055,101 @@ fn fake_tool_failure_and_timeout_surface_honestly() {
 
     // PRUNE_TIMEOUT constant sanity: the documented 10-minute hard cap
     assert_eq!(PRUNE_TIMEOUT, Duration::from_secs(600));
+}
+
+// ---------------------------------------------------------------------------
+// 7. requires preconditions: fail-closed at preflight + dispatch (bead adj)
+// ---------------------------------------------------------------------------
+
+/// `no_running_procs:npm` is REAL: a running npm (comm basename, incl.
+/// path-shaped comms) blocks preflight AND dispatch with
+/// `ToolProcessActive`; without a process source it fails closed.
+#[test]
+fn requires_no_running_procs_blocks_when_running() {
+    plant_secret_env();
+    let fake = FakeToolDir::new();
+    fake.install("npm");
+    let argv = s(&["npm", "cache", "clean", "--force"]);
+
+    let busy = builtin_hooks(&fake).with_proc_ops(Arc::new(ScriptedProcs {
+        comms: vec!["/opt/homebrew/bin/npm".into()],
+    }));
+    assert_eq!(
+        busy.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0"),
+        Err(SkipReason::ToolProcessActive)
+    );
+    let before = fake.invocations().len();
+    assert!(busy
+        .run_tool_prune(ToolKind::Npm, &argv, None, "10.0.0")
+        .is_err());
+    assert_eq!(
+        fake.invocations().len(),
+        before,
+        "running npm must not spawn"
+    );
+
+    // no process source wired ⇒ cannot prove ⇒ CoverageDegraded
+    let blind = builtin_hooks(&fake);
+    assert_eq!(
+        blind.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0"),
+        Err(SkipReason::CoverageDegraded)
+    );
+}
+
+/// Fail-closed rows (bead adj): every builtin row whose `requires` has no
+/// evidence source yet is REFUSED at preflight and never spawns — at a
+/// gate-passing version, proving the refusal is the precondition, not
+/// the version gate.
+#[test]
+fn requires_fail_closed_rows_never_spawn() {
+    plant_secret_env();
+    let fake = FakeToolDir::new();
+    for t in ["uv", "docker", "brew", "hf", "ollama"] {
+        fake.install(t);
+    }
+    // With a process source + opt-in flag wired, every row below STILL
+    // stays closed (uv: link-mode/Unknown tokens; docker/hf/ollama:
+    // Unknown tokens) — brew is the exception proving the wiring: it
+    // passes ONLY because both evidence bits are supplied here.
+    let h = builtin_hooks(&fake)
+        .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }))
+        .with_explicit_policy_opt_in(true);
+    let cases: &[(ToolKind, &[&str], &str)] = &[
+        (ToolKind::Uv, &["uv", "cache", "prune"], "0.5.11"),
+        (
+            ToolKind::DockerBuilder,
+            &["docker", "builder", "prune", "-f"],
+            "24.0.7",
+        ),
+        (ToolKind::HfCache, &["hf", "cache", "prune"], "0.34.4"),
+        (ToolKind::Ollama, &["ollama", "rm", "{model}"], "0.5.4"),
+    ];
+    for (kind, argv, version) in cases {
+        assert_eq!(
+            h.tool_preflight(*kind, &s(argv), None, version),
+            Err(SkipReason::CoverageDegraded),
+            "{argv:?}"
+        );
+        let before = fake.invocations().len();
+        assert!(
+            h.run_tool_prune(*kind, &s(argv), None, version).is_err(),
+            "{argv:?} must be refused"
+        );
+        assert_eq!(fake.invocations().len(), before, "{argv:?} must not spawn");
+    }
+
+    // brew: `explicit_policy_opt_in;no_running_procs:brew` — passes
+    // preflight ONLY with both evidence bits wired; the production
+    // default (no opt-in source) fails closed.
+    let brew_argv = &["brew", "cleanup", "--prune=all"];
+    assert!(h
+        .tool_preflight(ToolKind::Brew, &s(brew_argv), None, "4.4.0")
+        .is_ok());
+    let no_optin = builtin_hooks(&fake).with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
+    assert_eq!(
+        no_optin.tool_preflight(ToolKind::Brew, &s(brew_argv), None, "4.4.0"),
+        Err(SkipReason::CoverageDegraded)
+    );
 }
 
 // silence unused-import warning if ToolRunOutput ends up unneeded in some

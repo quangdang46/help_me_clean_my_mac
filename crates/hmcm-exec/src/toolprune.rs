@@ -64,7 +64,9 @@
 //! concatenated, never user-derived. `cls` travels in the resolved spec:
 //! `report_only` commands produce a report-only outcome and are never
 //! executed; `policy_scoped` executes only because policy admitted the op
-//! upstream (exec does not re-adjudicate policy — SI-13).
+//! upstream (exec does not re-adjudicate policy admission — SI-13).
+//! Adapter `requires` preconditions ARE enforced by exec at L4 preflight
+//! ([`evaluate_preconditions`], bead adj): unmet ⇒ skip, never spawned.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -75,8 +77,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hmcm_core::error::HmcmError;
-use hmcm_core::traits::{FsOps, ProcPathRef, ProcRelation};
-use hmcm_core::{is_never_tool_name, normalize_tool_key, CleanOp, Lease, SkipReason, ToolKind};
+use hmcm_core::traits::{FsOps, ProcOps, ProcPathRef, ProcRelation};
+use hmcm_core::{
+    is_never_tool_name, normalize_tool_key, CleanOp, EntryKind, Lease, SkipReason, ToolKind,
+};
 use hmcm_scan::adapter_toml::{AdapterFile, PruneClass};
 use hmcm_scan::adapters::AdapterSet;
 
@@ -264,6 +268,139 @@ pub fn never_fragment_hit(argv: &[String], never: &[String]) -> Option<String> {
 // Adapter argv-table registry (E4.2 → exec)
 // ---------------------------------------------------------------------------
 
+/// Typed adapter `requires` preconditions (bead adj).
+///
+/// `[[tool_prune]] requires = "..."` is parsed by
+/// [`parse_preconditions`] into these variants and ENFORCED by
+/// [`evaluate_preconditions`] at L4 preflight — unmet ⇒ skip, command
+/// never attempted. Unrecognized tokens parse to
+/// [`PrunePrecondition::Unknown`] and ALWAYS fail evaluation: metadata
+/// is never a silent pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrunePrecondition {
+    /// No process whose comm (basename of the image path) is in the list
+    /// may be running — `no_running_procs:npm,uv`. Evaluable via
+    /// `ProcOps::list_processes`.
+    NoRunningProcesses(Vec<String>),
+    /// The tool cache path must not be a symlink (`link_mode_not_symlink`,
+    /// uv): evaluated via `FsOps::stat_path` lstat kind where a path is
+    /// known; no path known ⇒ fail.
+    LinkModeNotSymlink,
+    /// No hermetic (project-local) installs may exist (`no_hermetic_project_installs`,
+    /// playwright). FAIL-CLOSED: no evidence source exists yet.
+    NoHermeticProjectInstalls,
+    /// The user explicitly opted in via policy (`explicit_policy_opt_in`,
+    /// brew/playwright). FAIL-CLOSED until the daemon threads a flag —
+    /// see [`PreconditionEvidence::explicit_policy_opt_in`].
+    ExplicitPolicyOptIn,
+    /// Only the global cache path may be touched (`global_cache_path_only`,
+    /// yarn v1). FAIL-CLOSED pending path evidence.
+    GlobalCachePathOnly,
+    /// No IDE sync may be active (`no_ide_sync`, android). FAIL-CLOSED
+    /// pending evidence.
+    NoIdeSync,
+    /// Anything unrecognized or not yet implementable — FAILS evaluation
+    /// (never silently passed).
+    Unknown(String),
+}
+
+/// Parse an adapter `requires` string into typed preconditions: split on
+/// `;`, trim, map known tokens (`no_running_procs` takes a comma-list of
+/// comm names after `:`). Unrecognized tokens become
+/// [`PrunePrecondition::Unknown`] (fail-closed at evaluation). Total:
+/// `None`/empty ⇒ no preconditions; never panics.
+pub fn parse_preconditions(requires: Option<&str>) -> Vec<PrunePrecondition> {
+    let Some(raw) = requires else {
+        return Vec::new();
+    };
+    raw.split(';')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|tok| match tok {
+            "link_mode_not_symlink" => PrunePrecondition::LinkModeNotSymlink,
+            "no_hermetic_project_installs" => PrunePrecondition::NoHermeticProjectInstalls,
+            "explicit_policy_opt_in" => PrunePrecondition::ExplicitPolicyOptIn,
+            "global_cache_path_only" => PrunePrecondition::GlobalCachePathOnly,
+            "no_ide_sync" => PrunePrecondition::NoIdeSync,
+            _ if tok == "no_running_procs" => PrunePrecondition::NoRunningProcesses(Vec::new()),
+            _ => match tok.split_once(':') {
+                Some(("no_running_procs", args)) => PrunePrecondition::NoRunningProcesses(
+                    args.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                _ => PrunePrecondition::Unknown(tok.to_string()),
+            },
+        })
+        .collect()
+}
+
+/// Evidence for [`evaluate_preconditions`]. `None`/`false` wherever the
+/// hooks cannot prove a fact — the evaluator fails closed on absence.
+#[derive(Clone, Debug, Default)]
+pub struct PreconditionEvidence {
+    /// Process comms currently running (`ProcOps::list_processes` →
+    /// `comm` basename). `None` = no process source wired ⇒ any
+    /// `NoRunningProcesses` precondition fails.
+    pub running_comms: Option<Vec<String>>,
+    /// lstat kind of the tool cache path (`FsOps::stat_path`). `None` =
+    /// unknown path or stat failed ⇒ `LinkModeNotSymlink` fails.
+    pub cache_path_kind: Option<EntryKind>,
+    /// GAP (bead adj follow-up, daemon-owned): no policy source threads
+    /// an explicit opt-in flag into exec today, so this is always
+    /// `false` in production and `ExplicitPolicyOptIn` always fails.
+    /// When the daemon wires it, set the flag where `ToolPruneHooks` is
+    /// constructed — do not weaken the evaluator.
+    pub explicit_policy_opt_in: bool,
+}
+
+/// Evaluate typed preconditions against evidence. Returns the honest
+/// `SkipReason` for the FIRST unmet precondition:
+/// - running process / symlink cache path ⇒ its substantive reason
+///   (`ToolProcessActive` / `SymlinkEscape`);
+/// - everything else (missing evidence, fail-closed variants, `Unknown`)
+///   ⇒ `CoverageDegraded` — coverage we cannot prove never executes.
+pub fn evaluate_preconditions(
+    preconds: &[PrunePrecondition],
+    evidence: &PreconditionEvidence,
+) -> Result<(), SkipReason> {
+    for p in preconds {
+        match p {
+            PrunePrecondition::NoRunningProcesses(want) => {
+                let Some(comms) = &evidence.running_comms else {
+                    return Err(SkipReason::CoverageDegraded);
+                };
+                if want.iter().any(|w| comms.iter().any(|c| c == w)) {
+                    return Err(SkipReason::ToolProcessActive);
+                }
+            }
+            PrunePrecondition::LinkModeNotSymlink => match evidence.cache_path_kind {
+                // a KNOWN non-symlink cache path satisfies it
+                Some(k) if k != EntryKind::Symlink => {}
+                Some(_) => return Err(SkipReason::SymlinkEscape),
+                None => return Err(SkipReason::CoverageDegraded),
+            },
+            PrunePrecondition::ExplicitPolicyOptIn => {
+                if !evidence.explicit_policy_opt_in {
+                    return Err(SkipReason::CoverageDegraded);
+                }
+            }
+            // ponytail: fail-closed until a real evidence source exists
+            // (project-install scan / global-path proof / IDE-sync probe) —
+            // upgrade: add the field to PreconditionEvidence + a real check.
+            PrunePrecondition::NoHermeticProjectInstalls
+            | PrunePrecondition::GlobalCachePathOnly
+            | PrunePrecondition::NoIdeSync
+            | PrunePrecondition::Unknown(_) => {
+                return Err(SkipReason::CoverageDegraded);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One `commands[]` row of a `[[tool_prune]]` table, owned.
 #[derive(Clone, Debug)]
 pub struct PruneCommandSpec {
@@ -286,9 +423,9 @@ pub struct ToolPruneEntry {
     /// EXCLUSIVE upper bound — see [`version_gate`].
     pub max_version: Option<String>,
     pub optional: bool,
-    /// Declared precondition string (e.g. "no_active_containers_for_scoped",
-    /// "explicit_model_list"). Evaluated UPSTREAM by policy/planner — exec
-    /// carries it into the record for audit; it does NOT re-adjudicate.
+    /// Declared precondition string (e.g. "no_running_procs:npm"). Parsed
+    /// into typed [`PrunePrecondition`]s at resolve and ENFORCED at L4
+    /// preflight (bead adj) — this field is kept verbatim for audit.
     pub requires: Option<String>,
     /// Adapter `never = [...]` argv fragments (runtime T9 check).
     pub never: Vec<String>,
@@ -354,8 +491,11 @@ pub struct ResolvedPrune {
     pub min_version: Option<String>,
     /// Adapter `max_version` gate input (exclusive).
     pub max_version: Option<String>,
-    /// Declared precondition (audit only — see [`ToolPruneEntry::requires`]).
+    /// Declared precondition string, kept verbatim for audit.
     pub requires: Option<String>,
+    /// Typed form of `requires` (see [`parse_preconditions`]) — enforced
+    /// at preflight by [`evaluate_preconditions`], never audit-only.
+    pub preconditions: Vec<PrunePrecondition>,
     /// Adapter NEVER fragments for this tool (re-checked at dispatch).
     pub never: Vec<String>,
 }
@@ -505,6 +645,7 @@ impl ToolPruneRegistry {
                         min_version: e.min_version.clone(),
                         max_version: e.max_version.clone(),
                         requires: e.requires.clone(),
+                        preconditions: parse_preconditions(e.requires.as_deref()),
                         never: e.never.clone(),
                     });
                 }
@@ -763,6 +904,14 @@ pub struct ToolPruneHooks {
     registry: ToolPruneRegistry,
     runner: ToolPruneRunner,
     fs: Arc<dyn FsOps>,
+    /// Process-table source for `NoRunningProcesses` evidence.
+    /// `None` (the default `new`) ⇒ precondition fails closed; the
+    /// daemon threads its `ProcOps` via [`ToolPruneHooks::with_proc_ops`].
+    proc_ops: Option<Arc<dyn ProcOps>>,
+    /// GAP (bead adj follow-up, daemon-owned): explicit policy opt-in
+    /// flag for `ExplicitPolicyOptIn`; no policy source threads it into
+    /// exec today, so it stays `false` (fail-closed) until wired.
+    explicit_policy_opt_in: bool,
 }
 
 impl ToolPruneHooks {
@@ -777,7 +926,52 @@ impl ToolPruneHooks {
             registry,
             runner,
             fs,
+            proc_ops: None,
+            explicit_policy_opt_in: false,
         }
+    }
+
+    /// Builder: thread the process-table source used to evaluate
+    /// `NoRunningProcesses` preconditions (daemon `ProcOps`, already
+    /// timeout-wrapped at construction).
+    pub fn with_proc_ops(mut self, proc_ops: Arc<dyn ProcOps>) -> Self {
+        self.proc_ops = Some(proc_ops);
+        self
+    }
+
+    /// Builder: set the explicit policy opt-in flag evaluated by
+    /// `ExplicitPolicyOptIn` preconditions. GAP: the daemon does not
+    /// thread a real policy source here yet — default `false` fails
+    /// closed (see [`PreconditionEvidence::explicit_policy_opt_in`]).
+    pub fn with_explicit_policy_opt_in(mut self, opt_in: bool) -> Self {
+        self.explicit_policy_opt_in = opt_in;
+        self
+    }
+
+    /// Gather evidence for [`evaluate_preconditions`] from the wired
+    /// seams. Absence of a source ⇒ `None` fields ⇒ fail-closed.
+    fn precondition_evidence(&self) -> PreconditionEvidence {
+        let running_comms = self.proc_ops.as_ref().and_then(|ops| {
+            ops.list_processes().ok().map(|procs| {
+                procs
+                    .iter()
+                    .map(|p| p.comm.rsplit('/').next().unwrap_or(&p.comm).to_string())
+                    .collect()
+            })
+        });
+        PreconditionEvidence {
+            running_comms,
+            // GAP: no tool-cache path is carried on the op/spec today, so
+            // LinkModeNotSymlink cannot pass from hooks (fail-closed);
+            // the evaluator path is unit-tested with synthetic evidence.
+            cache_path_kind: None,
+            explicit_policy_opt_in: self.explicit_policy_opt_in,
+        }
+    }
+
+    /// Enforce the resolved spec's typed `requires` preconditions.
+    fn check_preconditions(&self, resolved: &ResolvedPrune) -> Result<(), SkipReason> {
+        evaluate_preconditions(&resolved.preconditions, &self.precondition_evidence())
     }
 
     /// Convenience: builtin adapter tables + default runner.
@@ -922,8 +1116,9 @@ fn resolve_on_path(argv0: &str, path_env: &str) -> Option<PathBuf> {
 impl L4Hooks for ToolPruneHooks {
     // -- prune-specific -------------------------------------------------
 
-    /// L4 preflight (§24.3): fixed-table resolve → version gate → binary
-    /// safety → no-cwd-process. Any failure is a SkipReason — NO mutation.
+    /// L4 preflight (§24.3): fixed-table resolve → version gate →
+    /// `requires` preconditions → binary safety → no-cwd-process. Any
+    /// failure is a SkipReason — NO mutation.
     fn tool_preflight(
         &self,
         kind: ToolKind,
@@ -944,6 +1139,9 @@ impl L4Hooks for ToolPruneHooks {
         // pass preflight and `run_tool_prune` returns
         // `report_only_reason` → NoEffect (the audit record is produced,
         // nothing executes). Only genuinely unsafe argv/tools skip.
+        // Adapter `requires` preconditions are a safety gate (bead adj),
+        // not audit metadata: unmet/unprovable ⇒ skip, nothing spawned.
+        self.check_preconditions(&resolved)?;
         self.check_binary(&resolved.argv[0])?;
         self.check_no_cwd_process(cwd)
     }
@@ -962,6 +1160,13 @@ impl L4Hooks for ToolPruneHooks {
         let (resolved, gate) = self
             .resolve_and_gate(kind, argv, version)
             .map_err(|s| HmcmError::InvalidInput(format!("tool prune refused: {s:?}")))?;
+
+        // `requires` preconditions (bead adj) — re-checked at dispatch
+        // (defense in depth, same evaluator as preflight).
+        if gate == VersionGate::Execute && resolved.cls != PruneClass::ReportOnly {
+            self.check_preconditions(&resolved)
+                .map_err(|s| HmcmError::InvalidInput(format!("tool prune refused: {s:?}")))?;
+        }
 
         // REPORT_ONLY outcomes — produce the record, NEVER spawn.
         let report_reason = match gate {
@@ -1368,6 +1573,7 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             min_version: None,
             max_version: None,
             requires: None,
+            preconditions: vec![],
             never: vec![],
         };
         let runner = ToolPruneRunner::new(Duration::from_secs(10), default_path_env(None));
@@ -1394,6 +1600,7 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             min_version: None,
             max_version: None,
             requires: None,
+            preconditions: vec![],
             never: vec![],
         };
         let runner = ToolPruneRunner::new(Duration::from_secs(10), default_path_env(None));
@@ -1413,6 +1620,7 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             min_version: None,
             max_version: None,
             requires: None,
+            preconditions: vec![],
             never: vec![],
         };
         let runner = ToolPruneRunner::new(Duration::from_millis(300), default_path_env(None));
@@ -1663,6 +1871,188 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
         assert_eq!(
             version_gate("1.0.0", None, Some("bogus")),
             VersionGate::ReportOnly("adapter_max_version_unparseable")
+        );
+    }
+
+    // -- requires preconditions (bead adj): parser + evaluator -----------
+
+    #[test]
+    fn parse_preconditions_known_tokens_and_args() {
+        assert_eq!(parse_preconditions(None), vec![]);
+        assert_eq!(parse_preconditions(Some("")), vec![]);
+        assert_eq!(parse_preconditions(Some("  ; ;")), vec![]);
+        assert_eq!(
+            parse_preconditions(Some("no_running_procs:npm")),
+            vec![PrunePrecondition::NoRunningProcesses(vec!["npm".into()])]
+        );
+        assert_eq!(
+            parse_preconditions(Some(
+                "no_running_procs:gradle, GradleDaemon,java;no_ide_sync"
+            )),
+            vec![
+                PrunePrecondition::NoRunningProcesses(vec![
+                    "gradle".into(),
+                    "GradleDaemon".into(),
+                    "java".into(),
+                ]),
+                PrunePrecondition::NoIdeSync,
+            ]
+        );
+        assert_eq!(
+            parse_preconditions(Some(
+                "link_mode_not_symlink;no_running_procs:uv;no_uv_force_while_running"
+            )),
+            vec![
+                PrunePrecondition::LinkModeNotSymlink,
+                PrunePrecondition::NoRunningProcesses(vec!["uv".into()]),
+                PrunePrecondition::Unknown("no_uv_force_while_running".into()),
+            ]
+        );
+        assert_eq!(
+            parse_preconditions(Some("explicit_policy_opt_in;no_running_procs:brew")),
+            vec![
+                PrunePrecondition::ExplicitPolicyOptIn,
+                PrunePrecondition::NoRunningProcesses(vec!["brew".into()]),
+            ]
+        );
+        assert_eq!(
+            parse_preconditions(Some("global_cache_path_only;no_hermetic_project_installs")),
+            vec![
+                PrunePrecondition::GlobalCachePathOnly,
+                PrunePrecondition::NoHermeticProjectInstalls,
+            ]
+        );
+        // every other live catalog token fails closed as Unknown
+        for tok in [
+            "global_mirror_cache_only",
+            "no_active_containers_for_scoped",
+            "no_active_go_build_or_test",
+            "explicit_model_list",
+            "explicit_repo_revision_for_rm",
+            "audit_only_no_native_prune_argv",
+        ] {
+            assert_eq!(
+                parse_preconditions(Some(tok)),
+                vec![PrunePrecondition::Unknown(tok.into())],
+                "{tok}"
+            );
+        }
+        // bare/empty args never panic and never pass silently
+        assert_eq!(
+            parse_preconditions(Some("no_running_procs")),
+            vec![PrunePrecondition::NoRunningProcesses(vec![])]
+        );
+        assert_eq!(
+            parse_preconditions(Some("no_running_procs:")),
+            vec![PrunePrecondition::NoRunningProcesses(vec![])]
+        );
+        assert_eq!(
+            parse_preconditions(Some(":weird;;")),
+            vec![PrunePrecondition::Unknown(":weird".into())]
+        );
+    }
+
+    #[test]
+    fn evaluate_no_running_processes_hit_and_miss() {
+        let want = vec![PrunePrecondition::NoRunningProcesses(vec![
+            "npm".into(),
+            "node".into(),
+        ])];
+        let ev = |comms: &[&str]| PreconditionEvidence {
+            running_comms: Some(comms.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+        assert_eq!(evaluate_preconditions(&want, &ev(&[])), Ok(()));
+        assert_eq!(
+            evaluate_preconditions(&want, &ev(&["zsh", "cargo"])),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_preconditions(&want, &ev(&["npm"])),
+            Err(SkipReason::ToolProcessActive)
+        );
+        assert_eq!(
+            evaluate_preconditions(&want, &ev(&["node"])),
+            Err(SkipReason::ToolProcessActive)
+        );
+        // no process source wired ⇒ cannot prove ⇒ fail closed
+        assert_eq!(
+            evaluate_preconditions(&want, &PreconditionEvidence::default()),
+            Err(SkipReason::CoverageDegraded)
+        );
+    }
+
+    #[test]
+    fn evaluate_unknown_and_fail_closed_variants_always_fail() {
+        let ev = PreconditionEvidence {
+            running_comms: Some(vec![]),
+            cache_path_kind: Some(EntryKind::Dir),
+            explicit_policy_opt_in: true,
+        };
+        for p in [
+            PrunePrecondition::Unknown("no_uv_force_while_running".into()),
+            PrunePrecondition::NoHermeticProjectInstalls,
+            PrunePrecondition::GlobalCachePathOnly,
+            PrunePrecondition::NoIdeSync,
+        ] {
+            assert_eq!(
+                evaluate_preconditions(std::slice::from_ref(&p), &ev),
+                Err(SkipReason::CoverageDegraded),
+                "{p:?}"
+            );
+        }
+        // empty precondition list passes vacuously
+        assert_eq!(evaluate_preconditions(&[], &ev), Ok(()));
+    }
+
+    #[test]
+    fn evaluate_link_mode_not_symlink() {
+        let want = vec![PrunePrecondition::LinkModeNotSymlink];
+        let ev = |kind: Option<EntryKind>| PreconditionEvidence {
+            cache_path_kind: kind,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_preconditions(&want, &ev(Some(EntryKind::Dir))),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_preconditions(&want, &ev(Some(EntryKind::File))),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_preconditions(&want, &ev(Some(EntryKind::Symlink))),
+            Err(SkipReason::SymlinkEscape)
+        );
+        // no cache path known ⇒ fail (never assume non-symlink)
+        assert_eq!(
+            evaluate_preconditions(&want, &ev(None)),
+            Err(SkipReason::CoverageDegraded)
+        );
+    }
+
+    #[test]
+    fn evaluate_explicit_policy_opt_in() {
+        let want = vec![PrunePrecondition::ExplicitPolicyOptIn];
+        assert_eq!(
+            evaluate_preconditions(
+                &want,
+                &PreconditionEvidence {
+                    explicit_policy_opt_in: false,
+                    ..Default::default()
+                }
+            ),
+            Err(SkipReason::CoverageDegraded)
+        );
+        assert_eq!(
+            evaluate_preconditions(
+                &want,
+                &PreconditionEvidence {
+                    explicit_policy_opt_in: true,
+                    ..Default::default()
+                }
+            ),
+            Ok(())
         );
     }
 
