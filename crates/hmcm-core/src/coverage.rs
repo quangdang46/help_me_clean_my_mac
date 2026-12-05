@@ -50,6 +50,11 @@ pub struct Coverage {
     /// Report-only observation: their bytes are NOT part of managed scope.
     #[serde(default)]
     pub external_volumes_observed: u32,
+    /// 86p: roots whose sweep_index was reused without a real walk at
+    /// boot. Derived index evidence is stale-possible ⇒ REPORT_ONLY
+    /// ceiling until those roots are actually walked.
+    #[serde(default)]
+    pub index_reused_roots: Vec<PathBuf>,
     pub scan_completed_at: Timestamp,
     pub roots_covered: Vec<PathBuf>,
     pub root_windows: Vec<RootWindow>,
@@ -61,7 +66,8 @@ pub struct Coverage {
 impl Coverage {
     /// v1 conservative rule (spec §5.1): degraded coverage ⇒ ceiling UNCERTAIN.
     pub fn clean_for_safe(&self) -> bool {
-        self.pids_denied == 0
+        self.index_reused_roots.is_empty()
+            && self.pids_denied == 0
             && !self.fsevents_dropped
             && self.fd_sweep_completed
             // Fail-closed: TCC FDA must be PROVEN granted (Some(true)).
@@ -71,8 +77,12 @@ impl Coverage {
     }
 
     /// Highest tier this coverage permits. Anything above ⇒ clamp.
+    /// 86p: an un-walked reused index never outranks REPORT_ONLY —
+    /// derived rows are not fresh evidence, even if other gates pass.
     pub fn tier_ceiling(&self) -> Tier {
-        if self.clean_for_safe() {
+        if !self.index_reused_roots.is_empty() {
+            Tier::ReportOnly
+        } else if self.clean_for_safe() {
             Tier::Safe
         } else {
             Tier::Uncertain

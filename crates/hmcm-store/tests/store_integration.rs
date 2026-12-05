@@ -992,3 +992,45 @@ fn long_sweep_streaming_does_not_starve_normal_cmd() {
     assert_eq!(store.sweep_snapshot(root).unwrap().len(), 200_000);
     store.shutdown();
 }
+
+#[test]
+fn batched_sweep_counts_and_meta_load_answer_all_roots() {
+    let d = tmpdir();
+    let (store, _) = Store::open(d.path(), clock()).unwrap();
+    let a = Path::new("/warm/a");
+    let b = Path::new("/warm/b");
+    let cold = Path::new("/warm/cold");
+    store
+        .sweep_replace(
+            a,
+            vec![
+                sweep_row(a, 1, 1, "/warm/a/f1"),
+                sweep_row(a, 1, 2, "/warm/a/f2"),
+            ],
+        )
+        .unwrap();
+    store
+        .sweep_replace(b, vec![sweep_row(b, 2, 3, "/warm/b/f1")])
+        .unwrap();
+    store.meta_set("sweep_fp:/warm/a", "fp-a").unwrap();
+
+    let roots = vec![a.to_path_buf(), b.to_path_buf(), cold.to_path_buf()];
+    assert_eq!(store.sweep_index_counts(&roots).unwrap(), vec![2, 1, 0]);
+    // Repeat reads: a batched probe must be safe to reuse on every tick.
+    for _ in 0..8 {
+        assert_eq!(store.sweep_index_counts(&roots).unwrap(), vec![2, 1, 0]);
+    }
+
+    let keys = vec![
+        "sweep_fp:/warm/a".to_string(),
+        "sweep_fp:/warm/b".to_string(),
+        "sweep_fp:/warm/cold".to_string(),
+    ];
+    let rep = store.meta_load_with_sweep_counts(&keys, &roots).unwrap();
+    assert_eq!(
+        rep.values.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),
+        vec![Some("fp-a"), None, None]
+    );
+    assert_eq!(rep.counts, vec![2, 1, 0]);
+    store.shutdown();
+}

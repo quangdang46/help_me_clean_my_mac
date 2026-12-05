@@ -5,10 +5,12 @@
 use hmcm_core::clock::Clock;
 use hmcm_core::error::HmcmError;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rusqlite::OptionalExtension;
 
@@ -62,10 +64,27 @@ pub enum StoreCmd {
         rows: Vec<SweepIndexRow>,
         reply: Sender<Result<(), HmcmError>>,
     },
-    /// §46 sweep index read: snapshot all rows for `root`.
+    /// §46 sweep index read: snapshot all rows for `root`. Prefer
+    /// `Store::sweep_snapshot` (read-only connection, off the worker).
     SweepSnapshot {
         root: PathBuf,
         reply: Sender<Result<Vec<SweepIndexRow>, HmcmError>>,
+    },
+    /// §46 warm-index probe: row counts per root, batched into ONE cmd
+    /// instead of one round trip per root (86p). Reply order matches
+    /// `roots`. A single slow read can no longer stall the worker on a
+    /// per-root meta query.
+    SweepIndexCounts {
+        roots: Vec<PathBuf>,
+        reply: Sender<Result<Vec<u64>, HmcmError>>,
+    },
+    /// Single worker-side round trip for the boot sweep's meta values
+    /// plus warm-index counts (86p). Avoids one serialized meta cmd per
+    /// admitted root, which was the stale-index decision path.
+    MetaLoadWithSweepCounts {
+        keys: Vec<String>,
+        roots: Vec<PathBuf>,
+        reply: Sender<Result<MetaLoadReply, HmcmError>>,
     },
     /// Lease record upsert by lease_id (agent lease port).
     LeaseUpsert {
@@ -161,6 +180,13 @@ pub enum StoreCmd {
     Shutdown,
 }
 
+/// Reply to [`StoreCmd::MetaLoadWithSweepCounts`] — meta values in `keys`
+/// order, then sweep row counts in `roots` order (86p).
+pub struct MetaLoadReply {
+    pub values: Vec<Option<String>>,
+    pub counts: Vec<u64>,
+}
+
 /// Result of [`StoreCmd::DbGc`].
 pub struct DbGcReport {
     /// freelist pages before/after VACUUM.
@@ -200,6 +226,7 @@ impl Store {
         data_dir: &Path,
         clock: Arc<dyn Clock>,
     ) -> Result<(Self, Vec<crate::journal::JournalRecord>), HmcmError> {
+        let boot_started = Instant::now();
         let journal_dir = data_dir.join("journal");
         let ledger_dir = data_dir.join("ledger");
         let db_path = data_dir.join("index.sqlite");
@@ -212,17 +239,25 @@ impl Store {
         let (_j, records) = Journal::open(&journal_path, &*clock)?;
         drop(_j);
 
-        // Probe open skips quick_check: it is O(db-size) and stalls boot
-        // under disk pressure; the store worker runs the full checked
-        // open asynchronously (u58). `_rebuilt` was already discarded.
-        eprintln!("hmcm store: db_probe_fast");
-        let (_db, _rebuilt) = Db::open_fast(&db_path)?;
-        drop(_db); // worker opens its own connection
+        // The fast probe skips quick_check but still applies the full
+        // schema batch on every boot. On a multi-GB live index that DDL
+        // can sit in SQLite for tens of seconds (ilj live 66160: the
+        // 40s pause between db_probe_fast and ledger_probe). The store
+        // worker opens the same index and applies the schema itself, so
+        // this duplicate open adds no durability — only boot latency.
+        // The worker's own open owns schema setup and fail-fast is
+        // preserved by its health transition (LedgerHealth::Failed).
+        eprintln!("hmcm store: db_probe_fast (worker-owned)");
 
         eprintln!("hmcm store: ledger_probe");
         let _ledger = Ledger::open(&ledger_dir)?;
         drop(_ledger);
-        eprintln!("hmcm store: probes_done");
+        // ilj: stage timings make the next long boot obvious without a
+        // sample dump (a 40s pause used to sit between these lines).
+        eprintln!(
+            "hmcm store: probes_done elapsed_ms={}",
+            boot_started.elapsed().as_millis()
+        );
 
         let health = Arc::new(Mutex::new(LedgerHealth::Ok));
         let (tx, rx) = channel::<StoreCmd>();
@@ -255,13 +290,19 @@ impl Store {
                 // on a large index under disk pressure (u58). A detached
                 // checker thread runs the full checked open — preserving
                 // quick_check + drop-on-corrupt semantics asynchronously.
+                let db_open_started = std::time::Instant::now();
                 let mut db = match Db::open_fast(&db_path_w) {
                     Ok((d, _)) => d,
-                    Err(_) => {
+                    Err(e) => {
+                        eprintln!("hmcm store: worker db open failed: {e}");
                         *health_w.lock().unwrap() = LedgerHealth::Failed;
                         return;
                     }
                 };
+                eprintln!(
+                    "hmcm store: worker db open elapsed_ms={}",
+                    db_open_started.elapsed().as_millis()
+                );
                 {
                     let check_path = db_path_w.clone();
                     std::thread::Builder::new()
@@ -356,6 +397,14 @@ impl Store {
                             }
                             StoreCmd::SweepSnapshot { root, reply } => {
                                 let r = sweep_snapshot(db.conn(), &root);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::SweepIndexCounts { roots, reply } => {
+                                let r = sweep_index_counts(db.conn(), &roots);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::MetaLoadWithSweepCounts { keys, roots, reply } => {
+                                let r = meta_load_with_sweep_counts(db.conn(), &keys, &roots);
                                 let _ = reply.send(r);
                             }
                             StoreCmd::LeaseUpsert { row, reply } => {
@@ -535,6 +584,7 @@ impl Store {
         payload: Map<String, Value>,
     ) -> Result<JournalSeq, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::JournalAuthoritative {
                 kind: kind.to_string(),
@@ -542,8 +592,7 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "journal_authoritative", t)
     }
 
     pub fn journal_telemetry(
@@ -552,6 +601,7 @@ impl Store {
         payload: Map<String, Value>,
     ) -> Result<JournalSeq, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::JournalTelemetry {
                 kind: kind.to_string(),
@@ -559,8 +609,7 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "journal_telemetry", t)
     }
 
     /// Blocking ledger append. `authoritative` per spec §22.3 kind table.
@@ -571,6 +620,7 @@ impl Store {
         authoritative: bool,
     ) -> Result<u64, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::LedgerAppend {
                 kind: kind.to_string(),
@@ -579,17 +629,16 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "ledger_append", t)
     }
 
     pub fn upsert_decision(&self, row: DecisionRow) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::UpsertDecision { row, reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "upsert_decision", t)
     }
 
     /// §46: atomically replace the sweep index for `root`.
@@ -599,6 +648,7 @@ impl Store {
         rows: Vec<SweepIndexRow>,
     ) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::SweepReplace {
                 root: root.to_path_buf(),
@@ -606,8 +656,7 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "sweep_replace", t)
     }
 
     /// ilj: streaming variant of [`Store::sweep_replace`] — sends the
@@ -633,8 +682,7 @@ impl Store {
                 root: root.to_path_buf(),
                 reply: tx,
             })?;
-            rx.recv()
-                .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))??;
+            recv_store_reply(rx, "sweep_chunk", Instant::now())?;
         }
         for chunk in rows.chunks(SWEEP_INSERT_CHUNK) {
             let (tx, rx) = channel();
@@ -643,8 +691,7 @@ impl Store {
                 rows: chunk.to_vec(),
                 reply: tx,
             })?;
-            rx.recv()
-                .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))??;
+            recv_store_reply(rx, "sweep_chunk", Instant::now())?;
         }
         Ok(())
     }
@@ -660,8 +707,51 @@ impl Store {
     /// snapshot semantics as the queued read had). Never writes —
     /// `mode=ro` enforces it.
     pub fn sweep_snapshot(&self, root: &std::path::Path) -> Result<Vec<SweepIndexRow>, HmcmError> {
+        let t = Instant::now();
         let conn = self.read_conn()?;
-        sweep_snapshot(&conn, root)
+        let r = sweep_snapshot(&conn, root);
+        // ilj: identify the slow reader in traces (the old symptom was an
+        // anonymous ~95% pread on an unnamed worker thread).
+        tracing::info!(
+            op = "sweep_snapshot",
+            elapsed_ms = t.elapsed().as_millis() as u64,
+            ok = r.is_ok()
+        );
+        r
+    }
+
+    /// 86p: batched sweep-index row counts (one worker round trip for
+    /// all `roots`, reply order matches input).
+    pub fn sweep_index_counts(&self, roots: &[PathBuf]) -> Result<Vec<u64>, HmcmError> {
+        let (tx, rx) = channel();
+        let t = Instant::now();
+        self.tx
+            .send(StoreCmd::SweepIndexCounts {
+                roots: roots.to_vec(),
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        recv_store_reply(rx, "sweep_index_counts", t)
+    }
+
+    /// 86p: one worker round trip loading `keys` plus sweep-index row
+    /// counts for `roots`. Used by the boot reconcile planner; a single
+    /// cmd cannot be stalled by another single cmd queued ahead of it.
+    pub fn meta_load_with_sweep_counts(
+        &self,
+        keys: &[String],
+        roots: &[PathBuf],
+    ) -> Result<MetaLoadReply, HmcmError> {
+        let (tx, rx) = channel();
+        let t = Instant::now();
+        self.tx
+            .send(StoreCmd::MetaLoadWithSweepCounts {
+                keys: keys.to_vec(),
+                roots: roots.to_vec(),
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        recv_store_reply(rx, "meta_load_with_sweep_counts", t)
     }
 
     /// Dedicated read-only connection for pure reads that bypass the
@@ -684,62 +774,63 @@ impl Store {
     /// Upsert a lease record by lease_id.
     pub fn lease_upsert(&self, row: LeaseRecordRow) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::LeaseUpsert { row, reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "lease_upsert", t)
     }
 
     /// Delete a lease record by lease_id.
     pub fn lease_delete(&self, lease_id: &str) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::LeaseDelete {
                 lease_id: lease_id.to_string(),
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "lease_delete", t)
     }
 
     /// All persisted lease records.
     pub fn lease_load_all(&self) -> Result<Vec<LeaseRecordRow>, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::LeaseLoadAll { reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "lease_load_all", t)
     }
 
     /// Lease records expiring at or before `before_ms` (sweeper query).
     pub fn lease_expiring_before(&self, before_ms: i64) -> Result<Vec<LeaseRecordRow>, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::LeaseExpiring {
                 before_ms,
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "lease_expiring", t)
     }
 
     /// Insert or replace a review request by id.
     pub fn review_request_upsert(&self, row: ReviewRequestRow) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::ReviewRequestUpsert { row, reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "review_request_upsert", t)
     }
 
     /// Transition a review request's status.
     pub fn review_request_set_status(&self, id: &str, status: &str) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::ReviewRequestSetStatus {
                 id: id.to_string(),
@@ -747,21 +838,20 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "review_request_set_status", t)
     }
 
     /// Fetch one review request (None if absent).
     pub fn review_request_get(&self, id: &str) -> Result<Option<ReviewRequestRow>, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::ReviewRequestGet {
                 id: id.to_string(),
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "review_request_get", t)
     }
 
     /// Review requests with expires_at <= `before_ms`.
@@ -770,14 +860,14 @@ impl Store {
         before_ms: i64,
     ) -> Result<Vec<ReviewRequestRow>, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::ReviewRequestsExpiring {
                 before_ms,
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "review_requests_expiring", t)
     }
 
     /// Count review requests created in `[since_ms, until_ms)` — drives
@@ -789,6 +879,7 @@ impl Store {
         until_ms: i64,
     ) -> Result<u64, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::ReviewRequestsCountSince {
                 since_ms,
@@ -796,8 +887,7 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "review_requests_count_since", t)
     }
 
     /// Insert a reviewer verdict (UNIQUE request_id+reviewer). First vote
@@ -807,11 +897,11 @@ impl Store {
     /// by a later write.
     pub fn review_verdict_upsert(&self, row: ReviewVerdictRow) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::ReviewVerdictUpsert { row, reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "review_verdict_upsert", t)
     }
 
     /// All verdicts for one review request.
@@ -820,32 +910,33 @@ impl Store {
         request_id: &str,
     ) -> Result<Vec<ReviewVerdictRow>, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::ReviewVerdictsForRequest {
                 request_id: request_id.to_string(),
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "review_verdicts_for_request", t)
     }
 
     /// Read a `meta` KV value (None if absent).
     pub fn meta_get(&self, key: &str) -> Result<Option<String>, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::MetaGet {
                 key: key.to_string(),
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "meta_get", t)
     }
 
     /// Upsert a `meta` KV value.
     pub fn meta_set(&self, key: &str, value: &str) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::MetaSet {
                 key: key.to_string(),
@@ -853,8 +944,7 @@ impl Store {
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "meta_set", t)
     }
 
     /// Current ledger health (read-side; may lag one record).
@@ -866,44 +956,44 @@ impl Store {
     /// `ledger.archive/` — kx5 db_gc trigger path.
     pub fn ledger_archive(&self, before_ms: i64) -> Result<crate::ledger::GcReport, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::LedgerArchive {
                 before_ms,
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "ledger_archive", t)
     }
 
     /// Ledger dir stats — active vs archived bytes (soak/status reports).
     pub fn ledger_stats(&self) -> Result<crate::ledger::LedgerStats, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::LedgerStats { reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "ledger_stats", t)
     }
 
     /// SQLite index GC — WAL checkpoint + VACUUM (kx5 db_gc).
     pub fn db_gc(&self) -> Result<DbGcReport, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::DbGc { reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "db_gc", t)
     }
 
     /// Periodic idle WAL checkpoint (fyo) — see [`StoreCmd::Checkpoint`].
     pub fn wal_checkpoint(&self) -> Result<CheckpointReport, HmcmError> {
         let (tx, rx) = channel();
+        let t = Instant::now();
         self.tx
             .send(StoreCmd::Checkpoint { reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        rx.recv()
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+        recv_store_reply(rx, "wal_checkpoint", t)
     }
 
     /// Graceful shutdown — flush + join worker.
@@ -952,6 +1042,91 @@ fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(
 /// each tx's WAL must fit in memory/disk budget (sak: a single-tx
 /// rewrite of ~/Projects' ~1.1M rows produced a ~360MB WAL spike).
 const SWEEP_INSERT_CHUNK: usize = 20_000;
+
+/// ilj: upper bound on a single reply wait. The worker keeps its durability
+/// guarantees (every cmd still runs to completion on its connection); a
+/// caller blocked on a wedged command reports StoreUnhealthy instead of
+/// hanging forever, leaving the scheduler free to keep its own cadence.
+const REPLY_WAIT: Duration = Duration::from_secs(30);
+
+/// One reply wait with uniform instrumentation — `op=` identifies a slow
+/// read in traces instead of leaving an anonymous pread on the worker.
+fn recv_store_reply<T>(
+    rx: std::sync::mpsc::Receiver<Result<T, HmcmError>>,
+    op: &str,
+    started: Instant,
+) -> Result<T, HmcmError> {
+    let r = match rx.recv_timeout(REPLY_WAIT) {
+        Ok(r) => r,
+        Err(RecvTimeoutError::Timeout) => Err(HmcmError::StoreUnhealthy(format!(
+            "{op}: no store reply within {}s",
+            REPLY_WAIT.as_secs()
+        ))),
+        Err(RecvTimeoutError::Disconnected) => Err(HmcmError::StoreUnhealthy(
+            "store worker dropped reply".into(),
+        )),
+    };
+    tracing::info!(
+        op,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        ok = r.is_ok()
+    );
+    r
+}
+
+/// 86p: warm-index probe via grouped COUNT instead of materializing rows.
+/// One `GROUP BY root` scan answers all admitted roots in a single query.
+fn sweep_index_counts(
+    conn: &rusqlite::Connection,
+    roots: &[PathBuf],
+) -> Result<Vec<u64>, HmcmError> {
+    let mut counts = HashMap::new();
+    {
+        let mut st = conn
+            .prepare("SELECT root, COUNT(*) FROM sweep_index GROUP BY root")
+            .map_err(|e| HmcmError::Internal(format!("sweep index counts: {e}")))?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| HmcmError::Internal(format!("sweep index counts query: {e}")))?;
+        for row in rows {
+            let (path, n) =
+                row.map_err(|e| HmcmError::Internal(format!("sweep index count row: {e}")))?;
+            counts.insert(path, n.max(0) as u64);
+        }
+    }
+    Ok(roots
+        .iter()
+        .map(|r| {
+            counts
+                .get(r.to_string_lossy().as_ref())
+                .copied()
+                .unwrap_or(0)
+        })
+        .collect())
+}
+
+/// 86p: batch the boot planner's meta reads and index counts into one
+/// worker round trip.
+fn meta_load_with_sweep_counts(
+    conn: &rusqlite::Connection,
+    keys: &[String],
+    roots: &[PathBuf],
+) -> Result<MetaLoadReply, HmcmError> {
+    let values = keys
+        .iter()
+        .map(|key| {
+            conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(|e| HmcmError::Internal(format!("meta load: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(MetaLoadReply {
+        values,
+        counts: sweep_index_counts(conn, roots)?,
+    })
+}
 
 fn sweep_delete(conn: &mut rusqlite::Connection, root: &std::path::Path) -> Result<(), HmcmError> {
     conn.execute(

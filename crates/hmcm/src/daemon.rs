@@ -55,7 +55,7 @@
 //! - Exec `QuarantineTxn` port is `NoQuarantine` — QuarantineMove ops
 //!   fail closed at dispatch until the exec↔quarantine adapter lands.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1125,6 +1125,7 @@ impl Daemon {
             }
             let _ = store.ledger_append("daemon_started", m, true);
         }
+        eprintln!("hmcm boot: stage=ledger_started");
 
         // Alert on blocking recovery (§12.4 — ambiguous intents need eyes).
         if shared
@@ -1762,14 +1763,27 @@ impl Daemon {
 
     /// §46 reconciliation sweep: walk admitted roots, update the sweep
     /// index, emit drift summary. Read-only — runs in every mode.
+    ///
+    /// 86p: on the boot pass only, roots with a warm non-empty index,
+    /// matching fingerprint and NO FSEvents dirties reuse the index
+    /// without a walk. Their verdicts are capped at REPORT_ONLY by
+    /// `coverage.sweep_index_reused` until a real walk lands (fail-closed
+    /// on stale derived state).
     async fn run_reconcile_sweep(&self) {
-        let (roots, exclude_paths, store, clock) = {
-            let s = self.shared.lock().unwrap();
+        let sweep_started = std::time::Instant::now();
+        let (roots, exclude_paths, store, clock, shared, boot_reuse) = {
+            let mut s = self.shared.lock().unwrap();
+            let boot_reuse = s.scheduler.sweep_reuse_attempted == 0;
+            if boot_reuse {
+                s.scheduler.sweep_reuse_attempted += 1;
+            }
             (
                 s.admitted_roots.clone(),
                 s.exclude_roots.clone(),
                 std::mem::ManuallyDrop::new(self.store.clone()),
                 self.clock.clone(),
+                self.shared.clone(),
+                boot_reuse,
             )
         };
         let deny_cache = self.deny_cache.clone();
@@ -1780,10 +1794,40 @@ impl Daemon {
         ));
         let res = tokio::task::spawn_blocking(move || {
             let mut report = json!({"roots": roots.len(), "rows": 0, "errors": 0});
-            for root in roots
+            let sweep_roots: Vec<&PathBuf> = roots
                 .iter()
                 .filter(|r| !exclude_paths.iter().any(|x| r.starts_with(x)))
-            {
+                .collect();
+            // One batched worker round trip replaces N serialized meta gets:
+            // a slow read can no longer stall the scheduler per root (ilj).
+            let warm = if boot_reuse {
+                let keys: Vec<String> = sweep_roots
+                    .iter()
+                    .map(|r| format!("sweep_fp:{}", r.to_string_lossy()))
+                    .collect();
+                let paths: Vec<PathBuf> = sweep_roots.iter().map(|r| (*r).clone()).collect();
+                match store.meta_load_with_sweep_counts(&keys, &paths) {
+                    Ok(rep) => Some(sweep_reuse_decision_fn(
+                        &paths,
+                        &keys,
+                        &rep.values,
+                        &rep.counts,
+                        &shared,
+                    )),
+                    Err(e) => {
+                        tracing::warn!("sweep warm-index probe failed: {e} — walking all roots");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut reused = BTreeSet::new();
+            for (i, root) in sweep_roots.iter().enumerate() {
+                if warm.as_ref().map(|w| w[i]).unwrap_or(false) {
+                    reused.insert((*root).clone());
+                    continue;
+                }
                 let wr = scan_root(
                     fs.as_ref(),
                     None,
@@ -1805,7 +1849,7 @@ impl Daemon {
                                 let fp = c.walk.fingerprint.as_ref()?;
                                 let id = fp.identity?;
                                 Some(hmcm_store::rows::SweepIndexRow {
-                                    root: root.clone(),
+                                    root: (*root).clone(),
                                     dev: id.dev,
                                     ino: id.ino,
                                     file_id: fp.link_id.unwrap_or(id.ino),
@@ -1850,11 +1894,22 @@ impl Daemon {
                     }
                 }
             }
+            report["index_reused_roots"] = json!(reused.len());
+            report["reused_roots"] = serde_json::to_value(&reused).unwrap_or(Value::Null);
+            report["elapsed_ms"] = json!(sweep_started.elapsed().as_millis() as u64);
             report
         })
         .await;
         match res {
-            Ok(rep) => {
+            Ok(mut rep) => {
+                // Publish reuse before ledger append so a scan tick on a
+                // later loop iteration sees the fail-closed ceiling.
+                if let Some(roots) = rep.as_object_mut().and_then(|o| o.remove("reused_roots")) {
+                    if let Ok(set) = serde_json::from_value::<BTreeSet<PathBuf>>(roots) {
+                        let mut s = self.shared.lock().unwrap();
+                        s.scheduler.index_reused_roots = set;
+                    }
+                }
                 let mut m = Map::new();
                 m.insert("report".into(), rep);
                 m.insert("ts".into(), json!(self.clock.wall().as_millis()));
@@ -2112,6 +2167,30 @@ impl Daemon {
 /// Combines per-row hashes commutatively (sum + xor) plus the row count,
 /// so walk order doesn't matter. Stored in `meta` per root; an unchanged
 /// fingerprint lets reconcile sweeps skip the full DELETE+INSERT rewrite.
+/// 86p: decide which boot roots can reuse the persisted sweep_index.
+/// Pure over a batched `(fingerprint, row_count)` snapshot and the dirty
+/// set — no store calls, no clock, no I/O. Reuse is denied when the index
+/// is empty/never fingerprinted, or FSEvents reported ANY change/drop.
+fn sweep_reuse_decision_fn(
+    roots: &[PathBuf],
+    keys: &[String],
+    values: &[Option<String>],
+    counts: &[u64],
+    shared: &Arc<Mutex<DaemonShared>>,
+) -> Vec<bool> {
+    let dirty = shared.lock().map(|s| s.dirty.clone()).unwrap_or_default();
+    roots
+        .iter()
+        .enumerate()
+        .map(|(i, root)| {
+            counts.get(i).copied().unwrap_or(0) > 0
+                && values.get(i).and_then(|v| v.as_deref()).is_some()
+                && keys.get(i).is_some()
+                && !dirty.is_dirty(root)
+        })
+        .collect()
+}
+
 fn sweep_rows_fingerprint(rows: &[hmcm_store::rows::SweepIndexRow]) -> String {
     use std::collections::hash_map::DefaultHasher;
     let mut sum = 0u64;
@@ -2249,6 +2328,17 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         Vec::new()
     };
     coverage.external_volumes_observed = vol_observed.len() as u32;
+    // 86p: fail-closed ceiling for roots whose boot sweep reused the
+    // persisted index without walking. Cleared once a real walk lands.
+    coverage.index_reused_roots = {
+        let s = ctx.shared.lock().unwrap();
+        s.scheduler
+            .index_reused_roots
+            .iter()
+            .filter(|r| roots.iter().any(|root| root.starts_with(r)))
+            .cloned()
+            .collect()
+    };
 
     // Dedupe proc refs across roots (the proc sweep is system-wide and
     // identical per scan_root call) and hard-cap — `open_files_intersect`
@@ -2308,6 +2398,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // sweep DID complete this cycle — reporting false would fail SI-6
     // closed on a sweep that actually ran).
     let mut sweep_once: Option<(bool, bool)> = None; // (fd_ok, region_ok)
+    let mut root_walked: HashMap<PathBuf, bool> = HashMap::new();
     'roots: for root in &roots {
         let mut wcfg = walk_cfg.clone();
         if sweep_once.is_some() {
@@ -2327,6 +2418,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 continue;
             }
         };
+        root_walked.insert(root.clone(), true);
         match sweep_once {
             Some((fd_ok, region_ok)) => {
                 wr.fd_sweep_completed = fd_ok;
@@ -2871,6 +2963,14 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         s.open_files_complete =
             coverage.fd_sweep_completed && coverage.pids_denied == 0 && !open_files_truncated;
         s.open_files_mono_ms = now_mono;
+        // A completed walk makes index-reuse degradation obsolete; a
+        // failed walk leaves the previous ceiling in place (fail-closed).
+        if roots
+            .iter()
+            .all(|root| root_walked.get(root).copied().unwrap_or(false))
+        {
+            s.scheduler.index_reused_roots.clear();
+        }
         let summ = json!({
             "cycle_id": ctx.cycle_id,
             "kind": format!("{:?}", ctx.kind),
@@ -2878,6 +2978,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             "candidates": candidates_total,
             "proc_refs": proc_seen,
             "external_volumes_observed": vol_observed,
+            "index_reused_roots": coverage.index_reused_roots.len(),
             "plan_items": plan.as_ref().map(|p| p.item_count()).unwrap_or(0),
             "plan_id": plan.as_ref().map(|p| p.plan_id.clone()),
             "skipped": skipped.len(),
@@ -3993,6 +4094,7 @@ impl DaemonDispatcher {
             "last_scan": s.last_scan.clone(),
             "pending_plans": s.plans.iter().filter(|p| !p.is_expired(d.clock.wall())).count(),
             "pending_manual_scans": s.scheduler.pending_manual_scans.len(),
+            "index_reused_roots": s.scheduler.index_reused_roots.len(),
             "leases_active": d.leases.lock().map(|m| m.active_leases().len()).unwrap_or(0),
             "degraded": s.degraded.as_str(),
             "paused": paused,
@@ -5398,6 +5500,7 @@ impl DaemonDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmcm_core::Tier;
     use hmcm_store::rows::SweepIndexRow;
 
     #[test]
@@ -5431,6 +5534,76 @@ mod tests {
         // flag and notify_all, so either path returns None promptly.
         q.stop();
         assert!(worker.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn boot_sweep_reuses_only_warm_clean_roots() {
+        let shared = Arc::new(Mutex::new(DaemonShared {
+            scheduler: SchedulerState::new(0),
+            cycles: CycleTracker::new(),
+            dirty: DirtyRoots::new(8),
+            pause: PauseSet::default(),
+            policy: Policy::load_or_fallback(None, None).policy,
+            forecasters: ForecasterPool::new(ForecastConfig::default()),
+            last_trigger: Trigger::Clear,
+            pressure_snapshot: None,
+            last_pressure_level: None,
+            degraded: DegradationLevel::Normal,
+            monitor: MonitorState::new(),
+            plans: VecDeque::new(),
+            rejected_plans: HashSet::new(),
+            evidence: HashMap::new(),
+            review_bundles: HashMap::new(),
+            plan_referenced: HashSet::new(),
+            cancels: HashMap::new(),
+            scan_history: VecDeque::new(),
+            last_scan: None,
+            open_files: Vec::new(),
+            open_files_mono_ms: 0,
+            open_files_complete: false,
+            backpressure_events: 0,
+            recovery: None,
+            admitted_roots: Vec::new(),
+            exclude_roots: Vec::new(),
+            manual_scan_roots: VecDeque::new(),
+            tcc_fda: None,
+            tcc_folders_denied: Vec::new(),
+            telemetry_retention_ms: 30 * 24 * 3600 * 1000,
+            last_ledger_maintenance_mono: 0,
+            last_wal_checkpoint_mono: 0,
+            review_token_day: -1,
+            review_tokens_today: 0,
+            review_in_flight: 0,
+        }));
+        let roots = vec![
+            PathBuf::from("/sample/warm"),
+            PathBuf::from("/sample/cold"),
+            PathBuf::from("/sample/dirty"),
+        ];
+        let keys: Vec<String> = roots
+            .iter()
+            .map(|r| format!("sweep_fp:{}", r.to_string_lossy()))
+            .collect();
+        let values = vec![Some("fp".into()), None, Some("fp".into())];
+        let counts = vec![500, 0, 500];
+        shared
+            .lock()
+            .unwrap()
+            .dirty
+            .mark(PathBuf::from("/sample/dirty/nested"), false);
+
+        let reuse = sweep_reuse_decision_fn(&roots, &keys, &values, &counts, &shared);
+        assert_eq!(reuse, vec![true, false, false]);
+
+        // No real user data: verdict ceiling is tested on the coverage
+        // flag alone — any reused root forces REPORT_ONLY.
+        let mut cov = Coverage::default();
+        cov.fd_sweep_completed = true;
+        cov.tcc.fda = Some(true);
+        assert_eq!(cov.tier_ceiling(), Tier::Safe);
+        cov.index_reused_roots = vec![PathBuf::from("/sample/warm")];
+        assert!(!cov.clean_for_safe());
+        assert_eq!(cov.tier_ceiling(), Tier::ReportOnly);
     }
 
     fn row(dev: u64, ino: u64, path: &str, mtime: i64) -> SweepIndexRow {

@@ -258,6 +258,29 @@ fn size_str(bytes: u64) -> String {
 
 /// The tier decision. See module docs for the gate structure.
 pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
+    // 86p: a boot sweep that reused a warm index never produced fresh
+    // walk evidence. Cap every candidate from that cycle at REPORT_ONLY,
+    // independent of adapter class or certainty (SI-6 fail-closed).
+    if !ctx.coverage.index_reused_roots.is_empty() {
+        let mut v = evaluate_vetoes(cand, ctx);
+        if !v.contains(&SkipReason::CoverageDegraded) {
+            v.push(SkipReason::CoverageDegraded);
+        }
+        return verdict(
+            Tier::ReportOnly,
+            Certainty::Unclear,
+            0.0,
+            format!(
+                "REPORT_ONLY: {} — sweep_index reused without a walk (stale derived evidence)",
+                canon_of(cand).display()
+            ),
+            v,
+            ReviewLevel::None,
+            false,
+            false,
+            Some("sweep_index_reused".into()),
+        );
+    }
     let vetoes = evaluate_vetoes(cand, ctx);
     let canon = canon_of(cand);
     let a = &ctx.class;

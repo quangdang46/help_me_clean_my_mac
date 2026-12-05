@@ -28,7 +28,7 @@
 //!   tests can assert the ordering contract.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hmcm_core::{Mode, Trigger};
@@ -201,6 +201,14 @@ pub struct SchedulerState {
     /// Boot mono-ms — the first sweep is due immediately after boot
     /// (spec §46: "runs at boot").
     pub boot_mono_ms: u64,
+    /// 86p: roots whose boot sweep reused a warm sweep_index without a
+    /// walk. Candidates from these roots are capped at REPORT_ONLY until
+    /// a real walk refreshes the evidence.
+    pub index_reused_roots: BTreeSet<PathBuf>,
+    /// 86p: number of warm-index probe attempts (0 = boot pass). Set
+    /// once even when the probe fails, so a slow/failed boot read never
+    /// causes repeated attempts on later sweeps.
+    pub sweep_reuse_attempted: u32,
     /// Queued manual scan requests (`scan_now` IPC). Drained one per
     /// tick — bounded by the IPC channel, not here.
     pub pending_manual_scans: VecDeque<ScanKind>,
@@ -221,6 +229,8 @@ impl SchedulerState {
             last_purge_mono_ms: 0,
             last_verify_mono_ms: 0,
             boot_mono_ms,
+            index_reused_roots: BTreeSet::new(),
+            sweep_reuse_attempted: 0,
             pending_manual_scans: VecDeque::new(),
             scan_in_flight: false,
             last_scan_ok: None,
@@ -403,6 +413,13 @@ impl DirtyRoots {
             return;
         }
         self.roots.insert(root);
+    }
+
+    /// 86p: whether FSEvents reported ANY change under `root` (or the
+    /// event stream dropped events). An index-reuse decision is only
+    /// valid when this is false — dirty roots must always be walked.
+    pub fn is_dirty(&self, root: &Path) -> bool {
+        self.dropped || self.roots.iter().any(|r| r == root || r.starts_with(root))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -774,6 +791,56 @@ mod tests {
         );
         // unpause → drains
         i.scan_paused = false;
+        i.now_mono_ms = 2_000;
+        let acts = s.plan_tick(&c, &i);
+        assert!(acts.contains(&TickAction::Scan(ScanKind::Manual)));
+        assert!(s.pending_manual_scans.is_empty());
+    }
+
+    #[test]
+    fn dirty_roots_blocks_index_reuse() {
+        let mut d = DirtyRoots::new(8);
+        let root = PathBuf::from("/admitted/a");
+        assert!(!d.is_dirty(&root));
+        d.mark(PathBuf::from("/admitted/a/subdir"), false);
+        assert!(
+            d.is_dirty(&root),
+            "changes under a root invalidate its index"
+        );
+        assert!(!d.is_dirty(&PathBuf::from("/admitted/b")));
+
+        let (_, dropped) = d.take();
+        assert!(!dropped);
+        d.mark(PathBuf::from("/elsewhere"), true);
+        assert!(d.is_dirty(&root), "a global drop invalidates every root");
+    }
+
+    #[test]
+    fn manual_scans_drain_in_order_after_slow_boot_sweep() {
+        let mut s = SchedulerState::new(0);
+        // A boot sweep was emitted at t=0 and is still running; two scans
+        // queue while IPC keeps serving status.
+        assert!(s.request_manual_scan(4));
+        assert!(s.request_manual_scan(4));
+        s.scan_in_flight = true;
+        let c = cfg();
+        let mut i = input(1_000);
+        i.fsevents_dropped = true; // the slow sweep re-fires each tick
+        let acts = s.plan_tick(&c, &i);
+        assert!(!acts.iter().any(|a| matches!(a, TickAction::Scan(_))));
+        assert_eq!(s.pending_manual_scans.len(), 2);
+
+        s.scan_finished(true);
+        let acts = s.plan_tick(&c, &i);
+        assert_eq!(
+            acts.iter()
+                .filter(|a| matches!(a, TickAction::Scan(_)))
+                .count(),
+            1,
+            "at most one scan per tick even after a long stall"
+        );
+        // next tick drains the second queued manual scan
+        s.scan_finished(true);
         i.now_mono_ms = 2_000;
         let acts = s.plan_tick(&c, &i);
         assert!(acts.contains(&TickAction::Scan(ScanKind::Manual)));

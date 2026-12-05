@@ -361,6 +361,7 @@ mod tests {
             tcc: Default::default(),
             external_volumes_observed: 0,
             network_volumes_skipped: 0,
+            index_reused_roots: vec![],
             scan_completed_at: Timestamp::from_millis(1_800_000_000_000),
             roots_covered: vec![PathBuf::from("/")],
             root_windows: vec![],
