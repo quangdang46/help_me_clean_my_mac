@@ -294,6 +294,79 @@ impl Ledger {
         Ok(seq)
     }
 
+    /// Append an ordered group of records with per-record seq/hash/CRC
+    /// computed exactly as in `append`, but one write + one durability
+    /// barrier for the whole group. `authoritative` applies to the group:
+    /// true requires fullfsync (no acknowledged record degraded), false
+    /// uses the same degrade policy as telemetry. A fullfsync failure
+    /// leaves the group unacknowledged; retrying after reopen resumes
+    /// from the last persisted record.
+    pub fn append_group(
+        &mut self,
+        records: &[(&str, Map<String, Value>)],
+        clock: &dyn hmcm_core::Clock,
+        authoritative: bool,
+    ) -> Result<Vec<u64>, HmcmError> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut lines = Vec::with_capacity(records.len());
+        let mut seqs = Vec::with_capacity(records.len());
+        for (kind, payload) in records {
+            if self.current_bytes >= SEGMENT_MAX_BYTES {
+                self.rotate()?;
+            }
+            let seq = self.next_seq;
+            let mut rec = LedgerRecord {
+                v: 2,
+                kind: (*kind).to_string(),
+                seq,
+                ts_ms: clock.wall().as_millis(),
+                mono_ms: clock.mono_ms(),
+                prev_hash: self.last_hash.clone(),
+                crc32c: 0,
+                degraded: false,
+                payload: payload.clone(),
+            };
+            let h = compute_pub_hash_ledger(&rec);
+            rec.payload.insert("_hash".into(), Value::String(h.clone()));
+            self.last_hash = Some(h);
+
+            let mut check_val = serde_json::to_value(&rec)
+                .map_err(|e| HmcmError::Internal(format!("ledger serialize: {e}")))?;
+            if let Some(o) = check_val.as_object_mut() {
+                o.remove("crc32c");
+            }
+            let canonical = serde_json::to_vec(&check_val)
+                .map_err(|e| HmcmError::Internal(format!("ledger canonical: {e}")))?;
+            rec.crc32c = crc32c(&canonical);
+
+            let mut line = serde_json::to_vec(&rec)
+                .map_err(|e| HmcmError::Internal(format!("ledger serialize2: {e}")))?;
+            line.push(b'\n');
+            self.current_bytes += line.len() as u64;
+            self.next_seq += 1;
+            seqs.push(seq);
+            lines.push(line);
+        }
+        if authoritative {
+            for line in lines {
+                self.pending_telemetry.extend_from_slice(&line);
+            }
+            self.flush_pending_authoritative()?;
+        } else {
+            if self.pending_since.is_none() {
+                self.pending_since = Some(std::time::Instant::now());
+            }
+            for line in lines {
+                self.pending_telemetry.extend_from_slice(&line);
+            }
+            self.pending_records += records.len() as u64;
+            self.maybe_flush_telemetry()?;
+        }
+        Ok(seqs)
+    }
+
     /// Write buffered telemetry lines in one syscall + one fsync.
     /// Telemetry may degrade to plain fsync when fullfsync is
     /// unsupported; the whole batch shares the outcome.
@@ -688,6 +761,88 @@ pub type LedgerHandle = std::sync::Arc<std::sync::Mutex<Ledger>>;
 mod streaming_tests {
     use super::*;
     use hmcm_core::clock::SystemClock;
+    use hmcm_testkit::ManualClock;
+
+    #[test]
+    fn batch_hash_chain_equals_sequential_append() {
+        let clock = ManualClock::new(100, 1_700_000_000_000);
+        let n = 64;
+        let make_records = |off: u64| -> Vec<(String, Map<String, Value>)> {
+            (0..n)
+                .map(|i| {
+                    (
+                        if i % 2 == 0 {
+                            kinds::CANDIDATE
+                        } else {
+                            kinds::DECISION
+                        }
+                        .to_string(),
+                        serde_json::json!({"id": format!("{}-{}", off, i)})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                })
+                .collect()
+        };
+
+        let seq_dir = tempfile::tempdir().unwrap();
+        let batch_dir = tempfile::tempdir().unwrap();
+        let mut sequential = Ledger::open(seq_dir.path()).unwrap();
+        let mut batched = Ledger::open(batch_dir.path()).unwrap();
+        let records = make_records(0);
+        let refs: Vec<_> = records
+            .iter()
+            .map(|(kind, payload)| (kind.as_str(), payload.clone()))
+            .collect();
+        for (kind, payload) in &records {
+            sequential
+                .append(kind, payload.clone(), &clock, kind == kinds::DECISION)
+                .unwrap();
+        }
+        let mut seqs = batched
+            .append_group(&refs[..n as usize / 2], &clock, false)
+            .unwrap();
+        seqs.extend(
+            batched
+                .append_group(&refs[n as usize / 2..], &clock, true)
+                .unwrap(),
+        );
+
+        let read = |l: &Ledger| {
+            l.read_range(i64::MIN, i64::MAX, &[kinds::CANDIDATE, kinds::DECISION])
+                .unwrap()
+        };
+        let a = read(&sequential);
+        let b = read(&batched);
+        assert_eq!(a.len(), n as usize);
+        assert_eq!(b.len(), a.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.seq, y.seq);
+            assert_eq!(x.kind, y.kind);
+            assert_eq!(x.payload, y.payload);
+            assert_eq!(x.prev_hash, y.prev_hash);
+            assert_eq!(x.crc32c, y.crc32c);
+            assert_eq!(x.degraded, y.degraded);
+        }
+
+        // Reopen resumes the chain from the last persisted record.
+        drop(sequential);
+        drop(batched);
+        let mut reopened = Ledger::open(batch_dir.path()).unwrap();
+        let seq = reopened
+            .append(
+                kinds::DECISION,
+                serde_json::json!({"id": "after-batch"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &clock,
+                true,
+            )
+            .unwrap();
+        assert_eq!(seq, n + 1);
+    }
 
     #[test]
     fn stream_range_matches_read_range() {

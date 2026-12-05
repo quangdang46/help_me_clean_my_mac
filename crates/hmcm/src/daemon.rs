@@ -2358,8 +2358,9 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // sgv: do NOT retain one EvidenceBundle+Verdict per candidate — a
     // 1.1M-entry root would pin >1GB until post-loop persistence. Ledger
     // payloads are built inline post-decide and flushed to the store in
-    // bounded chunks (staleness-checked per chunk via Cycles::accept,
-    // which is read-only); evidence JSON goes to a 4096-capped deque
+    // bounded chunks (one store cmd / fsync / txn per chunk; fail closed
+    // on error; staleness checked via read-only Cycles::accept); evidence
+    // JSON goes to a 4096-capped deque
     // replicating the old s.evidence tail-batch semantics exactly.
     const PERSIST_CHUNK: usize = 8192;
     let mut pending_ledger: Vec<(
@@ -2367,6 +2368,28 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         hmcm_store::rows::DecisionRow,
         Map<String, Value>,
     )> = Vec::with_capacity(PERSIST_CHUNK);
+    // Fail closed: a failed chunk aborts the scan instead of silently
+    // dropping records; the tail flush rechecks staleness first.
+    let flush_pending = |pending: &mut Vec<(
+        Map<String, Value>,
+        hmcm_store::rows::DecisionRow,
+        Map<String, Value>,
+    )>|
+     -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut ledger = Vec::with_capacity(pending.len() * 2);
+        let mut rows = Vec::with_capacity(pending.len());
+        for (c, d, m) in pending.drain(..) {
+            ledger.push(("candidate".to_string(), c, false));
+            rows.push(d);
+            ledger.push(("decision".to_string(), m, true));
+        }
+        ctx.store
+            .scan_persist_chunk(ledger, rows)
+            .map_err(|e| format!("scan persistence failed: {e}"))
+    };
     let mut veto_hist: BTreeMap<String, u64> = BTreeMap::new();
     let mut candidates_total = 0u64;
     // Evidence-cache simulation: ev_len mirrors s.evidence.len() (prior
@@ -2851,11 +2874,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 if !current {
                     break 'roots;
                 }
-                for (cm, dr, dm2) in pending_ledger.drain(..) {
-                    let _ = ctx.store.ledger_append("candidate", cm, false);
-                    let _ = ctx.store.upsert_decision(dr);
-                    let _ = ctx.store.ledger_append("decision", dm2, true);
-                }
+                flush_pending(&mut pending_ledger)?;
             }
         }
     }
@@ -2897,11 +2916,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // Persist: flush the remaining ledger chunk (staleness already
     // verified by the guard above), then the plan record. Candidate /
     // decision payloads were built inline during the scan (sgv).
-    for (cm, dr, dm2) in pending_ledger.drain(..) {
-        let _ = ctx.store.ledger_append("candidate", cm, false);
-        let _ = ctx.store.upsert_decision(dr);
-        let _ = ctx.store.ledger_append("decision", dm2, true);
-    }
+    flush_pending(&mut pending_ledger)?;
     if let Some(p) = &plan {
         let mut m = Map::new();
         m.insert("plan_id".into(), json!(p.plan_id));

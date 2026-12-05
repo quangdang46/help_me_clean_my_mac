@@ -928,6 +928,189 @@ fn wal_checkpoint_truncates_and_preserves_rows() {
     assert_eq!(n, 3_000);
 }
 
+// ---------- batched scan persistence ----------
+
+fn scan_rows(cycle: u64, count: u64) -> Vec<DecisionRow> {
+    (0..count)
+        .map(|i| DecisionRow {
+            ts: clock().wall(),
+            cycle_id: cycle,
+            candidate_id: format!("cand-{cycle}-{i}"),
+            tier: hmcm_core::Tier::Safe,
+            action: "plan".into(),
+            op_kind: None,
+            policy_version: "v1".into(),
+            mode: "observe".into(),
+            reason_codes: vec!["test".into()],
+        })
+        .collect()
+}
+
+fn scan_ledger(n: u64) -> Vec<(String, Map<String, Value>, bool)> {
+    (0..n)
+        .flat_map(|i| {
+            [
+                (
+                    "candidate".to_string(),
+                    payload(&[("id", json!(format!("c-{i}")))]),
+                    false,
+                ),
+                (
+                    "decision".to_string(),
+                    payload(&[("id", json!(format!("d-{i}")))]),
+                    true,
+                ),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn scan_persist_chunk_is_atomic_and_ordered() {
+    let d = tmpdir();
+    let c = clock();
+    let (store, _) = Store::open(d.path(), c.clone()).unwrap();
+    let first = scan_rows(1, 4);
+    let second = scan_rows(2, 4);
+
+    store
+        .scan_persist_chunk(scan_ledger(4), first.clone())
+        .unwrap();
+
+    // One bad row must roll back the entire chunk (including the
+    // preceding valid rows) while leaving the ledger group untouched.
+    let mut poisoned = second.clone();
+    poisoned[2].op_kind = Some("x".repeat(50_000));
+    let (db, _) = Db::open(store.db_path()).unwrap();
+    db.conn()
+        .execute(
+            "CREATE TRIGGER poison BEFORE INSERT ON decisions
+             WHEN LENGTH(NEW.op_kind) > 8
+             BEGIN SELECT RAISE(ABORT, 'poison'); END",
+            [],
+        )
+        .unwrap();
+    drop(db);
+
+    assert!(store.scan_persist_chunk(scan_ledger(4), poisoned).is_err());
+    assert_eq!(store.health(), hmcm_store::LedgerHealth::Failed);
+
+    let (db, _) = Db::open(store.db_path()).unwrap();
+    let n: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 4, "failed chunk must insert nothing");
+    let ids: Vec<String> = {
+        let mut st = db
+            .conn()
+            .prepare("SELECT candidate_id FROM decisions ORDER BY id")
+            .unwrap();
+        let rows = st.query_map([], |r| r.get(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    };
+    assert_eq!(
+        ids,
+        first
+            .iter()
+            .map(|r| r.candidate_id.clone())
+            .collect::<Vec<_>>(),
+        "decision rows must land in input order"
+    );
+    let recs = store
+        .ledger_stats()
+        .map(|_| {
+            let l = Ledger::open(&store.ledger_dir().to_path_buf()).unwrap();
+            l.read_range(i64::MIN, i64::MAX, &[kinds::CANDIDATE, kinds::DECISION])
+                .unwrap()
+        })
+        .unwrap();
+    assert_eq!(recs.len(), 8, "failed chunk must append no ledger records");
+    store.shutdown();
+}
+
+#[test]
+fn scan_persist_chunks_interleave_a_normal_cmd_between_chunks() {
+    let d = tmpdir();
+    let (store, _) = Store::open(d.path(), clock()).unwrap();
+
+    let first_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let order: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probe_first = first_started.clone();
+    let probe_release = release.clone();
+    let batcher = store.clone();
+    let order_writer = order.clone();
+    let order_second = order.clone();
+    let writer = std::thread::spawn(move || {
+        let probe1: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            probe_first.store(true, std::sync::atomic::Ordering::SeqCst);
+            order_writer.lock().unwrap().push("chunk1".into());
+            while !probe_release.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        });
+        let probe2: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            order_second.lock().unwrap().push("chunk2".into());
+        });
+        batcher
+            .scan_persist_chunk_with_probe(scan_ledger(1), scan_rows(1, 1), probe1)
+            .unwrap();
+        batcher
+            .scan_persist_chunk_with_probe(scan_ledger(1), scan_rows(2, 1), probe2)
+            .unwrap();
+    });
+
+    let order_meta = order.clone();
+    *store.test_meta_probe.lock().unwrap() = Some(Arc::new(move |key: &str| {
+        order_meta.lock().unwrap().push(key.to_string());
+    }));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !first_started.load(std::sync::atomic::Ordering::SeqCst)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    assert!(first_started.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Both chunks are queued behind the worker's blocked probe. The
+    // normal meta cmd must be pulled out of that batch and executed
+    // before the second scan chunk, even though it arrived last.
+    let probe_order = order.clone();
+    let releaser = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !probe_order
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "scan.probe")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    store.meta_set("scan.probe", "done").unwrap();
+    releaser.join().unwrap();
+    writer.join().unwrap();
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["chunk1", "scan.probe", "chunk2"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    );
+
+    let (db, _) = Db::open(store.db_path()).unwrap();
+    let n: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2);
+    store.shutdown();
+}
+
 // ---------- ilj: a long op must not starve normal cmds ----------
 
 /// Dead-man flag for the ordering probe below: set once the bulk

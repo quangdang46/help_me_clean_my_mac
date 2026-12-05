@@ -45,6 +45,15 @@ pub enum StoreCmd {
         row: DecisionRow,
         reply: Sender<Result<(), HmcmError>>,
     },
+    /// Scan flush: append one ordered ledger group (candidate telemetry
+    /// then authoritative decisions) and insert all decision rows in one
+    /// SQLite transaction. One command / one fsync / one txn per chunk.
+    ScanPersistChunk {
+        ledger: Vec<(String, Map<String, Value>, bool)>,
+        decisions: Vec<DecisionRow>,
+        probe: Option<Arc<dyn Fn() + Send + Sync>>,
+        reply: Sender<Result<(), HmcmError>>,
+    },
     /// §46 sweep index: atomically replace one root's rows (delete+insert
     /// in a single transaction, per spec "delete+insert per root txn").
     SweepReplace {
@@ -180,6 +189,12 @@ pub enum StoreCmd {
     Shutdown,
 }
 
+/// Test-only observer of worker command order, used by scheduling probes.
+#[doc(hidden)]
+pub type MetaProbe = Arc<dyn Fn(&str) + Send + Sync>;
+#[doc(hidden)]
+pub type SharedMetaProbe = Arc<Mutex<Option<MetaProbe>>>;
+
 /// Reply to [`StoreCmd::MetaLoadWithSweepCounts`] — meta values in `keys`
 /// order, then sweep row counts in `roots` order (86p).
 pub struct MetaLoadReply {
@@ -215,6 +230,8 @@ pub struct Store {
     db_path: PathBuf,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     pub health: Arc<Mutex<LedgerHealth>>,
+    #[doc(hidden)]
+    pub test_meta_probe: SharedMetaProbe,
 }
 
 impl Store {
@@ -266,6 +283,8 @@ impl Store {
         let journal_path_w = journal_path.clone();
         let ledger_dir_w = ledger_dir.clone();
         let db_path_w = db_path.clone();
+        let probe: SharedMetaProbe = Arc::new(Mutex::new(None));
+        let meta_probe = probe.clone();
 
         let handle = std::thread::Builder::new()
             .name("hmcm-store-worker".into())
@@ -383,6 +402,38 @@ impl Store {
                                 let r = upsert_decision(db.conn_mut(), &row);
                                 let _ = reply.send(r);
                             }
+                            StoreCmd::ScanPersistChunk {
+                                ledger: ledger_cmd,
+                                decisions,
+                                probe,
+                                reply,
+                            } => {
+                                if let Some(p) = probe {
+                                    p();
+                                }
+                                // The index is rebuildable from the ledger:
+                                // commit the rows first, then append the
+                                // matching records. If the ledger write
+                                // fails, roll back the rows so a retry
+                                // cannot report records that never landed.
+                                let mut r = if decisions.is_empty() {
+                                    Ok(())
+                                } else {
+                                    stage_decisions(db.conn_mut(), &decisions)
+                                };
+                                if r.is_ok() {
+                                    r = scan_persist_ledger(&mut ledger, &*clock_w, &ledger_cmd);
+                                }
+                                if r.is_ok() && !decisions.is_empty() {
+                                    r = db.conn_mut().execute_batch("COMMIT").map_err(Into::into);
+                                } else if r.is_err() {
+                                    let _ = db.conn_mut().execute_batch("ROLLBACK");
+                                }
+                                if r.is_err() {
+                                    *health_w.lock().unwrap() = LedgerHealth::Failed;
+                                }
+                                let _ = reply.send(r);
+                            }
                             StoreCmd::SweepReplace { root, rows, reply } => {
                                 let r = sweep_replace(db.conn_mut(), &root, &rows);
                                 let _ = reply.send(r);
@@ -482,6 +533,9 @@ impl Store {
                                 let _ = reply.send(r);
                             }
                             StoreCmd::MetaSet { key, value, reply } => {
+                                if let Some(p) = meta_probe.lock().unwrap().as_ref() {
+                                    p(&key);
+                                }
                                 let r = db
                                     .conn_mut()
                                     .execute(
@@ -562,6 +616,7 @@ impl Store {
                 db_path,
                 worker: Arc::new(Mutex::new(Some(handle))),
                 health,
+                test_meta_probe: probe,
             },
             records,
         ))
@@ -639,6 +694,53 @@ impl Store {
             .send(StoreCmd::UpsertDecision { row, reply: tx })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
         recv_store_reply(rx, "upsert_decision", t)
+    }
+
+    /// Persist one scan chunk in a single worker command: ordered ledger
+    /// group (one fsync) plus all decision rows in one SQLite txn. Both
+    /// halves must succeed; the caller must stop scanning on error.
+    pub fn scan_persist_chunk(
+        &self,
+        ledger: Vec<(String, Map<String, Value>, bool)>,
+        decisions: Vec<DecisionRow>,
+    ) -> Result<(), HmcmError> {
+        if ledger.is_empty() && decisions.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = channel();
+        let t = Instant::now();
+        self.tx
+            .send(StoreCmd::ScanPersistChunk {
+                ledger,
+                decisions,
+                probe: None,
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        recv_store_reply(rx, "scan_persist_chunk", t)
+    }
+
+    #[doc(hidden)]
+    pub fn scan_persist_chunk_with_probe(
+        &self,
+        ledger: Vec<(String, Map<String, Value>, bool)>,
+        decisions: Vec<DecisionRow>,
+        probe: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), HmcmError> {
+        if ledger.is_empty() && decisions.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = channel();
+        let t = Instant::now();
+        self.tx
+            .send(StoreCmd::ScanPersistChunk {
+                ledger,
+                decisions,
+                probe: Some(probe),
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        recv_store_reply(rx, "scan_persist_chunk", t)
     }
 
     /// §46: atomically replace the sweep index for `root`.
@@ -1018,6 +1120,13 @@ impl Drop for Store {
 }
 
 fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(), HmcmError> {
+    let tx = conn.transaction()?;
+    insert_decision(&tx, r)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_decision(conn: &rusqlite::Connection, r: &DecisionRow) -> Result<(), HmcmError> {
     conn.execute(
         "INSERT INTO decisions (ts, cycle_id, candidate_id, tier, action, op_kind,
                                 policy_version, mode, reason_codes)
@@ -1034,6 +1143,39 @@ fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(
             serde_json::to_string(&r.reason_codes)?,
         ],
     )?;
+    Ok(())
+}
+
+/// Stage all rows in input order in one txn. The caller commits only
+/// after the matching ledger records are durable; an error rolls back.
+fn stage_decisions(conn: &mut rusqlite::Connection, rows: &[DecisionRow]) -> Result<(), HmcmError> {
+    conn.execute_batch("BEGIN")?;
+    for r in rows {
+        insert_decision(conn, r)?;
+    }
+    Ok(())
+}
+
+/// Telemetry records first (one flush), then authoritative records
+/// (one fullfsync). The ledger order is preserved within each group.
+fn scan_persist_ledger(
+    ledger: &mut Ledger,
+    clock: &dyn hmcm_core::Clock,
+    records: &[(String, Map<String, Value>, bool)],
+) -> Result<(), HmcmError> {
+    let (telemetry, authoritative): (Vec<_>, Vec<_>) = records
+        .iter()
+        .partition(|(_, _, authoritative)| !*authoritative);
+    let telemetry_refs: Vec<_> = telemetry
+        .iter()
+        .map(|(kind, payload, _)| (kind.as_str(), payload.clone()))
+        .collect();
+    let authoritative_refs: Vec<_> = authoritative
+        .iter()
+        .map(|(kind, payload, _)| (kind.as_str(), payload.clone()))
+        .collect();
+    ledger.append_group(&telemetry_refs, clock, false)?;
+    ledger.append_group(&authoritative_refs, clock, true)?;
     Ok(())
 }
 
