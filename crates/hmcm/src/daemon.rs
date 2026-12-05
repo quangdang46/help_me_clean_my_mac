@@ -10,7 +10,9 @@
 //! │                          quarantine-purge actions
 //! │   └─ scan worker       — tokio spawn_blocking, ONE scan at a time:
 //! │                          scan_root → classify(+audit) → stowaway →
-//! │                          evidence → decide → plan rows
+//! │                          evidence → decide → plan rows → enqueue reviews
+//! ├─ review workers        — bounded std threads, block on a condvar queue;
+//! │                          drain auto-review jobs off the scan thread
 //! ├─ lease sweeper         — agent::sweeper tokio task
 //! │                          (leases.sweep_interval_secs)
 //! ├─ FSEvents callbacks    — mark DirtyRoots ONLY, never scan (§25.1)
@@ -56,7 +58,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -121,6 +123,94 @@ use hmcm::scheduler::{
 /// cooldown the monitor refires it every tick and starves the scheduler
 /// (live stall on 58617, bead ilj).
 const LEDGER_MAINTENANCE_COOLDOWN_MS: u64 = 60 * 60 * 1000;
+
+/// Bead a8i: bounded auto-review work queue. `push` never blocks on
+/// reviewer CLIs — it does a short lock, then notifies one sleeping
+/// worker. Workers block on the condvar (no polling sleeps).
+struct ReviewQueue {
+    inner: Mutex<ReviewQueueInner>,
+    wake: Condvar,
+}
+
+struct ReviewQueueInner {
+    jobs: VecDeque<ReviewJob>,
+    bound: usize,
+    stopping: bool,
+    active: usize,
+}
+
+/// One queued batch: a scan snapshot of review-gated candidates.
+struct ReviewJob {
+    gathered: Vec<(String, hmcm_core::EvidenceBundle, Verdict)>,
+    now: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewPush {
+    Queued,
+    Full,
+    Stopping,
+}
+
+impl ReviewQueue {
+    fn new(bound: usize) -> Self {
+        Self {
+            inner: Mutex::new(ReviewQueueInner {
+                jobs: VecDeque::new(),
+                bound: bound.max(1),
+                stopping: false,
+                active: 0,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Non-blocking enqueue. The bound caps queued (not running) jobs;
+    /// full queues defer to a later cycle, with candidates still cached.
+    fn push(&self, job: ReviewJob) -> ReviewPush {
+        let mut q = self.inner.lock().unwrap();
+        if q.stopping {
+            return ReviewPush::Stopping;
+        }
+        if q.jobs.len() >= q.bound {
+            return ReviewPush::Full;
+        }
+        q.jobs.push_back(job);
+        self.wake.notify_one();
+        ReviewPush::Queued
+    }
+
+    /// Block until a job arrives or shutdown begins. Returns None only
+    /// when stopping and the queue is empty (remaining jobs are drained
+    /// first, so shutdown defers newer cycles but finishes accepted work).
+    fn pop(&self) -> Option<ReviewJob> {
+        let mut q = self.inner.lock().unwrap();
+        loop {
+            if let Some(job) = q.jobs.pop_front() {
+                q.active += 1;
+                return Some(job);
+            }
+            if q.stopping {
+                return None;
+            }
+            q = self.wake.wait(q).unwrap();
+        }
+    }
+
+    fn finish(&self) {
+        let mut q = self.inner.lock().unwrap();
+        q.active = q.active.saturating_sub(1);
+        self.wake.notify_all();
+    }
+
+    /// Reject new work; workers finish the accepted tail (bounded CLI
+    /// latency) before shutdown joins them.
+    fn stop(&self) {
+        let mut q = self.inner.lock().unwrap();
+        q.stopping = true;
+        self.wake.notify_all();
+    }
+}
 
 pub struct DaemonShared {
     pub scheduler: SchedulerState,
@@ -202,10 +292,12 @@ pub struct DaemonShared {
     pub review_token_day: i64,
     /// CLI-reported tokens today (only dispatches whose envelope carried
     /// usage; unknown usage is never estimated — see GAP in
-    /// `review_request`).
+    /// `review_request`). Worker-side spend is recorded here at completion.
     pub review_tokens_today: u64,
-    /// Count of review dispatches running daemon-wide right now —
+    /// Count of manual `review_request` dispatches running right now —
     /// global bound alongside the per-request `max_concurrency` (0p2).
+    /// Background workers have their own fixed slot count and never
+    /// touch this counter.
     pub review_in_flight: u32,
 }
 
@@ -640,6 +732,9 @@ struct ScanCtx {
     /// smoke: "store worker gone" after first scan). Leaking ~200B per
     /// scan until hmcm-store fixes Drop-on-Clone (GAP, cross-crate).
     store: std::mem::ManuallyDrop<hmcm_store::Store>,
+    /// Bounded auto-review dispatch queue. Enqueue at the scan tail is
+    /// a lock + `notify_one`; reviewer CLIs never run on this thread.
+    reviews: Arc<ReviewQueue>,
     clock: SharedClock,
     fs: Arc<dyn FsOps>,
     vol: Arc<dyn VolumeOps>,
@@ -678,6 +773,10 @@ pub struct Daemon {
     qsvc: Arc<QuarantineSvc>,
     events: EventBus,
     shutdown: Arc<tokio::sync::Notify>,
+    /// Bounded background review queue (one worker per configured slot).
+    reviews: Arc<ReviewQueue>,
+    /// Worker join handles, taken on shutdown to drain accepted jobs.
+    review_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Wakes the scheduler loop early (scan_now IPC).
     wake: Arc<tokio::sync::Notify>,
     fsevents: Mutex<Vec<hmcm_core::traits::SharedEventStream>>,
@@ -772,6 +871,12 @@ impl Daemon {
         eprintln!("hmcm boot: stage=adapters");
         let cfg = SchedulerConfig::from(&guardian);
         let forecasters = ForecasterPool::new(forecast_config(&guardian));
+        // Bead a8i: one worker per configured concurrency slot, with a
+        // bounded accepted backlog so a burst of scan cycles can't queue
+        // unbounded CLI work. `max_concurrency` is schema-validated, but
+        // clamp for fallback-loaded policies too.
+        let review_concurrency = guardian.review.max_concurrency.max(1).min(8) as usize;
+        let reviews = Arc::new(ReviewQueue::new(review_concurrency * 2));
 
         // 8. Admitted roots: resolved `roots:` — prefer the loader's
         //    expanded+canonicalized `paths.roots`. `guardian.roots` are
@@ -959,6 +1064,8 @@ impl Daemon {
             qsvc,
             events: EventBus::new(),
             shutdown: Arc::new(tokio::sync::Notify::new()),
+            reviews: reviews.clone(),
+            review_workers: Mutex::new(Vec::new()),
             wake,
             fsevents: Mutex::new(Vec::new()),
             instance,
@@ -1037,13 +1144,28 @@ impl Daemon {
             daemon: daemon.clone(),
         };
 
-        // 15. Scheduler loop task.
+        // 15. Review workers — block on the queue condvar; never poll.
+        // Handles land in the daemon so shutdown_sequence can join them.
+        {
+            let mut handles = daemon.review_workers.lock().unwrap();
+            for _ in 0..review_concurrency {
+                let d = daemon.clone();
+                handles.push(
+                    std::thread::Builder::new()
+                        .name("hmcm-review-worker".into())
+                        .spawn(move || d.review_worker_loop())
+                        .expect("spawn review worker"),
+                );
+            }
+        }
+
+        // 16. Scheduler loop task.
         let sched = daemon.clone();
         let sched_handle = tokio::spawn(async move {
             sched.scheduler_loop().await;
         });
 
-        // 16. Signal handling.
+        // 17. Signal handling.
         {
             let n = daemon.shutdown.clone();
             tokio::spawn(async move {
@@ -1059,7 +1181,7 @@ impl Daemon {
 
         tracing::info!(socket = %daemon.sock.display(), "hmcm daemon listening");
 
-        // 17. Serve until shutdown.
+        // 18. Serve until shutdown.
         let server = ipc::serve(listener, Arc::new(dispatcher), daemon.events.clone(), {
             let n = daemon.shutdown.clone();
             async move { n.notified().await }
@@ -1068,7 +1190,7 @@ impl Daemon {
         sched_handle.abort();
         sweeper.abort();
 
-        // 18. Graceful drain per SHUTDOWN_ORDER.
+        // 19. Graceful drain per SHUTDOWN_ORDER.
         daemon.shutdown_sequence().await;
         0
     }
@@ -1568,6 +1690,7 @@ impl Daemon {
         let ctx = ScanCtx {
             shared: self.shared.clone(),
             store: std::mem::ManuallyDrop::new(self.store.clone()),
+            reviews: self.reviews.clone(),
             clock: self.clock.clone(),
             // TimeoutFsOps: openat/getattrlist can block FOREVER on
             // TCC-protected dirs (launchd ctx) or dead mounts — bound
@@ -1822,11 +1945,108 @@ impl Daemon {
         .unwrap_or_default()
     }
 
+    // -- background review workers -------------------------------------------
+
+    /// Bead a8i: block on the review queue condvar, then run the exact
+    /// same budget checks + batch dispatch as the IPC path — just off
+    /// the scan blocking thread. One worker per configured slot gives
+    /// the daemon-wide bound; each batch's per-request fanout is bounded
+    /// again by `max_concurrency` inside `run_quorum_concurrent`. The
+    /// daemon-wide `review_in_flight` counter is only touched by the IPC
+    /// path, since workers cannot exceed their own slot count.
+    fn review_worker_loop(&self) {
+        while let Some(job) = self.reviews.pop() {
+            self.run_auto_review_job(job);
+            self.reviews.finish();
+        }
+    }
+
+    fn run_auto_review_job(&self, job: ReviewJob) {
+        let cfg = self.guardian.review.clone();
+        if !cfg.enabled || job.gathered.is_empty() {
+            return;
+        }
+        let now = job.now;
+        let (day_start_ms, today) = {
+            let ms = now.as_millis();
+            (utc_day(ms) * 86_400_000, utc_day(ms))
+        };
+        // ponytail: the per-cycle 16-candidate ceiling stays at enqueue;
+        // add batch coalescing if scans ever outpace the review workers.
+        let max_cycles = cfg.max_cycles_per_day;
+        if max_cycles == 0 {
+            tracing::debug!("auto-review: cycle budget is 0 — deferred");
+            return;
+        }
+        let used_cycles = match self
+            .store
+            .review_requests_count_since(day_start_ms, day_start_ms + 86_400_000)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("auto-review: budget check failed (deferred): {e}");
+                return;
+            }
+        };
+        let need = job.gathered.len() as u64;
+        if used_cycles.saturating_add(need) > max_cycles {
+            tracing::debug!(
+                "auto-review: cycle budget exhausted ({used_cycles}+{need} > {max_cycles}) — deferred"
+            );
+            return;
+        }
+        let used_tokens = match review_tokens_today_load(&self.store, today) {
+            Ok(n) => n,
+            Err(e) => {
+                // Bead 0ho: unreadable token ledger ⇒ fail closed (defer),
+                // never assume 0 spent.
+                tracing::warn!("auto-review: {e} — deferred");
+                return;
+            }
+        };
+        if cfg.max_tokens_per_day > 0 && used_tokens >= cfg.max_tokens_per_day {
+            tracing::debug!("auto-review: token budget exhausted — deferred");
+            return;
+        }
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.review_token_day != today {
+                s.review_token_day = today;
+                s.review_tokens_today = used_tokens;
+            }
+        }
+        let policy_version = self.shared.lock().unwrap().policy.policy_version();
+        match dispatch_review_batch(
+            &self.store,
+            &self.shared,
+            &cfg,
+            &job.gathered,
+            &policy_version,
+            now,
+            used_tokens,
+            today,
+        ) {
+            Ok(reports) => {
+                tracing::info!("auto-review: dispatched {} review(s)", reports.len());
+            }
+            Err(e) => {
+                tracing::warn!("auto-review: dispatch failed (deferred): {e}");
+            }
+        }
+    }
+
     // -- shutdown ------------------------------------------------------------
 
-    /// SHUTDOWN_ORDER: stop_accept (serve returned) → drain_exec →
-    /// flush_ledger → bootout → exit.
+    /// SHUTDOWN_ORDER: stop_accept (serve returned) → drain reviews →
+    /// drain_exec → flush_ledger → bootout → exit.
     async fn shutdown_sequence(&self) {
+        // Bead a8i: refuse new queue entries; workers drain accepted jobs
+        // (each CLI call is bounded) before the store worker shuts down.
+        self.reviews.stop();
+        let workers = std::mem::take(&mut *self.review_workers.lock().unwrap());
+        for w in workers {
+            let _ = tokio::task::spawn_blocking(move || w.join()).await;
+        }
         tracing::info!(
             "shutdown: draining exec worker (≤{}s)",
             self.cfg.shutdown_timeout.as_secs()
@@ -2560,8 +2780,8 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         let _ = ctx.store.ledger_append("plan", m, true);
     }
 
-    // Bead xir: snapshot this cycle's review-gated candidates BEFORE the
-    // publish drain, for the scheduler auto-dispatch after publish.
+    // Bead xir/a8i: snapshot this cycle's review-gated candidates BEFORE
+    // the publish drain, for the background queue after publish.
     let auto_review_gathered: Vec<(String, hmcm_core::EvidenceBundle, Verdict)> =
         if guardian.review.enabled {
             rev_deque
@@ -2632,14 +2852,20 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         summ
     };
 
-    // Bead xir: scheduler auto-dispatch — a completed scan hands its
-    // review-gated candidates to the same budgets + dispatch batch the
-    // review_request IPC uses, without waiting for a CLI call. Budget
-    // exhaustion or a busy daemon-wide slot defers to the next cycle
-    // (candidates stay in review_bundles; stable cids keep approvals
-    // consumable later). Dispatch failure never fails the scan.
+    // Bead xir/a8i: the scan tail only ENQUEUES review work — a lock +
+    // notify, never a CLI call. The snapshot is capped at
+    // AUTO_REVIEW_PER_CYCLE; full queue or budget refusal defers to a
+    // later cycle (candidates stay in review_bundles; stable cids keep
+    // approvals consumable later). Dispatch failure never fails the scan.
     if !auto_review_gathered.is_empty() {
-        auto_dispatch_reviews(&ctx, &auto_review_gathered, collected_at);
+        match ctx.reviews.push(ReviewJob {
+            gathered: auto_review_gathered,
+            now: collected_at,
+        }) {
+            ReviewPush::Queued => {}
+            ReviewPush::Full => tracing::debug!("auto-review: queue full — deferred"),
+            ReviewPush::Stopping => tracing::debug!("auto-review: shutting down — deferred"),
+        }
     }
 
     if let Some(p) = &plan {
@@ -3491,105 +3717,9 @@ fn fresh_decide_for_gate(
 /// `aggregate_quorum` — concurrency changes nothing about the outcome.
 /// ponytail: ceiling on scheduler-auto-dispatched reviews per scan
 /// cycle. The daily cycle budget is the real bound; this only stops one
-/// huge scan from queuing an unbounded batch. Dispatch runs off the scan
-/// blocking thread (background worker) so CLI latency does not stall scans.
+/// huge scan from queuing an unbounded batch. Add queue-level coalescing
+/// if scans ever outpace the workers.
 const AUTO_REVIEW_PER_CYCLE: usize = 16;
-
-/// Bead xir scheduler auto-trigger: same budgets + dispatch batch as the
-/// `review_request` IPC, invoked from the scan-cycle tail. Any refusal
-/// (disabled, budget exhausted, concurrency slot busy) is logged and
-/// deferred — the scan itself already succeeded and must not fail here.
-fn auto_dispatch_reviews(
-    ctx: &ScanCtx,
-    gathered: &[(String, hmcm_core::EvidenceBundle, Verdict)],
-    now: Timestamp,
-) {
-    let cfg = ctx.guardian.review.clone();
-    if !cfg.enabled {
-        return;
-    }
-    let (day_start_ms, today) = {
-        let ms = now.as_millis();
-        (utc_day(ms) * 86_400_000, utc_day(ms))
-    };
-    let max_cycles = cfg.max_cycles_per_day;
-    if max_cycles == 0 {
-        tracing::debug!("auto-review: cycle budget is 0 — deferred");
-        return;
-    }
-    let used_cycles = match ctx
-        .store
-        .review_requests_count_since(day_start_ms, day_start_ms + 86_400_000)
-    {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::warn!("auto-review: budget check failed (deferred): {e}");
-            return;
-        }
-    };
-    let need = gathered.len() as u64;
-    if used_cycles.saturating_add(need) > max_cycles {
-        tracing::debug!(
-            "auto-review: cycle budget exhausted ({used_cycles}+{need} > {max_cycles}) — deferred"
-        );
-        return;
-    }
-    let used_tokens = match review_tokens_today_load(&ctx.store, today) {
-        Ok(n) => n,
-        Err(e) => {
-            // Bead 0ho: unreadable token ledger ⇒ fail closed (defer),
-            // never assume 0 spent.
-            tracing::warn!("auto-review: {e} — deferred");
-            return;
-        }
-    };
-    if cfg.max_tokens_per_day > 0 && used_tokens >= cfg.max_tokens_per_day {
-        tracing::debug!("auto-review: token budget exhausted — deferred");
-        return;
-    }
-    {
-        let mut s = ctx.shared.lock().unwrap();
-        if s.review_token_day != today {
-            s.review_token_day = today;
-            s.review_tokens_today = used_tokens;
-        }
-        if (s.review_in_flight as u64) >= cfg.max_concurrency.max(1) {
-            tracing::debug!("auto-review: daemon-wide concurrency slot busy — deferred");
-            return;
-        }
-        s.review_in_flight += 1;
-    }
-    struct InflightGuard(Arc<Mutex<DaemonShared>>);
-    impl Drop for InflightGuard {
-        fn drop(&mut self) {
-            if let Ok(mut s) = self.0.lock() {
-                s.review_in_flight = s.review_in_flight.saturating_sub(1);
-            }
-        }
-    }
-    let _guard = InflightGuard(ctx.shared.clone());
-    let policy_version = {
-        let s = ctx.shared.lock().unwrap();
-        s.policy.policy_version()
-    };
-    match dispatch_review_batch(
-        &ctx.store,
-        &ctx.shared,
-        &cfg,
-        gathered,
-        &policy_version,
-        now,
-        used_tokens,
-        today,
-    ) {
-        Ok(reports) => {
-            tracing::info!("auto-review: dispatched {} review(s)", reports.len());
-        }
-        Err(e) => {
-            tracing::warn!("auto-review: dispatch failed (deferred): {e}");
-        }
-    }
-}
 
 /// Shared review dispatch batch (bead xir): build requests, persist
 /// pending, run quorums, persist verdicts/status, record token spend,
@@ -5177,6 +5307,39 @@ impl DaemonDispatcher {
 mod tests {
     use super::*;
     use hmcm_store::rows::SweepIndexRow;
+
+    #[test]
+    fn review_queue_bounds_backlog_and_drains_without_polling() {
+        let q = ReviewQueue::new(2);
+        let mk = |n: u32| ReviewJob {
+            gathered: Vec::new(),
+            now: Timestamp::from_millis(n as i64),
+        };
+        assert_eq!(q.push(mk(1)), ReviewPush::Queued);
+        assert_eq!(q.push(mk(2)), ReviewPush::Queued);
+        assert_eq!(q.push(mk(3)), ReviewPush::Full);
+        assert_eq!(q.pop().unwrap().now.as_millis(), 1);
+        assert_eq!(q.pop().unwrap().now.as_millis(), 2);
+        q.finish();
+        q.finish();
+        q.push(mk(4)); // freed slot accepts new work
+        assert_eq!(q.pop().unwrap().now.as_millis(), 4);
+        q.finish();
+        q.stop();
+        assert_eq!(q.push(mk(5)), ReviewPush::Stopping);
+        assert!(q.pop().is_none()); // no jobs left, stopping wakes blocked pop
+    }
+
+    #[test]
+    fn review_queue_stop_wakes_a_blocked_worker() {
+        let q = Arc::new(ReviewQueue::new(1));
+        let w = q.clone();
+        let worker = std::thread::spawn(move || w.pop().map(|j| j.now));
+        // The worker may not have reached `wait` yet; stop() sets the
+        // flag and notify_all, so either path returns None promptly.
+        q.stop();
+        assert!(worker.join().unwrap().is_none());
+    }
 
     fn row(dev: u64, ino: u64, path: &str, mtime: i64) -> SweepIndexRow {
         SweepIndexRow {
