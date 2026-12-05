@@ -36,12 +36,10 @@ impl TmutilRunner for ProcessTmutilRunner {
     fn run(&self, args: &[&str], timeout: Duration) -> Result<(bool, Vec<u8>)> {
         let mut cmd = Command::new(TMUTIL);
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| MacOsError::Process {
-                context: "tmutil spawn",
-                source: e,
-            })?;
+        let mut child = cmd.spawn().map_err(|e| MacOsError::Process {
+            context: "tmutil spawn",
+            source: e,
+        })?;
         let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         loop {
@@ -66,12 +64,10 @@ impl TmutilRunner for ProcessTmutilRunner {
                 }
             }
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| MacOsError::Process {
-                context: "tmutil output",
-                source: e,
-            })?;
+        let out = child.wait_with_output().map_err(|e| MacOsError::Process {
+            context: "tmutil output",
+            source: e,
+        })?;
         Ok((timed_out, out.stdout))
     }
 }
@@ -202,7 +198,10 @@ mod tests {
     #[test]
     fn timeout_is_a_flag_not_an_error() {
         let mut runner = FakeRunner::new(b"com.apple.TimeMachine.2026-12-01-120000.local\n");
-        runner.response = Ok((true, b"com.apple.TimeMachine.2026-12-01-120000.local\n".to_vec()));
+        runner.response = Ok((
+            true,
+            b"com.apple.TimeMachine.2026-12-01-120000.local\n".to_vec(),
+        ));
         let (timed_out, names) =
             list_local_snapshots_with("/", &runner, Duration::from_millis(1)).unwrap();
         assert!(timed_out);
@@ -214,7 +213,10 @@ mod tests {
         let runner = FakeRunner::new(b"No backups found\n");
         let (_, lines) = list_backups_with(&runner, Duration::from_millis(1)).unwrap();
         assert!(lines.is_empty());
-        assert_eq!(runner.argv.lock().unwrap().as_slice(), &[vec!["listbackups"]]);
+        assert_eq!(
+            runner.argv.lock().unwrap().as_slice(),
+            &[vec!["listbackups"]]
+        );
     }
 
     #[test]

@@ -124,10 +124,7 @@ impl crate::revalidate::L4Hooks for QuarantineL4Hooks {
     fn refresh_open_files(&self) -> Result<(), HmcmError> {
         self.inner.refresh_open_files()
     }
-    fn policy_recheck(
-        &self,
-        op: &hmcm_core::CleanOp,
-    ) -> Result<(), hmcm_core::SkipReason> {
+    fn policy_recheck(&self, op: &hmcm_core::CleanOp) -> Result<(), hmcm_core::SkipReason> {
         self.inner.policy_recheck(op)
     }
     fn volume_view(

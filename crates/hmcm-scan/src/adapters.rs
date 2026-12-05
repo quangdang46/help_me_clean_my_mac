@@ -1200,7 +1200,11 @@ action = "report_only"
             assert_ne!(r.suggested_tier(), Tier::Safe, "{p}");
         }
         // floor still wins inside agent dirs (step order preserved)
-        let r = s265_classify(&clf, &format!("{home}/.claude/projects/p/.env.local"), false);
+        let r = s265_classify(
+            &clf,
+            &format!("{home}/.claude/projects/p/.env.local"),
+            false,
+        );
         assert_eq!(r.step, ClassifyStep::Floor);
     }
 

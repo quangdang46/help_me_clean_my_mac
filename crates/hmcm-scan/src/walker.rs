@@ -613,16 +613,12 @@ fn trim_malloc_pressure() {
         // Not exposed by the libc crate; exported by libsystem_malloc.
         // Releases freed magazine/region pages back to the OS.
         extern "C" {
-            fn malloc_zone_pressure_relief(
-                zone: *mut libc::malloc_zone_t,
-                goal: usize,
-            ) -> usize;
+            fn malloc_zone_pressure_relief(zone: *mut libc::malloc_zone_t, goal: usize) -> usize;
         }
         malloc_zone_pressure_relief(libc::malloc_default_zone(), 0);
     }
     #[cfg(not(target_os = "macos"))]
-    {
-    }
+    {}
 }
 
 // ---------------------------------------------------------------------------
@@ -808,7 +804,10 @@ mod tests {
             .iter()
             .all(|c| !c.walk.canonical.starts_with("/scan/proj/target")));
         // proj itself still walked; target + a.o + b.o + deep + c.o gone.
-        assert!(res.candidates.iter().any(|c| c.walk.canonical.ends_with("proj")));
+        assert!(res
+            .candidates
+            .iter()
+            .any(|c| c.walk.canonical.ends_with("proj")));
         assert!(res
             .events
             .iter()
@@ -1112,4 +1111,3 @@ mod tests {
         assert!(!input.ancestor_names.is_empty());
     }
 }
-

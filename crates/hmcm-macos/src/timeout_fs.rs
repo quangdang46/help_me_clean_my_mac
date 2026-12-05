@@ -104,9 +104,9 @@ where
             io::ErrorKind::TimedOut,
             "hmcm fs op exceeded timeout (blocked kernel call?)",
         ))),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(HmcmError::Internal(
-            "hmcm fs worker panicked".into(),
-        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(HmcmError::Internal("hmcm fs worker panicked".into()))
+        }
     }
 }
 
@@ -131,7 +131,10 @@ impl DenialCache {
     fn fresh(&self, path: &Path) -> bool {
         let now = Instant::now();
         match self.inner.lock() {
-            Ok(m) => m.get(path).map(|t| now.duration_since(*t) < self.ttl).unwrap_or(false),
+            Ok(m) => m
+                .get(path)
+                .map(|t| now.duration_since(*t) < self.ttl)
+                .unwrap_or(false),
             Err(_) => false,
         }
     }
@@ -387,11 +390,7 @@ mod tests {
         fn bulk_entries(&self, _d: &dyn Fd, _m: usize) -> Result<Vec<BulkEntry>, HmcmError> {
             unimplemented!()
         }
-        fn stat_at(
-            &self,
-            _d: Option<&dyn Fd>,
-            _n: &OsStr,
-        ) -> Result<Option<FsMeta>, HmcmError> {
+        fn stat_at(&self, _d: Option<&dyn Fd>, _n: &OsStr) -> Result<Option<FsMeta>, HmcmError> {
             unimplemented!()
         }
         fn stat_path(&self, _p: &Path) -> Result<Option<FsMeta>, HmcmError> {
@@ -495,11 +494,7 @@ mod tests {
         fn bulk_entries(&self, _d: &dyn Fd, _m: usize) -> Result<Vec<BulkEntry>, HmcmError> {
             unimplemented!()
         }
-        fn stat_at(
-            &self,
-            _d: Option<&dyn Fd>,
-            _n: &OsStr,
-        ) -> Result<Option<FsMeta>, HmcmError> {
+        fn stat_at(&self, _d: Option<&dyn Fd>, _n: &OsStr) -> Result<Option<FsMeta>, HmcmError> {
             unimplemented!()
         }
         fn stat_path(&self, _p: &Path) -> Result<Option<FsMeta>, HmcmError> {
@@ -569,7 +564,11 @@ mod tests {
             Ok(_) => panic!("expected cached TimedOut, got Ok"),
         }
         assert!(start.elapsed() < Duration::from_millis(50));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "inner must not be re-probed");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "inner must not be re-probed"
+        );
         // A different path is unaffected.
         assert!(t.open_dir_pinned(Path::new("/other")).is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -591,6 +590,10 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         std::thread::sleep(Duration::from_millis(150));
         assert!(t.open_dir_pinned(p).is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "expired entry must re-probe");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "expired entry must re-probe"
+        );
     }
 }

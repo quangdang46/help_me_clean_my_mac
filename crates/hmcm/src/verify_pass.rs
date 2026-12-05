@@ -231,11 +231,7 @@ mod tests {
         };
         let v = serde_json::to_value(&rec).unwrap();
         store
-            .ledger_append(
-                "verification",
-                v.as_object().cloned().unwrap(),
-                true,
-            )
+            .ledger_append("verification", v.as_object().cloned().unwrap(), true)
             .unwrap();
     }
 
@@ -252,7 +248,12 @@ mod tests {
         clock.advance(400_000); // all three points now due
 
         let mut t = RegretTracker::new(RegretConfig::default());
-        let rep = run_verify_pass(&(Arc::new(fs) as Arc<dyn FsOps>), &store, clock.as_ref(), &mut t);
+        let rep = run_verify_pass(
+            &(Arc::new(fs) as Arc<dyn FsOps>),
+            &store,
+            clock.as_ref(),
+            &mut t,
+        );
         assert_eq!(rep.completed, 1, "report: {rep:?}");
 
         // tracker got a Clean credit on the op's cell
@@ -294,7 +295,12 @@ mod tests {
         clock.advance(400_000);
 
         let mut t = RegretTracker::new(RegretConfig::default());
-        let rep = run_verify_pass(&(Arc::new(fs) as Arc<dyn FsOps>), &store, clock.as_ref(), &mut t);
+        let rep = run_verify_pass(
+            &(Arc::new(fs) as Arc<dyn FsOps>),
+            &store,
+            clock.as_ref(),
+            &mut t,
+        );
         assert_eq!(rep.completed, 1);
         // Unknown ⇒ NO Beta credit/penalty.
         let cell = cell_for("safe", "executed", "npm_cache");
@@ -312,7 +318,12 @@ mod tests {
         // only 10s elapsed — even the +30s point isn't due.
         seed_verification(&store, &clock, "op-3", 1_000_000, 500, 10_000);
         let mut t = RegretTracker::new(RegretConfig::default());
-        let rep = run_verify_pass(&(Arc::new(fs) as Arc<dyn FsOps>), &store, clock.as_ref(), &mut t);
+        let rep = run_verify_pass(
+            &(Arc::new(fs) as Arc<dyn FsOps>),
+            &store,
+            clock.as_ref(),
+            &mut t,
+        );
         assert_eq!(rep.completed, 0);
         assert_eq!(rep.progressed, 0);
         let erecs = ledger_records(store.ledger_dir(), &[kinds::REGRET_EVENT]).unwrap();

@@ -267,7 +267,11 @@ pub fn binding(
     reviewers: &[String],
     quorum: u32,
 ) -> String {
-    let mut vetoes: Vec<String> = verdict.vetoes.iter().map(|v| v.as_str().to_string()).collect();
+    let mut vetoes: Vec<String> = verdict
+        .vetoes
+        .iter()
+        .map(|v| v.as_str().to_string())
+        .collect();
     vetoes.sort();
     let payload = serde_json::json!({
         "domain": "hmcm-review-binding-v1",
@@ -379,9 +383,7 @@ fn cap_str(s: &str) -> String {
 }
 
 fn strip_controls(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control())
-        .collect()
+    s.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// `$HOME` prefix → `~` (keeps the rest of the path visible).
@@ -680,7 +682,10 @@ pub fn parse_reviewer_reply(
         return None;
     }
     let vote = ReviewVote::parse(obj.get("verdict")?.as_str()?)?;
-    let reason = obj.get("reason").and_then(Value::as_str).map(str::to_string);
+    let reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let missing = match obj.get("missing_evidence") {
         None => None,
         Some(Value::Array(items)) => {
@@ -719,7 +724,11 @@ impl CliDispatcher {
         runner: Box<dyn CommandRunner>,
         deadline: Duration,
     ) -> Self {
-        CliDispatcher { prompts, runner, deadline }
+        CliDispatcher {
+            prompts,
+            runner,
+            deadline,
+        }
     }
 }
 
@@ -752,9 +761,7 @@ impl ReviewDispatcher for CliDispatcher {
         let redacted = redact_bundle_json(&req.bundle);
         let stdin_text = format!(
             "{prompt_text}\n\nBinding: {}\nCandidate: {}\n\nEvidence:\n{}",
-            req.id,
-            candidate_id,
-            redacted
+            req.id, candidate_id, redacted
         );
 
         let dir = match empty_tmpdir("run") {
@@ -807,7 +814,9 @@ impl ReviewDispatcher for CliDispatcher {
             }
         };
         let out_file = dir.join("out.json");
-        let run = self.runner.run(program, &args, &stdin_text, &dir, self.deadline);
+        let run = self
+            .runner
+            .run(program, &args, &stdin_text, &dir, self.deadline);
         // Codex writes its final message to the -o file; prefer it when
         // the runner produced one, else fall back to stdout.
         let file_reply = fs::read_to_string(&out_file).ok();
@@ -864,10 +873,7 @@ impl ReviewDispatcher for NoopDispatcher {
     fn dispatch(&self, req: &ReviewRequest) -> ReviewResponse {
         ReviewResponse {
             request_id: req.id.clone(),
-            reviewer: req
-                .reviewer
-                .clone()
-                .unwrap_or_else(|| "noop".to_string()),
+            reviewer: req.reviewer.clone().unwrap_or_else(|| "noop".to_string()),
             vote: ReviewVote::Abstain,
             confidence: None,
             reasons: Some("review dispatcher unavailable".into()),
@@ -1063,9 +1069,7 @@ pub fn annotate_bundle_json(bundle_json: &mut Value, report: &QuorumReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hmcm_core::verdict::{
-        AdapterClass, ArtifactCategory, Certainty, FactorContribution, Tier,
-    };
+    use hmcm_core::verdict::{AdapterClass, ArtifactCategory, Certainty, FactorContribution, Tier};
     use std::path::PathBuf;
 
     fn verdict(level: ReviewLevel) -> Verdict {
@@ -1114,7 +1118,13 @@ mod tests {
         let b = bundle();
         let v = verdict(level);
         build_request(
-            ReviewCandidate { id: "cand-1", bundle: &b, verdict: &v, proposed_op_kind: "delete_tree", quorum: quorum_for(level) },
+            ReviewCandidate {
+                id: "cand-1",
+                bundle: &b,
+                verdict: &v,
+                proposed_op_kind: "delete_tree",
+                quorum: quorum_for(level),
+            },
             &reviewers(),
             Timestamp::from_millis(2_000),
             Duration::from_secs(1800),
@@ -1144,7 +1154,13 @@ mod tests {
         let b = bundle();
         let v = verdict(ReviewLevel::None);
         let r = build_request(
-            ReviewCandidate { id: "c", bundle: &b, verdict: &v, proposed_op_kind: "delete_tree", quorum: 0 },
+            ReviewCandidate {
+                id: "c",
+                bundle: &b,
+                verdict: &v,
+                proposed_op_kind: "delete_tree",
+                quorum: 0,
+            },
             &reviewers(),
             Timestamp::from_millis(0),
             Duration::from_secs(60),
@@ -1161,7 +1177,10 @@ mod tests {
         assert_eq!(quorum_for(ReviewLevel::Single), 1);
         assert_eq!(req(ReviewLevel::Dual).quorum, 2);
         assert_eq!(req(ReviewLevel::Single).quorum, 1);
-        assert_eq!(req(ReviewLevel::Dual).expires_at, Timestamp::from_millis(2_000 + 1_800_000));
+        assert_eq!(
+            req(ReviewLevel::Dual).expires_at,
+            Timestamp::from_millis(2_000 + 1_800_000)
+        );
     }
 
     #[test]
@@ -1273,7 +1292,11 @@ mod tests {
         struct ApproveAll;
         impl ReviewDispatcher for ApproveAll {
             fn dispatch(&self, req: &ReviewRequest) -> ReviewResponse {
-                resp(req, req.reviewer.as_deref().unwrap_or("x"), ReviewVote::Approve)
+                resp(
+                    req,
+                    req.reviewer.as_deref().unwrap_or("x"),
+                    ReviewVote::Approve,
+                )
             }
         }
         let r = req(ReviewLevel::Dual);
@@ -1293,26 +1316,59 @@ mod tests {
         let ann = quorum_annotation(&rep);
         assert_eq!(ann["review_quorum"]["outcome"], "approved");
         assert_eq!(ann["review_quorum"]["advisory_only"], true);
-        assert!(ann["review_quorum"]["ratchet"].as_str().unwrap().contains("NEVER upgrades"));
+        assert!(ann["review_quorum"]["ratchet"]
+            .as_str()
+            .unwrap()
+            .contains("NEVER upgrades"));
         // no tier mutation fields anywhere in the annotation
         let s = ann.to_string();
         assert!(!s.contains("\"tier\""));
 
         let mut bundle_json = bundle_to_json(&bundle()).unwrap();
         annotate_bundle_json(&mut bundle_json, &rep);
-        assert_eq!(bundle_json["review_quorum"]["request_id"], rep.request_id.as_str());
+        assert_eq!(
+            bundle_json["review_quorum"]["request_id"],
+            rep.request_id.as_str()
+        );
     }
 
     #[test]
     fn binding_stable_and_tier_sensitive() {
         let v = verdict(ReviewLevel::Dual);
-        let b1 = binding("cand-1", "eh", &v, "delete_tree", "pol-v1", "psha", &reviewers(), 2);
-        let b2 = binding("cand-1", "eh", &v, "delete_tree", "pol-v1", "psha", &reviewers(), 2);
+        let b1 = binding(
+            "cand-1",
+            "eh",
+            &v,
+            "delete_tree",
+            "pol-v1",
+            "psha",
+            &reviewers(),
+            2,
+        );
+        let b2 = binding(
+            "cand-1",
+            "eh",
+            &v,
+            "delete_tree",
+            "pol-v1",
+            "psha",
+            &reviewers(),
+            2,
+        );
         assert_eq!(b1, b2);
         assert_eq!(b1.len(), 64);
         let mut v2 = v.clone();
         v2.tier = Tier::Safe;
-        let b3 = binding("cand-1", "eh", &v2, "delete_tree", "pol-v1", "psha", &reviewers(), 2);
+        let b3 = binding(
+            "cand-1",
+            "eh",
+            &v2,
+            "delete_tree",
+            "pol-v1",
+            "psha",
+            &reviewers(),
+            2,
+        );
         assert_ne!(b1, b3, "tier change must change binding");
     }
 
@@ -1346,7 +1402,10 @@ mod tests {
         assert!(r["processes"][0].get("cmdline").is_none());
         assert!(!r["note"].as_str().unwrap().contains('\n'));
         // stored input untouched
-        assert_eq!(v["git"]["upstream"], "https://user:secret@github.com/foo/bar.git");
+        assert_eq!(
+            v["git"]["upstream"],
+            "https://user:secret@github.com/foo/bar.git"
+        );
         assert!(v["path"].as_str().unwrap().contains(".ssh"));
     }
 
@@ -1409,7 +1468,10 @@ mod tests {
             None
         );
         assert_eq!(unwrap_envelope("not json"), None);
-        assert_eq!(envelope_tokens(r#"{"usage":{"input_tokens":10,"output_tokens":5}}"#), Some(15));
+        assert_eq!(
+            envelope_tokens(r#"{"usage":{"input_tokens":10,"output_tokens":5}}"#),
+            Some(15)
+        );
         assert_eq!(envelope_tokens(r#"{"binding":"B"}"#), None);
     }
 
@@ -1490,11 +1552,8 @@ mod tests {
             }
         }
         let r = req(ReviewLevel::Dual);
-        let d = CliDispatcher::with_runner(
-            prompts(),
-            Box::new(PanicRunner),
-            Duration::from_secs(5),
-        );
+        let d =
+            CliDispatcher::with_runner(prompts(), Box::new(PanicRunner), Duration::from_secs(5));
         let gem = d.dispatch(&r.for_reviewer("gemini"));
         assert_eq!(gem.vote, ReviewVote::Abstain);
         assert_eq!(gem.reviewer, "gemini");
@@ -1505,7 +1564,10 @@ mod tests {
             resp(&dup, "claude", ReviewVote::Approve),
             resp(&dup, "gemini", ReviewVote::Abstain),
         ];
-        assert_eq!(aggregate_quorum(&dup, &responses, dup.ts).outcome, QuorumOutcome::Partial);
+        assert_eq!(
+            aggregate_quorum(&dup, &responses, dup.ts).outcome,
+            QuorumOutcome::Partial
+        );
     }
 
     #[test]
@@ -1518,7 +1580,11 @@ mod tests {
         let rep = aggregate_quorum(&r, &responses, r.ts);
         assert_eq!(rep.approve, 1);
         assert_eq!(rep.timeouts, 0, "deduped pool of 1, 1 answered");
-        assert_eq!(rep.outcome, QuorumOutcome::Partial, "quorum 2 unmet by one reviewer");
+        assert_eq!(
+            rep.outcome,
+            QuorumOutcome::Partial,
+            "quorum 2 unmet by one reviewer"
+        );
     }
 
     #[test]
@@ -1538,7 +1604,8 @@ mod tests {
                 )
             },
         };
-        let d = CliDispatcher::with_runner(prompts(), Box::new(claude_fake), Duration::from_secs(5));
+        let d =
+            CliDispatcher::with_runner(prompts(), Box::new(claude_fake), Duration::from_secs(5));
         let resp = d.dispatch(&r.for_reviewer("claude"));
         assert_eq!(resp.vote, ReviewVote::Approve);
         assert_eq!(resp.tokens_used, Some(110));
@@ -1599,10 +1666,30 @@ mod tests {
         let v_none = verdict(ReviewLevel::None);
         let v_dual = verdict(ReviewLevel::Dual);
         let cands = [
-            ReviewCandidate { id: "a", bundle: &b, verdict: &v_none, proposed_op_kind: "delete_tree", quorum: 0 },
-            ReviewCandidate { id: "b", bundle: &b, verdict: &v_dual, proposed_op_kind: "delete_tree", quorum: quorum_for(ReviewLevel::Dual) },
+            ReviewCandidate {
+                id: "a",
+                bundle: &b,
+                verdict: &v_none,
+                proposed_op_kind: "delete_tree",
+                quorum: 0,
+            },
+            ReviewCandidate {
+                id: "b",
+                bundle: &b,
+                verdict: &v_dual,
+                proposed_op_kind: "delete_tree",
+                quorum: quorum_for(ReviewLevel::Dual),
+            },
         ];
-        let reqs = collect_requests(&cands, &reviewers(), Timestamp::from_millis(0), Duration::from_secs(60), "p", &prompts()).unwrap();
+        let reqs = collect_requests(
+            &cands,
+            &reviewers(),
+            Timestamp::from_millis(0),
+            Duration::from_secs(60),
+            "p",
+            &prompts(),
+        )
+        .unwrap();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].candidate_ids, vec!["b".to_string()]);
     }

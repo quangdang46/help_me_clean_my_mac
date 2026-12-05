@@ -83,7 +83,10 @@ pub fn record_outcome(
     );
     p.insert("op_id".into(), Value::String(sig.op_id.clone()));
     p.insert("cell".into(), Value::String(sig.cell.as_str()));
-    p.insert("detected_via".into(), Value::String(sig.detected_via.into()));
+    p.insert(
+        "detected_via".into(),
+        Value::String(sig.detected_via.into()),
+    );
     p.insert("detail".into(), Value::String(sig.detail.clone()));
     p.insert(
         "posterior".into(),

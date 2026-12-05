@@ -19,7 +19,11 @@ fn live_ledger_read_range_over_gz_history() {
 
     let t = Instant::now();
     let recs = ledger
-        .read_range(i64::MIN, i64::MAX, &[kinds::SCAN_CYCLE, kinds::DAEMON_STARTED])
+        .read_range(
+            i64::MIN,
+            i64::MAX,
+            &[kinds::SCAN_CYCLE, kinds::DAEMON_STARTED],
+        )
         .unwrap();
     eprintln!(
         "read_range(scan_cycle+daemon_started): {} recs in {:?}",

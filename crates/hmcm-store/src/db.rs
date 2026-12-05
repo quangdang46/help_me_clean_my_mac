@@ -83,7 +83,11 @@ impl Db {
             ("review_requests", "binding", "TEXT"),
             ("review_requests", "reviewers_json", "TEXT"),
             ("review_requests", "approved_at", "INTEGER"),
-            ("review_requests", "assurance", "TEXT NOT NULL DEFAULT 'same_host'"),
+            (
+                "review_requests",
+                "assurance",
+                "TEXT NOT NULL DEFAULT 'same_host'",
+            ),
             ("review_verdicts", "binding", "TEXT"),
         ] {
             let sql = format!("ALTER TABLE {table} ADD COLUMN {col} {ty}");

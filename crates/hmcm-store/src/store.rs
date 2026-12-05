@@ -288,9 +288,8 @@ impl Store {
                     while let Ok(c) = rx.try_recv() {
                         batch.push(c);
                     }
-                    let (mut bulk, normal): (Vec<StoreCmd>, Vec<StoreCmd>) = batch
-                        .into_iter()
-                        .partition(|c| {
+                    let (mut bulk, normal): (Vec<StoreCmd>, Vec<StoreCmd>) =
+                        batch.into_iter().partition(|c| {
                             matches!(
                                 c,
                                 StoreCmd::SweepReplace { .. }
@@ -304,198 +303,203 @@ impl Store {
                             )
                         });
                     for cmd in normal.into_iter().chain(bulk.drain(..)) {
-                    match cmd {
-                        StoreCmd::JournalAuthoritative {
-                            kind,
-                            payload,
-                            reply,
-                        } => {
-                            let r = journal
-                                .append(&kind, payload, &*clock_w, true)
-                                .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::JournalTelemetry {
-                            kind,
-                            payload,
-                            reply,
-                        } => {
-                            let r = journal
-                                .append(&kind, payload, &*clock_w, false)
-                                .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::LedgerAppend {
-                            kind,
-                            payload,
-                            authoritative,
-                            reply,
-                        } => {
-                            let r = ledger
-                                .append(&kind, payload, &*clock_w, authoritative)
-                                .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
-                            if r.is_err() {
-                                *health_w.lock().unwrap() = LedgerHealth::Failed;
+                        match cmd {
+                            StoreCmd::JournalAuthoritative {
+                                kind,
+                                payload,
+                                reply,
+                            } => {
+                                let r = journal
+                                    .append(&kind, payload, &*clock_w, true)
+                                    .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
+                                let _ = reply.send(r);
                             }
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::UpsertDecision { row, reply } => {
-                            let r = upsert_decision(db.conn_mut(), &row);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::SweepReplace { root, rows, reply } => {
-                            let r = sweep_replace(db.conn_mut(), &root, &rows);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::SweepDeleteRoot { root, reply } => {
-                            let r = sweep_delete(db.conn_mut(), &root);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::SweepInsertChunk { root, rows, reply } => {
-                            let r = sweep_insert_chunk(db.conn_mut(), &root, &rows);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::SweepSnapshot { root, reply } => {
-                            let r = sweep_snapshot(db.conn(), &root);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::LeaseUpsert { row, reply } => {
-                            let r = lease_upsert(db.conn_mut(), &row);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::LeaseDelete { lease_id, reply } => {
-                            let r = db
-                                .conn_mut()
-                                .execute("DELETE FROM lease_records WHERE lease_id=?1", [lease_id])
-                                .map(|_| ())
-                                .map_err(|e| HmcmError::Internal(format!("lease delete: {e}")));
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::LeaseLoadAll { reply } => {
-                            let r = lease_query(db.conn(), None);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::LeaseExpiring { before_ms, reply } => {
-                            let r = lease_query(db.conn(), Some(before_ms));
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::ReviewRequestUpsert { row, reply } => {
-                            let r = review_request_upsert(db.conn_mut(), &row);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::ReviewRequestSetStatus { id, status, reply } => {
-                            let r = db
-                                .conn_mut()
-                                .execute(
-                                    "UPDATE review_requests SET status=?2 WHERE id=?1",
-                                    rusqlite::params![id, status],
-                                )
-                                .map(|_| ())
-                                .map_err(|e| HmcmError::Internal(format!("review status: {e}")));
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::ReviewRequestGet { id, reply } => {
-                            let r = review_request_get(db.conn(), &id);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::ReviewRequestsExpiring { before_ms, reply } => {
-                            let r = review_requests_expiring(db.conn(), before_ms);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::ReviewRequestsCountSince {
-                            since_ms,
-                            until_ms,
-                            reply,
-                        } => {
-                            let r = review_requests_count_since(db.conn(), since_ms, until_ms);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::ReviewVerdictUpsert { row, reply } => {
-                            let r = review_verdict_upsert(db.conn_mut(), &row);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::ReviewVerdictsForRequest { request_id, reply } => {
-                            let r = review_verdicts_for_request(db.conn(), &request_id);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::MetaGet { key, reply } => {
-                            let r = db
-                                .conn()
-                                .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| {
-                                    r.get::<_, String>(0)
-                                })
-                                .optional()
-                                .map_err(|e| HmcmError::Internal(format!("meta get: {e}")));
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::MetaSet { key, value, reply } => {
-                            let r = db
-                                .conn_mut()
-                                .execute(
-                                    "INSERT INTO meta (key, value) VALUES (?1,?2)
+                            StoreCmd::JournalTelemetry {
+                                kind,
+                                payload,
+                                reply,
+                            } => {
+                                let r = journal
+                                    .append(&kind, payload, &*clock_w, false)
+                                    .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::LedgerAppend {
+                                kind,
+                                payload,
+                                authoritative,
+                                reply,
+                            } => {
+                                let r = ledger
+                                    .append(&kind, payload, &*clock_w, authoritative)
+                                    .map_err(|e| HmcmError::JournalUnhealthy(e.to_string()));
+                                if r.is_err() {
+                                    *health_w.lock().unwrap() = LedgerHealth::Failed;
+                                }
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::UpsertDecision { row, reply } => {
+                                let r = upsert_decision(db.conn_mut(), &row);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::SweepReplace { root, rows, reply } => {
+                                let r = sweep_replace(db.conn_mut(), &root, &rows);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::SweepDeleteRoot { root, reply } => {
+                                let r = sweep_delete(db.conn_mut(), &root);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::SweepInsertChunk { root, rows, reply } => {
+                                let r = sweep_insert_chunk(db.conn_mut(), &root, &rows);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::SweepSnapshot { root, reply } => {
+                                let r = sweep_snapshot(db.conn(), &root);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::LeaseUpsert { row, reply } => {
+                                let r = lease_upsert(db.conn_mut(), &row);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::LeaseDelete { lease_id, reply } => {
+                                let r = db
+                                    .conn_mut()
+                                    .execute(
+                                        "DELETE FROM lease_records WHERE lease_id=?1",
+                                        [lease_id],
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| HmcmError::Internal(format!("lease delete: {e}")));
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::LeaseLoadAll { reply } => {
+                                let r = lease_query(db.conn(), None);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::LeaseExpiring { before_ms, reply } => {
+                                let r = lease_query(db.conn(), Some(before_ms));
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::ReviewRequestUpsert { row, reply } => {
+                                let r = review_request_upsert(db.conn_mut(), &row);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::ReviewRequestSetStatus { id, status, reply } => {
+                                let r = db
+                                    .conn_mut()
+                                    .execute(
+                                        "UPDATE review_requests SET status=?2 WHERE id=?1",
+                                        rusqlite::params![id, status],
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| {
+                                        HmcmError::Internal(format!("review status: {e}"))
+                                    });
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::ReviewRequestGet { id, reply } => {
+                                let r = review_request_get(db.conn(), &id);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::ReviewRequestsExpiring { before_ms, reply } => {
+                                let r = review_requests_expiring(db.conn(), before_ms);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::ReviewRequestsCountSince {
+                                since_ms,
+                                until_ms,
+                                reply,
+                            } => {
+                                let r = review_requests_count_since(db.conn(), since_ms, until_ms);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::ReviewVerdictUpsert { row, reply } => {
+                                let r = review_verdict_upsert(db.conn_mut(), &row);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::ReviewVerdictsForRequest { request_id, reply } => {
+                                let r = review_verdicts_for_request(db.conn(), &request_id);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::MetaGet { key, reply } => {
+                                let r = db
+                                    .conn()
+                                    .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| {
+                                        r.get::<_, String>(0)
+                                    })
+                                    .optional()
+                                    .map_err(|e| HmcmError::Internal(format!("meta get: {e}")));
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::MetaSet { key, value, reply } => {
+                                let r = db
+                                    .conn_mut()
+                                    .execute(
+                                        "INSERT INTO meta (key, value) VALUES (?1,?2)
                                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                                    rusqlite::params![key, value],
-                                )
-                                .map(|_| ())
-                                .map_err(|e| HmcmError::Internal(format!("meta set: {e}")));
-                            let _ = reply.send(r);
+                                        rusqlite::params![key, value],
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| HmcmError::Internal(format!("meta set: {e}")));
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::LedgerArchive { before_ms, reply } => {
+                                // Flush pending telemetry so segment age
+                                // reflects the true tail before archiving.
+                                let _ = ledger.flush_pending_telemetry();
+                                let r = ledger.archive_older_than(before_ms);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::LedgerStats { reply } => {
+                                // Stats must see buffered telemetry bytes.
+                                let _ = ledger.flush_pending_telemetry();
+                                let r = ledger.stats();
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::DbGc { reply } => {
+                                // ilj: VACUUM rewrites the whole index
+                                // (tens of minutes on multi-GB under disk
+                                // pressure) and cannot be preempted once
+                                // started — it used to wedge every cmd
+                                // queued behind it. Run the checkpoint +
+                                // freelist read inline (O(WAL), not
+                                // O(db)); when a VACUUM is genuinely
+                                // warranted, hand it to a detached thread
+                                // on its own read-write connection (the
+                                // u58 db-check pattern) and reply now with
+                                // the pre-vacuum freelist counts. The
+                                // VACUUM thread blocks behind the worker's
+                                // write txns via busy_timeout instead of
+                                // blocking them; the next DbGc sees the
+                                // reclaimed freelist. VACUUM is a
+                                // maintenance hint on a rebuildable index
+                                // — losing one at process exit is harmless.
+                                let r = db_gc(db.conn_mut(), &db_path_w);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::Checkpoint { reply } => {
+                                let r = wal_checkpoint(db.conn_mut());
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::Shutdown => {
+                                // Best-effort WAL checkpoint before exit —
+                                // otherwise the next boot replays however
+                                // many un-checkpointed bytes accumulated
+                                // (58617→28129: 1.4GB WAL replay stalled
+                                // store_open for tens of minutes). May return
+                                // SQLITE_BUSY if the detached db-check reader
+                                // still holds the WAL — harmless, next boot
+                                // just pays the replay again.
+                                let _ = db
+                                    .conn_mut()
+                                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                                break 'worker;
+                            }
                         }
-                        StoreCmd::LedgerArchive { before_ms, reply } => {
-                            // Flush pending telemetry so segment age
-                            // reflects the true tail before archiving.
-                            let _ = ledger.flush_pending_telemetry();
-                            let r = ledger.archive_older_than(before_ms);
-                            let _ = reply.send(r);
+                        if ledger.degraded_writes > 0 {
+                            *health_w.lock().unwrap() = LedgerHealth::Degraded;
                         }
-                        StoreCmd::LedgerStats { reply } => {
-                            // Stats must see buffered telemetry bytes.
-                            let _ = ledger.flush_pending_telemetry();
-                            let r = ledger.stats();
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::DbGc { reply } => {
-                            // ilj: VACUUM rewrites the whole index
-                            // (tens of minutes on multi-GB under disk
-                            // pressure) and cannot be preempted once
-                            // started — it used to wedge every cmd
-                            // queued behind it. Run the checkpoint +
-                            // freelist read inline (O(WAL), not
-                            // O(db)); when a VACUUM is genuinely
-                            // warranted, hand it to a detached thread
-                            // on its own read-write connection (the
-                            // u58 db-check pattern) and reply now with
-                            // the pre-vacuum freelist counts. The
-                            // VACUUM thread blocks behind the worker's
-                            // write txns via busy_timeout instead of
-                            // blocking them; the next DbGc sees the
-                            // reclaimed freelist. VACUUM is a
-                            // maintenance hint on a rebuildable index
-                            // — losing one at process exit is harmless.
-                            let r = db_gc(db.conn_mut(), &db_path_w);
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::Checkpoint { reply } => {
-                            let r = wal_checkpoint(db.conn_mut());
-                            let _ = reply.send(r);
-                        }
-                        StoreCmd::Shutdown => {
-                            // Best-effort WAL checkpoint before exit —
-                            // otherwise the next boot replays however
-                            // many un-checkpointed bytes accumulated
-                            // (58617→28129: 1.4GB WAL replay stalled
-                            // store_open for tens of minutes). May return
-                            // SQLITE_BUSY if the detached db-check reader
-                            // still holds the WAL — harmless, next boot
-                            // just pays the replay again.
-                            let _ = db.conn_mut().execute_batch(
-                                "PRAGMA wal_checkpoint(TRUNCATE);",
-                            );
-                            break 'worker;
-                        }
-                    }
-                    if ledger.degraded_writes > 0 {
-                        *health_w.lock().unwrap() = LedgerHealth::Degraded;
-                    }
                     }
                 }
             })
@@ -863,7 +867,10 @@ impl Store {
     pub fn ledger_archive(&self, before_ms: i64) -> Result<crate::ledger::GcReport, HmcmError> {
         let (tx, rx) = channel();
         self.tx
-            .send(StoreCmd::LedgerArchive { before_ms, reply: tx })
+            .send(StoreCmd::LedgerArchive {
+                before_ms,
+                reply: tx,
+            })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
         rx.recv()
             .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
@@ -946,10 +953,7 @@ fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(
 /// rewrite of ~/Projects' ~1.1M rows produced a ~360MB WAL spike).
 const SWEEP_INSERT_CHUNK: usize = 20_000;
 
-fn sweep_delete(
-    conn: &mut rusqlite::Connection,
-    root: &std::path::Path,
-) -> Result<(), HmcmError> {
+fn sweep_delete(conn: &mut rusqlite::Connection, root: &std::path::Path) -> Result<(), HmcmError> {
     conn.execute(
         "DELETE FROM sweep_index WHERE root=?1",
         [root.to_string_lossy().as_ref()],
@@ -1125,7 +1129,9 @@ fn review_request_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRequestRo
             .map(hmcm_core::clock::Timestamp),
         // Legacy rows predating the column carry the DEFAULT via the
         // migration; COALESCE guards any other hole.
-        assurance: r.get::<_, Option<String>>(13)?.unwrap_or_else(|| "same_host".into()),
+        assurance: r
+            .get::<_, Option<String>>(13)?
+            .unwrap_or_else(|| "same_host".into()),
     })
 }
 
@@ -1264,7 +1270,10 @@ fn wal_checkpoint(conn: &rusqlite::Connection) -> Result<CheckpointReport, HmcmE
 /// size + one pragma, not DB size) and a warranted VACUUM is handed
 /// to a detached thread with its own connection, replying with the
 /// pre-vacuum counts. Same pattern as the u58 async db-check open.
-fn db_gc(conn: &mut rusqlite::Connection, db_path: &std::path::Path) -> Result<DbGcReport, HmcmError> {
+fn db_gc(
+    conn: &mut rusqlite::Connection,
+    db_path: &std::path::Path,
+) -> Result<DbGcReport, HmcmError> {
     let page_size: i64 = conn
         .query_row("PRAGMA page_size", [], |r| r.get(0))
         .map_err(|e| HmcmError::Internal(format!("db_gc page_size: {e}")))?;

@@ -693,9 +693,11 @@ fn review_schema_migration_on_legacy_db() {
         assert_eq!(n_req, 1);
         let binding: Option<String> = db
             .conn()
-            .query_row("SELECT binding FROM review_requests WHERE id='old-1'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT binding FROM review_requests WHERE id='old-1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(binding, None); // legacy row: NULL until re-dispatched
         let assurance: String = db
@@ -799,9 +801,14 @@ fn ledger_archive_moves_only_old_closed_segments() {
     // ledger.0002: becomes the OPEN segment via Ledger::open — never archives
     let now_ms = SystemClock::new().wall().as_millis();
     let seg = |name: &str, ts: i64| {
-        let mut line = json!({"v":2,"kind":"candidate","seq":1,"ts_ms":ts,"mono_ms":1,"payload":{}});
+        let mut line =
+            json!({"v":2,"kind":"candidate","seq":1,"ts_ms":ts,"mono_ms":1,"payload":{}});
         // minimal valid-ish record; crc not verified by segment_last_ts
-        fs::write(ledger_dir.join(name), format!("{}\n", serde_json::to_string(&line).unwrap())).unwrap();
+        fs::write(
+            ledger_dir.join(name),
+            format!("{}\n", serde_json::to_string(&line).unwrap()),
+        )
+        .unwrap();
     };
     seg("ledger.0000.jsonl", 1_000);
     seg("ledger.0001.jsonl", now_ms);
@@ -825,7 +832,10 @@ fn ledger_archive_moves_only_old_closed_segments() {
         dec.read_to_string(&mut s).unwrap();
         assert!(s.contains("\"kind\":\"candidate\""), "gz payload intact");
     }
-    assert!(ledger_dir.join("ledger.0001.jsonl").exists(), "recent stays");
+    assert!(
+        ledger_dir.join("ledger.0001.jsonl").exists(),
+        "recent stays"
+    );
     assert!(ledger_dir.join("ledger.0002.jsonl").exists(), "open stays");
 
     // idempotent: second run archives nothing new
@@ -975,7 +985,10 @@ fn long_sweep_streaming_does_not_starve_normal_cmd() {
         !BULK_DRAINED.load(std::sync::atomic::Ordering::SeqCst),
         "meta_set completed early but bulk flag already set — probe inconclusive, not a pass"
     );
-    assert_eq!(store.meta_get("ilj.probe").unwrap().as_deref(), Some("done"));
+    assert_eq!(
+        store.meta_get("ilj.probe").unwrap().as_deref(),
+        Some("done")
+    );
 
     bulk.join().unwrap();
     assert_eq!(store.sweep_snapshot(root).unwrap().len(), 200_000);

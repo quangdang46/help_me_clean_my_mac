@@ -216,11 +216,9 @@ pub fn install(ctx: &PlistContext) -> Result<LaunchctlOutput, String> {
         // failure is fine — the lock probe below is the real gate.
         let _ = launchd::bootout(&launchd::daemon_target());
         if !wait_instance_release(&lock_path, std::time::Duration::from_secs(45)) {
-            return Err(
-                "timed out waiting for previous hmcm daemon to exit \
+            return Err("timed out waiting for previous hmcm daemon to exit \
                  (daemon.lock still held after 45s)"
-                    .to_string(),
-            );
+                .to_string());
         }
     }
     // Bead 541: launchd refuses unsigned binaries (OS_REASON_CODESIGNING
@@ -417,7 +415,10 @@ mod tests {
     fn wait_instance_release_free_lock_returns_true() {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("daemon.lock");
-        assert!(wait_instance_release(&lock, std::time::Duration::from_millis(50)));
+        assert!(wait_instance_release(
+            &lock,
+            std::time::Duration::from_millis(50)
+        ));
     }
 
     #[test]
@@ -426,7 +427,10 @@ mod tests {
         let lock = dir.path().join("daemon.lock");
         let held = crate::instance::InstanceLock::acquire(&lock).unwrap();
         let start = std::time::Instant::now();
-        assert!(!wait_instance_release(&lock, std::time::Duration::from_millis(600)));
+        assert!(!wait_instance_release(
+            &lock,
+            std::time::Duration::from_millis(600)
+        ));
         assert!(start.elapsed() >= std::time::Duration::from_millis(500));
         drop(held);
     }
@@ -440,7 +444,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(400));
             drop(held);
         });
-        assert!(wait_instance_release(&lock, std::time::Duration::from_secs(5)));
+        assert!(wait_instance_release(
+            &lock,
+            std::time::Duration::from_secs(5)
+        ));
         let _ = releaser.join();
     }
 

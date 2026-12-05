@@ -4868,8 +4868,12 @@ impl DaemonDispatcher {
         let shared = d.shared.clone();
         std::thread::spawn(move || {
             let mut s = shared.lock().unwrap();
-            let rep =
-                hmcm::verify_pass::run_verify_pass(&fs, &store, clock.as_ref(), &mut s.policy.regret);
+            let rep = hmcm::verify_pass::run_verify_pass(
+                &fs,
+                &store,
+                clock.as_ref(),
+                &mut s.policy.regret,
+            );
             tracing::info!(
                 progressed = rep.progressed,
                 completed = rep.completed,
@@ -5065,8 +5069,16 @@ impl DaemonDispatcher {
     }
 
     fn replay(&self, req: &Request) -> Result<Value, IpcError> {
-        let from = req.args.get("from").and_then(Value::as_i64).unwrap_or(i64::MIN);
-        let to = req.args.get("to").and_then(Value::as_i64).unwrap_or(i64::MAX);
+        let from = req
+            .args
+            .get("from")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MIN);
+        let to = req
+            .args
+            .get("to")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
         let limit = req
             .args
             .get("limit")
@@ -5097,11 +5109,15 @@ impl DaemonDispatcher {
             let mut decisions = 0u64;
             let mut items: Vec<Value> = Vec::new();
             'outer: for path in files {
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
                 let mut lines: Vec<&str> = text.lines().collect();
                 lines.reverse();
                 for line in lines {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
                     let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
                     if kind != "candidate" && kind != "decision" {
                         continue;
@@ -5110,7 +5126,11 @@ impl DaemonDispatcher {
                     if ts < from || ts >= to {
                         continue;
                     }
-                    if kind == "candidate" { candidates += 1; } else { decisions += 1; }
+                    if kind == "candidate" {
+                        candidates += 1;
+                    } else {
+                        decisions += 1;
+                    }
                     // Ledger records are FLAT JSONL rows (the `payload`
                     // shape exists only after `LedgerRecord` decode). Never
                     // fabricate a nested payload — return the raw record.
@@ -5127,7 +5147,9 @@ impl DaemonDispatcher {
         .map_err(|_| IpcError::protocol(codes::E_JOURNAL, "replay panicked".to_string()))?
         .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("replay: {e}")))?;
         let (items, candidates, decisions) = rows;
-        Ok(json!({"from": from, "to": to, "candidates": candidates, "decisions": decisions, "items": items, "bounded": true}))
+        Ok(
+            json!({"from": from, "to": to, "candidates": candidates, "decisions": decisions, "items": items, "bounded": true}),
+        )
     }
 
     fn regret_report(&self) -> Result<Value, IpcError> {
@@ -5239,7 +5261,10 @@ impl DaemonDispatcher {
                 // A worker dies with its daemon process. A marker left
                 // "running" across a restart (or longer than the scan
                 // ceiling) is stale — re-run instead of polling forever.
-                let started = v.get("started_ms").and_then(Value::as_i64).unwrap_or(i64::MIN);
+                let started = v
+                    .get("started_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MIN);
                 if now_ms.saturating_sub(started) < GATE_REPORT_STALE_MS {
                     return Ok(json!({"accepted": true, "running": true, "key": key}));
                 }
@@ -5279,7 +5304,10 @@ impl DaemonDispatcher {
                 if v.get("status").and_then(Value::as_str) != Some("running") {
                     return Ok(v);
                 }
-                let started = v.get("started_ms").and_then(Value::as_i64).unwrap_or(i64::MIN);
+                let started = v
+                    .get("started_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MIN);
                 if now_ms.saturating_sub(started) < GATE_REPORT_STALE_MS {
                     return Ok(json!({"accepted": true, "running": true, "key": key}));
                 }

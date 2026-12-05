@@ -979,10 +979,7 @@ fn io_err() -> String {
 /// Pure check builder for the read-only APFS snapshot inventory.
 /// `deep` includes backup destination lines; both commands are pure reads.
 /// Fail closed: any probe error becomes `ok:false` with no fabricated count.
-pub fn snapshot_check_with(
-    runner: &dyn hmcm_macos::tmutil::TmutilRunner,
-    deep: bool,
-) -> Check {
+pub fn snapshot_check_with(runner: &dyn hmcm_macos::tmutil::TmutilRunner, deep: bool) -> Check {
     use hmcm_macos::tmutil::{list_backups_with, list_local_snapshots_with, DOCTOR_TMUTIL_TIMEOUT};
 
     let (snapshot_timed_out, names) =
@@ -1159,11 +1156,7 @@ mod tests {
     }
 
     impl hmcm_macos::tmutil::TmutilRunner for FakeTmutil {
-        fn run(
-            &self,
-            argv: &[&str],
-            _timeout: Duration,
-        ) -> hmcm_macos::Result<(bool, Vec<u8>)> {
+        fn run(&self, argv: &[&str], _timeout: Duration) -> hmcm_macos::Result<(bool, Vec<u8>)> {
             self.argv
                 .lock()
                 .unwrap()
@@ -1192,10 +1185,7 @@ mod tests {
         assert_eq!(c.detail.as_ref().unwrap()["read_only"], true);
         assert_eq!(
             runner.argv.lock().unwrap().as_slice(),
-            &[
-                vec!["listlocalsnapshots", "/"],
-                vec!["listbackups"]
-            ]
+            &[vec!["listlocalsnapshots", "/"], vec!["listbackups"]]
         );
     }
 

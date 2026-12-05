@@ -39,5 +39,9 @@ fn repro_real_root() {
         &cfg,
         &SystemClock::new(),
     );
-    eprintln!("repro: done in {:?} -> {:?}", t.elapsed(), res.map(|r| r.stats.entries_seen));
+    eprintln!(
+        "repro: done in {:?} -> {:?}",
+        t.elapsed(),
+        res.map(|r| r.stats.entries_seen)
+    );
 }

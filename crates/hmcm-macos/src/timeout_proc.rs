@@ -25,7 +25,7 @@ use std::thread;
 use std::time::Duration;
 
 use hmcm_core::error::HmcmError;
-use hmcm_core::traits::{ProcOps, ProcInfo, ProcPathRef};
+use hmcm_core::traits::{ProcInfo, ProcOps, ProcPathRef};
 
 /// `ProcOps` decorator adding a per-call timeout to every method.
 pub struct TimeoutProcOps {
@@ -55,9 +55,9 @@ where
             std::io::ErrorKind::TimedOut,
             "hmcm proc op exceeded timeout (blocked kernel call?)",
         ))),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(HmcmError::Internal(
-            "hmcm proc worker panicked".into(),
-        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(HmcmError::Internal("hmcm proc worker panicked".into()))
+        }
     }
 }
 
@@ -106,7 +106,12 @@ mod tests {
 
     #[test]
     fn timeout_fires_and_returns_error() {
-        let p = TimeoutProcOps::new(Arc::new(SlowProc { calls: AtomicUsize::new(0) }), Duration::from_millis(100));
+        let p = TimeoutProcOps::new(
+            Arc::new(SlowProc {
+                calls: AtomicUsize::new(0),
+            }),
+            Duration::from_millis(100),
+        );
         let t = Instant::now();
         let r = p.list_processes();
         assert!(t.elapsed() < Duration::from_secs(5));

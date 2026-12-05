@@ -308,13 +308,15 @@ impl Ledger {
         match crate::fsync::fullfsync_file(&self.current) {
             Ok(()) => {}
             Err(crate::fsync::FsError::Unsupported(_)) => {
-                self.current
-                    .sync_all()
-                    .map_err(|e| HmcmError::JournalUnhealthy(format!("ledger telemetry flush: {e}")))?;
+                self.current.sync_all().map_err(|e| {
+                    HmcmError::JournalUnhealthy(format!("ledger telemetry flush: {e}"))
+                })?;
                 self.degraded_writes += self.pending_records;
             }
             Err(e) => {
-                return Err(HmcmError::JournalUnhealthy(format!("ledger telemetry flush: {e}")));
+                return Err(HmcmError::JournalUnhealthy(format!(
+                    "ledger telemetry flush: {e}"
+                )));
             }
         }
         self.pending_telemetry.clear();

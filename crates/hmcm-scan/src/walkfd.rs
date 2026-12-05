@@ -706,13 +706,7 @@ pub(crate) fn walk_tree(
     let root_excluded = excludes.iter().any(|x| canon_root.starts_with(x));
     if root_excluded {
         stats.excluded_entries += 1;
-        emit(
-            events,
-            stats,
-            WalkEventKind::Excluded,
-            canon_root,
-            0,
-        );
+        emit(events, stats, WalkEventKind::Excluded, canon_root, 0);
     }
     let root_fd = CountedFd::wrap(fs.open_dir_pinned(canon_root)?, live.clone());
     stats.dirs_opened += 1;
