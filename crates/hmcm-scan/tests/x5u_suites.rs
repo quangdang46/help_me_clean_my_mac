@@ -72,6 +72,7 @@ fn input_for(path: &str) -> ClassifyInput {
         is_dir: true,
         fs_flags: FsFlags::empty(),
         dataless: false,
+        allocated_bytes: 0,
         sibling_names: vec![],
         ancestor_names: vec![],
         child_names: vec![],

@@ -2549,6 +2549,7 @@ fn audit_provenance(
         structural: Default::default(),
         audit: None,
         age_days: None,
+        allocated_bytes: entry.size_bytes,
         home: home.to_path_buf(),
         platform: "macos".into(),
     };

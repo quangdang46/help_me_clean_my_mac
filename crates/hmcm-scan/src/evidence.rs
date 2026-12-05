@@ -347,6 +347,7 @@ mod tests {
             rule_id: Some("adapter:rust/target".into()),
             audit_status: Some(crate::classify::AuditStatus::Clean),
             basis: "test".into(),
+            allocated_bytes: 900_000,
         }
     }
 

@@ -97,6 +97,9 @@ impl WalkedCandidate {
             is_dir: self.walk.kind == EntryKind::Dir,
             fs_flags: self.walk.fs_flags,
             dataless: self.walk.dataless,
+            // Reuse the walker's st_blocks-based aggregate (agg_alloc);
+            // no second sizing pass.
+            allocated_bytes: self.walk.allocated_bytes,
             sibling_names: self.sibling_names.as_ref().clone(),
             ancestor_names: self
                 .ancestor_names

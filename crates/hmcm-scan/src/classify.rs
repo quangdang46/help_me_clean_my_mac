@@ -16,7 +16,10 @@
 //!   5. Agent-harness dirs (`~/.claude`, `~/.codex`, `~/.config/devin`,
 //!      `~/.devin`, `~/Library/Application Support/devin`) → protected
 //!      subtrees per adapter rules; UNKNOWN elsewhere under the root.
-//!   6. Structural signals → confidence inputs for UNCERTAIN ranking ONLY
+//!   6. Sized inventory: no rule matched but the walker knows the entry's
+//!      allocated size → REPORT_ONLY inventory (never SAFE, never mutable);
+//!      unsized unmatched entries stay UNKNOWN.
+//!   7. Structural signals → confidence inputs for UNCERTAIN ranking ONLY
 //!      — never SAFE promotion alone (SI-13).
 //!
 //! Certainty: Definite = hard structural proof (CACHEDIR.TAG + ≥2 ecosystem
@@ -385,6 +388,9 @@ pub struct ClassifyInput {
     pub fs_flags: FsFlags,
     /// derived SF_DATALESS — never open/read such entries.
     pub dataless: bool,
+    /// Walker-aggregated allocated bytes (st_blocks-based subtree sum;
+    /// 0 = unknown). Drives the step-6 sized-inventory classification.
+    pub allocated_bytes: u64,
     /// Names of siblings in the parent directory (for marker checks).
     pub sibling_names: Vec<OsString>,
     /// Names in each ancestor directory, NEAREST FIRST, at most 3 levels
@@ -431,6 +437,8 @@ pub enum ClassifyStep {
     Adapter,
     Builtin,
     AgentHarness,
+    /// Step 6: unmatched entry with known allocated size → sized inventory.
+    Inventory,
     StructuralUnknown,
 }
 
@@ -464,6 +472,9 @@ pub struct Classification {
     pub audit_status: Option<AuditStatus>,
     /// Human-readable basis seed for the Verdict (phrase-gate compatible).
     pub basis: String,
+    /// Mirror of `ClassifyInput.allocated_bytes` (walker st_blocks-based
+    /// subtree sum). Sized-inventory reports rank consumers by this.
+    pub allocated_bytes: u64,
 }
 
 impl Classification {
@@ -641,8 +652,38 @@ impl Classifier {
             return c;
         }
 
-        // -- 6. STRUCTURAL SIGNALS → confidence inputs only ------------------
-        // Never promotes to SAFE alone (SI-13). Unmatched → UNKNOWN.
+        // -- 6. SIZED INVENTORY ----------------------------------------------
+        // No adapter/builtin/agent rule matched. A nonzero walker-aggregated
+        // allocated size means this entry was walked under a scan root, so it
+        // becomes sized REPORT_ONLY inventory — never SAFE, never mutable.
+        // Floor/flag vetoes above already ran and still win.
+        if input.allocated_bytes > 0 {
+            let mut factors = pre_factors;
+            factors.push(FactorContribution {
+                name: "sized_inventory".into(),
+                weight: 0.0,
+                note: format!(
+                    "unmatched under scan root; allocated_bytes={} feeds REPORT_ONLY inventory",
+                    input.allocated_bytes
+                ),
+            });
+            return self.finish_with_factors(
+                input,
+                ClassOutcome::ReportOnly,
+                ClassifyStep::Inventory,
+                ArtifactCategory::new("inventory.unclassified"),
+                Some(AdapterClass::ReportOnly),
+                Certainty::Unclear,
+                false,
+                vec![],
+                "no adapter/builtin/agent rule matched; sized REPORT_ONLY inventory under scan root",
+                Some("inventory:unclassified".to_string()),
+                factors,
+            );
+        }
+
+        // -- 7. STRUCTURAL SIGNALS → confidence inputs only ------------------
+        // Never promotes to SAFE alone (SI-13). Unmatched unsized → UNKNOWN.
         let mut factors = pre_factors;
         factors.push(FactorContribution {
             name: "structural_signals".into(),
@@ -1151,6 +1192,7 @@ impl Classifier {
             rule_id,
             audit_status,
             basis: basis.to_string(),
+            allocated_bytes: input.allocated_bytes,
         }
     }
 }
@@ -1664,6 +1706,7 @@ mod tests {
             is_dir: true,
             fs_flags: FsFlags::empty(),
             dataless: false,
+            allocated_bytes: 0,
             sibling_names: vec![],
             ancestor_names: vec![],
             child_names: vec![],
@@ -1710,6 +1753,19 @@ mod tests {
         assert_eq!(r.outcome, ClassOutcome::ReportOnly);
         assert_eq!(r.step, ClassifyStep::Floor);
         assert_eq!(r.suggested_tier(), Tier::ReportOnly);
+    }
+
+    #[test]
+    fn sized_unmatched_entry_is_report_only_inventory() {
+        let c = classifier();
+        let mut i = input_at("/Users/test/Library/Application Support/some-consumer");
+        i.allocated_bytes = 1_234_567;
+        let r = c.classify(&i);
+        assert_eq!(r.outcome, ClassOutcome::ReportOnly);
+        assert_eq!(r.step, ClassifyStep::Inventory);
+        assert_eq!(r.suggested_tier(), Tier::ReportOnly);
+        assert_eq!(r.allocated_bytes, 1_234_567);
+        assert_eq!(r.action, None);
     }
 
     #[test]
