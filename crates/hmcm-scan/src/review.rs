@@ -32,7 +32,13 @@
 //! to the caller/dispatcher; the annotation produced here is ledger-ready
 //! JSON.
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use hmcm_core::clock::Timestamp;
 use hmcm_core::error::HmcmError;
@@ -56,6 +62,17 @@ pub struct ReviewCandidate<'a> {
     pub id: &'a str,
     pub bundle: &'a EvidenceBundle,
     pub verdict: &'a Verdict,
+    /// Proposed operation kind (e.g. "delete_tree") — part of the binding.
+    pub proposed_op_kind: &'a str,
+}
+
+/// Reviewer prompt pair (bead 54y step 1). Roles are POSITIONAL in
+/// `ReviewRequest.reviewers`: reviewers[0] always gets `forensic`,
+/// reviewers[1] (and beyond) gets `risk`.
+#[derive(Clone, Debug, Default)]
+pub struct ReviewPrompts {
+    pub forensic: String,
+    pub risk: String,
 }
 
 /// §23.8 `ReviewRequest{quorum, expires}` + §22.2 `review_requests` row
@@ -64,7 +81,9 @@ pub struct ReviewCandidate<'a> {
 /// attempt (`None` = dispatcher's choice).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewRequest {
-    /// Cache/identity key — set to `evidence_hash` (§23.8 cache reuse).
+    /// Request identity == the review binding (see [`binding`]): binds
+    /// candidate, evidence, verdict, proposed op, policy, prompts,
+    /// reviewers and quorum. Not the bare `evidence_hash`.
     pub id: String,
     pub ts: Timestamp,
     pub evidence_hash: String,
@@ -79,7 +98,10 @@ pub struct ReviewRequest {
     pub expires_at: Timestamp,
     /// Cache-key inputs (§23.8) — kept for re-validation/audit.
     pub policy_version: String,
-    pub prompt_version: String,
+    /// `sha256(forensic_prompt || 0x00 || risk_prompt)` — computed from
+    /// the prompt TEXT by [`prompts_sha256`], never a free version string.
+    pub prompt_sha256: String,
+    pub proposed_op_kind: String,
 }
 
 impl ReviewRequest {
@@ -150,14 +172,28 @@ pub fn quorum_for(level: ReviewLevel) -> u32 {
     }
 }
 
+/// Default review-attempt deadline (spec §23.8: 120s each).
+pub const REVIEW_DEADLINE: Duration = Duration::from_secs(120);
+
+/// `sha256(forensic || 0x00 || risk)` — the prompt version is derived
+/// from the prompt TEXT at dispatch time, never a free version string,
+/// so a prompt edit cannot silently reuse a stale approval.
+pub fn prompts_sha256(prompts: &ReviewPrompts) -> String {
+    let mut h = Sha256::new();
+    h.update(prompts.forensic.as_bytes());
+    h.update(b"\x00");
+    h.update(prompts.risk.as_bytes());
+    hex::encode(h.finalize())
+}
+
 /// §23.8 evidence hash: `sha256(canonical_json(bundle) +
-/// policy_version + prompt_version)`. `bundle_to_json` output is a
+/// policy_version + prompt_sha256)`. `bundle_to_json` output is a
 /// `serde_json::Value` whose object map is key-sorted (serde_json's
 /// default `BTreeMap`), giving a stable canonical form.
 pub fn evidence_hash(
     bundle: &EvidenceBundle,
     policy_version: &str,
-    prompt_version: &str,
+    prompt_sha256: &str,
 ) -> Result<String, HmcmError> {
     let v = bundle_to_json(bundle)?;
     let canonical = serde_json::to_string(&v)?;
@@ -166,8 +202,52 @@ pub fn evidence_hash(
     h.update(b"\x00");
     h.update(policy_version.as_bytes());
     h.update(b"\x00");
-    h.update(prompt_version.as_bytes());
+    h.update(prompt_sha256.as_bytes());
     Ok(hex::encode(h.finalize()))
+}
+
+/// Review binding (bead 54y step 1): `sha256` hex over canonical JSON of
+/// `{domain:"hmcm-review-binding-v1", candidate_id, evidence_hash,
+/// verdict:{tier,certainty,requires_review,policy_rule_id,vetoes},
+/// proposed_op_kind, policy_version, prompt_sha256, reviewers, quorum}`.
+/// A reviewer approval is only valid for the exact binding it was
+/// issued against — any change to verdict, policy, prompts, reviewers
+/// or quorum invalidates it.
+pub fn binding(
+    candidate_id: &str,
+    evidence_hash: &str,
+    verdict: &Verdict,
+    proposed_op_kind: &str,
+    policy_version: &str,
+    prompt_sha256: &str,
+    reviewers: &[String],
+    quorum: u32,
+) -> String {
+    let mut vetoes: Vec<String> = verdict.vetoes.iter().map(|v| v.as_str().to_string()).collect();
+    vetoes.sort();
+    let payload = serde_json::json!({
+        "domain": "hmcm-review-binding-v1",
+        "candidate_id": candidate_id,
+        "evidence_hash": evidence_hash,
+        "verdict": {
+            "tier": verdict.tier.as_str(),
+            "certainty": verdict.certainty.as_str(),
+            "requires_review": format!("{:?}", verdict.requires_review),
+            "policy_rule_id": verdict.policy_rule_id,
+            "vetoes": vetoes,
+        },
+        "proposed_op_kind": proposed_op_kind,
+        "policy_version": policy_version,
+        "prompt_sha256": prompt_sha256,
+        "reviewers": reviewers,
+        "quorum": quorum,
+    });
+    // serde_json::to_string of a Map is key-sorted (default BTreeMap)
+    // except arrays keep order — canonical enough here.
+    let canonical = serde_json::to_string(&payload).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(canonical.as_bytes());
+    hex::encode(h.finalize())
 }
 
 /// Build a [`ReviewRequest`] for ONE candidate, or `None` when the verdict
@@ -179,24 +259,37 @@ pub fn build_request(
     now: Timestamp,
     ttl: Duration,
     policy_version: &str,
-    prompt_version: &str,
+    prompts: &ReviewPrompts,
 ) -> Result<Option<ReviewRequest>, HmcmError> {
     if !needs_review(cand.verdict) {
         return Ok(None);
     }
-    let eh = evidence_hash(cand.bundle, policy_version, prompt_version)?;
+    let psha = prompts_sha256(prompts);
+    let eh = evidence_hash(cand.bundle, policy_version, &psha)?;
+    let quorum = quorum_for(cand.verdict.requires_review);
+    let bind = binding(
+        cand.id,
+        &eh,
+        cand.verdict,
+        cand.proposed_op_kind,
+        policy_version,
+        &psha,
+        reviewers,
+        quorum,
+    );
     Ok(Some(ReviewRequest {
-        id: eh.clone(),
+        id: bind,
         ts: now,
         evidence_hash: eh,
         candidate_ids: vec![cand.id.to_string()],
         bundle: bundle_to_json(cand.bundle)?,
-        quorum: quorum_for(cand.verdict.requires_review),
+        quorum,
         reviewers: reviewers.to_vec(),
         reviewer: None,
         expires_at: now.add(ttl),
         policy_version: policy_version.to_string(),
-        prompt_version: prompt_version.to_string(),
+        prompt_sha256: psha,
+        proposed_op_kind: cand.proposed_op_kind.to_string(),
     }))
 }
 
@@ -209,15 +302,137 @@ pub fn collect_requests(
     now: Timestamp,
     ttl: Duration,
     policy_version: &str,
-    prompt_version: &str,
+    prompts: &ReviewPrompts,
 ) -> Result<Vec<ReviewRequest>, HmcmError> {
     let mut out = Vec::new();
     for c in cands {
-        if let Some(r) = build_request(*c, reviewers, now, ttl, policy_version, prompt_version)? {
+        if let Some(r) = build_request(*c, reviewers, now, ttl, policy_version, prompts)? {
             out.push(r);
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Redaction — the copy sent to external reviewers (stored bundle untouched)
+// ---------------------------------------------------------------------------
+
+/// Per-string-field cap for the sent copy. 512 chars is plenty for paths
+/// and names; anything longer is truncated to keep the prompt bounded.
+const REDACT_MAX_STR: usize = 512;
+
+fn cap_str(s: &str) -> String {
+    if s.chars().count() <= REDACT_MAX_STR {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(REDACT_MAX_STR).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn strip_controls(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+/// `$HOME` prefix → `~` (keeps the rest of the path visible).
+fn home_tilde(s: &str, home: &str) -> String {
+    if home.is_empty() {
+        return s.to_string();
+    }
+    if s == home {
+        return "~".to_string();
+    }
+    if let Some(rest) = s.strip_prefix(home) {
+        if rest.starts_with('/') {
+            return format!("~{rest}");
+        }
+    }
+    s.to_string()
+}
+
+/// Strip userinfo from a URL: `scheme://user:pass@host/path` →
+/// `scheme://host/path`. Non-URL strings pass through unchanged.
+fn strip_userinfo(s: &str) -> String {
+    let Some(sep) = s.find("://") else {
+        return s.to_string();
+    };
+    let (scheme, rest) = s.split_at(sep + 3);
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return s.to_string();
+    };
+    format!("{scheme}{}{}", &authority[at + 1..], &rest[authority_end..])
+}
+
+fn basename_of(s: &str) -> String {
+    Path::new(s)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| s.to_string())
+}
+
+fn redact_string(key: Option<&str>, s: &str, home: &str) -> String {
+    let mut out = strip_userinfo(s);
+    out = home_tilde(&out, home);
+    // Processes entries: exe basename only — never the full command line.
+    if key == Some("exe") || key == Some("comm") {
+        out = basename_of(&out);
+    }
+    out = strip_controls(&out);
+    cap_str(&out)
+}
+
+fn redact_value(v: &Value, key: Option<&str>, home: &str) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_string(key, s, home)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|i| redact_value(i, key, home)).collect())
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if k == "cmdline" || k == "command_line" || k == "args" {
+                    continue; // full process command lines never leave
+                }
+                let mut val = redact_value(val, Some(k.as_str()), home);
+                if k == "processes" {
+                    if let Value::Array(ref mut arr) = val {
+                        for item in arr.iter_mut() {
+                            if let Value::Object(ref mut m) = item {
+                                if let Some(Value::String(exe)) = m.get("exe").cloned() {
+                                    let b = basename_of(&strip_controls(&exe));
+                                    m.insert("exe".to_string(), Value::String(cap_str(&b)));
+                                }
+                                m.remove("cmdline");
+                                m.remove("command_line");
+                                m.remove("args");
+                            }
+                        }
+                    }
+                }
+                out.insert(k.clone(), val);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Redacted copy of a stored evidence bundle, safe to send to external
+/// reviewer CLIs (bead 54y step 1). The stored `bundle` is untouched:
+/// - `$HOME` prefix → `~` (basenames and parent names survive, so
+///   reviewer `.ssh`/`.env` rules still fire);
+/// - git remote URLs: userinfo stripped (`scheme://host/path`);
+/// - `processes` entries: `exe`/`comm` basename only, cmdline dropped;
+/// - control chars/newlines stripped from every string;
+/// - every string capped at 512 chars.
+pub fn redact_bundle_json(bundle: &Value) -> Value {
+    let home = std::env::var("HOME").unwrap_or_default();
+    redact_value(bundle, None, &home)
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +454,275 @@ pub fn collect_requests(
 /// in here (agent hook IPC, §26; bounded worker pool, §13.1).
 pub trait ReviewDispatcher: Send + Sync {
     fn dispatch(&self, req: &ReviewRequest) -> ReviewResponse;
+}
+
+/// One reviewer-CLI invocation: runs `program` with `args`, feeds
+/// `stdin_text` on stdin, returns (stdout, exit_ok). Injectable so tests
+/// use a fake script — real `claude`/`codex` are never invoked in tests.
+pub trait CommandRunner: Send + Sync {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin_text: &str,
+        cwd: &Path,
+        deadline: Duration,
+    ) -> Result<(String, bool), String>;
+}
+
+struct ProdRunner;
+
+impl CommandRunner for ProdRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin_text: &str,
+        cwd: &Path,
+        deadline: Duration,
+    ) -> Result<(String, bool), String> {
+        run_cli(program, args, stdin_text, cwd, deadline)
+    }
+}
+
+fn run_cli(
+    program: &str,
+    args: &[String],
+    stdin_text: &str,
+    cwd: &Path,
+    deadline: Duration,
+) -> Result<(String, bool), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // Scrub HMCM_* so our own env never leaks into the reviewer
+        // process; *_API_KEY passthrough is kept for reviewer auth.
+        .env_remove("HMCM_HOME");
+    for (k, _) in std::env::vars() {
+        if k.starts_with("HMCM_") {
+            cmd.env_remove(k);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn {program}: {e}"))?;
+    if let Some(mut si) = child.stdin.take() {
+        let _ = si.write_all(stdin_text.as_bytes());
+    } // drop closes stdin so the child sees EOF
+    let start = Instant::now();
+    // ponytail: manual poll + process-group kill instead of a wait
+    // timeout crate. Ceiling: stdin written synchronously (bounded
+    // prompt+redacted bundle), stdout read after exit; fine for a
+    // bounded JSON answer, not for streaming output.
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            let mut out = String::new();
+            if let Some(mut so) = child.stdout.take() {
+                let _ = so.read_to_string(&mut out);
+            }
+            return Ok((out, status.success()));
+        }
+        if start.elapsed() >= deadline {
+            kill_group(&mut child);
+            let _ = child.wait();
+            return Err("timeout".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // Negative pid targets the whole process group we created.
+        let pid = child.id() as i32;
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn empty_tmpdir(tag: &str) -> Result<PathBuf, String> {
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("hmcm-review-{tag}-{}-{n}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn abstain(req: &ReviewRequest, reviewer: &str, why: &str, latency_ms: u64) -> ReviewResponse {
+    ReviewResponse {
+        request_id: req.id.clone(),
+        reviewer: reviewer.to_string(),
+        vote: ReviewVote::Abstain,
+        confidence: None,
+        reasons: Some(why.to_string()),
+        missing_evidence: None,
+        latency_ms: Some(latency_ms),
+        ts: req.ts,
+    }
+}
+
+/// Strict reviewer-response parser: expects JSON
+/// `{binding, candidate_id, verdict: approve|reject|abstain, reason}`.
+/// Wrong binding/candidate or any parse failure → Abstain.
+pub fn parse_reviewer_reply(
+    raw: &str,
+    expect_binding: &str,
+    expect_candidate: &str,
+) -> Option<(ReviewVote, Option<String>)> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let obj = v.as_object()?;
+    if obj.get("binding")?.as_str()? != expect_binding {
+        return None;
+    }
+    if obj.get("candidate_id")?.as_str()? != expect_candidate {
+        return None;
+    }
+    let vote = ReviewVote::parse(obj.get("verdict")?.as_str()?)?;
+    let reason = obj.get("reason").and_then(Value::as_str).map(str::to_string);
+    Some((vote, reason))
+}
+
+/// Transport that dispatches to real reviewer CLIs behind a
+/// [`ReviewDispatcher`]. Roles are positional: reviewers[0] gets
+/// `prompts.forensic`, reviewers[1] (and beyond) gets `prompts.risk`.
+pub struct CliDispatcher {
+    pub prompts: ReviewPrompts,
+    pub runner: Box<dyn CommandRunner>,
+    pub deadline: Duration,
+}
+
+impl CliDispatcher {
+    pub fn production(prompts: ReviewPrompts) -> Self {
+        CliDispatcher {
+            prompts,
+            runner: Box::new(ProdRunner),
+            deadline: REVIEW_DEADLINE,
+        }
+    }
+
+    pub fn with_runner(
+        prompts: ReviewPrompts,
+        runner: Box<dyn CommandRunner>,
+        deadline: Duration,
+    ) -> Self {
+        CliDispatcher { prompts, runner, deadline }
+    }
+}
+
+impl ReviewDispatcher for CliDispatcher {
+    fn dispatch(&self, req: &ReviewRequest) -> ReviewResponse {
+        let start = Instant::now();
+        let reviewer = req.reviewer.clone().unwrap_or_default();
+        let idx = req
+            .reviewers
+            .iter()
+            .position(|r| r == &reviewer)
+            .unwrap_or(usize::MAX);
+        // Positional roles: [0] → forensic, [1+] → risk. Unknown
+        // reviewer name falls back to forensic (index 0 default).
+        let prompt_text = if idx == 1 || idx > 1 {
+            self.prompts.risk.as_str()
+        } else {
+            self.prompts.forensic.as_str()
+        };
+        let candidate_id = req.candidate_ids.first().cloned().unwrap_or_default();
+        let redacted = redact_bundle_json(&req.bundle);
+        let stdin_text = format!(
+            "{prompt_text}\n\nBinding: {}\nCandidate: {}\n\nEvidence:\n{}",
+            req.id,
+            candidate_id,
+            redacted
+        );
+
+        let dir = match empty_tmpdir("run") {
+            Ok(d) => d,
+            Err(_) => {
+                return abstain(
+                    req,
+                    &reviewer,
+                    "temp cwd unavailable",
+                    start.elapsed().as_millis() as u64,
+                )
+            }
+        };
+        let (program, args): (&str, Vec<String>) = match reviewer.as_str() {
+            "codex" => {
+                let out = dir.join("out.json");
+                (
+                    "codex",
+                    vec![
+                        "exec".into(),
+                        "--ephemeral".into(),
+                        "-s".into(),
+                        "read-only".into(),
+                        "-o".into(),
+                        out.to_string_lossy().into_owned(),
+                        "-".into(),
+                    ],
+                )
+            }
+            _ => (
+                "claude",
+                vec![
+                    "-p".into(),
+                    "--output-format".into(),
+                    "json".into(),
+                    "--tools".into(),
+                    "".into(),
+                    "--no-session-persistence".into(),
+                ],
+            ),
+        };
+        let out_file = dir.join("out.json");
+        let run = self.runner.run(program, &args, &stdin_text, &dir, self.deadline);
+        // Codex writes its final message to the -o file; prefer it when
+        // the runner produced one, else fall back to stdout.
+        let file_reply = fs::read_to_string(&out_file).ok();
+        let _ = fs::remove_dir_all(&dir);
+        let (stdout, ok) = match run {
+            Ok(v) => v,
+            Err(e) => {
+                return abstain(req, &reviewer, &e, start.elapsed().as_millis() as u64);
+            }
+        };
+        if !ok {
+            return abstain(
+                req,
+                &reviewer,
+                "reviewer exited nonzero",
+                start.elapsed().as_millis() as u64,
+            );
+        }
+        let stdout = file_reply.unwrap_or(stdout);
+        match parse_reviewer_reply(&stdout, &req.id, &candidate_id) {
+            Some((vote, reason)) => ReviewResponse {
+                request_id: req.id.clone(),
+                reviewer: reviewer.clone(),
+                vote,
+                confidence: None,
+                reasons: reason,
+                missing_evidence: None,
+                latency_ms: Some(start.elapsed().as_millis() as u64),
+                ts: req.ts,
+            },
+            None => abstain(
+                req,
+                &reviewer,
+                "unparseable reviewer reply",
+                start.elapsed().as_millis() as u64,
+            ),
+        }
+    }
 }
 
 /// Always-abstain dispatcher: every request resolves to
@@ -329,17 +813,24 @@ pub struct QuorumReport {
 /// - ANY reject → Rejected (rejection dominates; no quorum math needed).
 /// - otherwise → Partial (defer).
 ///
-/// `timeouts` = reviewers in `req.reviewers` with no response. Responses
-/// are NOT filtered by `expires_at` here — the dispatcher/collector owns
-/// deadline enforcement (§23.8 "deadline 120s each"); late responses are
-/// simply absent from `responses`.
-pub fn aggregate_quorum(req: &ReviewRequest, responses: &[ReviewResponse]) -> QuorumReport {
+/// `timeouts` = reviewers in `req.reviewers` with no (deduped) response.
+/// An expired request (`now > expires_at`) is never Approved.
+pub fn aggregate_quorum(
+    req: &ReviewRequest,
+    responses: &[ReviewResponse],
+    now: Timestamp,
+) -> QuorumReport {
+    let expired = now > req.expires_at;
     let mut approve = 0u32;
     let mut reject = 0u32;
     let mut abstain = 0u32;
+    let mut seen: HashSet<&str> = HashSet::new();
     for r in responses {
         if r.request_id != req.id {
             continue; // stray/foreign response — not evidence for this req
+        }
+        if !seen.insert(r.reviewer.as_str()) {
+            continue; // same reviewer twice — first vote wins
         }
         match r.vote {
             ReviewVote::Approve => approve += 1,
@@ -347,10 +838,11 @@ pub fn aggregate_quorum(req: &ReviewRequest, responses: &[ReviewResponse]) -> Qu
             ReviewVote::Abstain => abstain += 1,
         }
     }
-    let responded = responses.iter().filter(|r| r.request_id == req.id).count() as u32;
-    let timeouts = req.reviewers.len().saturating_sub(responded as usize) as u32;
+    let timeouts = (req.reviewers.len() as u32).saturating_sub(seen.len() as u32);
 
-    let outcome = if reject > 0 {
+    let outcome = if expired {
+        QuorumOutcome::Partial
+    } else if reject > 0 {
         QuorumOutcome::Rejected
     } else if approve >= req.quorum && abstain == 0 && timeouts == 0 {
         QuorumOutcome::Approved
@@ -377,12 +869,13 @@ pub fn aggregate_quorum(req: &ReviewRequest, responses: &[ReviewResponse]) -> Qu
 pub fn run_quorum<D: ReviewDispatcher + ?Sized>(
     dispatcher: &D,
     req: &ReviewRequest,
+    now: Timestamp,
 ) -> QuorumReport {
     let mut responses = Vec::with_capacity(req.reviewers.len());
     for reviewer in &req.reviewers {
         responses.push(dispatcher.dispatch(&req.for_reviewer(reviewer)));
     }
-    aggregate_quorum(req, &responses)
+    aggregate_quorum(req, &responses, now)
 }
 
 // ---------------------------------------------------------------------------
@@ -475,16 +968,23 @@ mod tests {
         vec!["claude".into(), "codex".into()]
     }
 
+    fn prompts() -> ReviewPrompts {
+        ReviewPrompts {
+            forensic: "FORENSIC-PROMPT".into(),
+            risk: "RISK-PROMPT".into(),
+        }
+    }
+
     fn req(level: ReviewLevel) -> ReviewRequest {
         let b = bundle();
         let v = verdict(level);
         build_request(
-            ReviewCandidate { id: "cand-1", bundle: &b, verdict: &v },
+            ReviewCandidate { id: "cand-1", bundle: &b, verdict: &v, proposed_op_kind: "delete_tree" },
             &reviewers(),
             Timestamp::from_millis(2_000),
             Duration::from_secs(1800),
             "pol-v1",
-            "prompt-v1",
+            &prompts(),
         )
         .unwrap()
         .unwrap()
@@ -508,12 +1008,12 @@ mod tests {
         let b = bundle();
         let v = verdict(ReviewLevel::None);
         let r = build_request(
-            ReviewCandidate { id: "c", bundle: &b, verdict: &v },
+            ReviewCandidate { id: "c", bundle: &b, verdict: &v, proposed_op_kind: "delete_tree" },
             &reviewers(),
             Timestamp::from_millis(0),
             Duration::from_secs(60),
             "p",
-            "q",
+            &prompts(),
         )
         .unwrap();
         assert!(r.is_none());
@@ -546,7 +1046,7 @@ mod tests {
             resp(&r, "claude", ReviewVote::Approve),
             resp(&r, "codex", ReviewVote::Approve),
         ];
-        let rep = aggregate_quorum(&r, &responses);
+        let rep = aggregate_quorum(&r, &responses, r.ts);
         assert_eq!(rep.outcome, QuorumOutcome::Approved);
         assert_eq!(rep.approve, 2);
         assert_eq!(rep.timeouts, 0);
@@ -559,7 +1059,7 @@ mod tests {
             resp(&r, "claude", ReviewVote::Approve),
             resp(&r, "codex", ReviewVote::Reject),
         ];
-        let rep = aggregate_quorum(&r, &responses);
+        let rep = aggregate_quorum(&r, &responses, r.ts);
         assert_eq!(rep.outcome, QuorumOutcome::Rejected);
         assert_eq!(rep.reject, 1);
     }
@@ -572,13 +1072,13 @@ mod tests {
             resp(&r, "claude", ReviewVote::Approve),
             resp(&r, "codex", ReviewVote::Abstain),
         ];
-        let rep = aggregate_quorum(&r, &responses);
+        let rep = aggregate_quorum(&r, &responses, r.ts);
         assert_eq!(rep.outcome, QuorumOutcome::Partial);
         assert_eq!(rep.abstain, 1);
 
         // missing second reviewer → timeout → Partial
         let only_one = vec![resp(&r, "claude", ReviewVote::Approve)];
-        let rep2 = aggregate_quorum(&r, &only_one);
+        let rep2 = aggregate_quorum(&r, &only_one, r.ts);
         assert_eq!(rep2.outcome, QuorumOutcome::Partial);
         assert_eq!(rep2.timeouts, 1);
     }
@@ -593,7 +1093,7 @@ mod tests {
             resp(&r, "codex", ReviewVote::Approve),
             foreign,
         ];
-        let rep = aggregate_quorum(&r, &responses);
+        let rep = aggregate_quorum(&r, &responses, r.ts);
         assert_eq!(rep.approve, 2);
         assert_eq!(rep.outcome, QuorumOutcome::Approved);
     }
@@ -601,7 +1101,7 @@ mod tests {
     #[test]
     fn noop_dispatcher_defers_everything() {
         let r = req(ReviewLevel::Dual);
-        let rep = run_quorum(&NoopDispatcher, &r);
+        let rep = run_quorum(&NoopDispatcher, &r, r.ts);
         assert_eq!(rep.outcome, QuorumOutcome::Partial);
         assert_eq!(rep.abstain, 2);
         assert_eq!(rep.timeouts, 0);
@@ -617,7 +1117,7 @@ mod tests {
         }
         let r = req(ReviewLevel::Dual);
         let d = LoggingDispatcher { inner: ApproveAll };
-        let rep = run_quorum(&d, &r);
+        let rep = run_quorum(&d, &r, r.ts);
         assert_eq!(rep.outcome, QuorumOutcome::Approved);
     }
 
@@ -628,7 +1128,7 @@ mod tests {
             resp(&r, "claude", ReviewVote::Approve),
             resp(&r, "codex", ReviewVote::Approve),
         ];
-        let rep = aggregate_quorum(&r, &responses);
+        let rep = aggregate_quorum(&r, &responses, r.ts);
         let ann = quorum_annotation(&rep);
         assert_eq!(ann["review_quorum"]["outcome"], "approved");
         assert_eq!(ann["review_quorum"]["advisory_only"], true);
@@ -643,15 +1143,166 @@ mod tests {
     }
 
     #[test]
+    fn binding_stable_and_tier_sensitive() {
+        let v = verdict(ReviewLevel::Dual);
+        let b1 = binding("cand-1", "eh", &v, "delete_tree", "pol-v1", "psha", &reviewers(), 2);
+        let b2 = binding("cand-1", "eh", &v, "delete_tree", "pol-v1", "psha", &reviewers(), 2);
+        assert_eq!(b1, b2);
+        assert_eq!(b1.len(), 64);
+        let mut v2 = v.clone();
+        v2.tier = Tier::Safe;
+        let b3 = binding("cand-1", "eh", &v2, "delete_tree", "pol-v1", "psha", &reviewers(), 2);
+        assert_ne!(b1, b3, "tier change must change binding");
+    }
+
+    #[test]
+    fn request_id_is_binding_not_evidence_hash() {
+        let r = req(ReviewLevel::Dual);
+        assert_ne!(r.id, r.evidence_hash);
+        assert_eq!(r.id.len(), 64);
+        assert_eq!(r.prompt_sha256, prompts_sha256(&prompts()));
+    }
+
+    #[test]
+    fn redaction_strips_userinfo_home_and_cmdline() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let v = serde_json::json!({
+            "path": format!("{home}/.ssh/id_rsa"),
+            "git": {"upstream": "https://user:secret@github.com/foo/bar.git"},
+            "processes": [{
+                "pid": 7,
+                "exe": "/usr/bin/env",
+                "comm": "/bin/zsh",
+                "cmdline": "zsh -c secret-token"
+            }],
+            "note": "line1\nline2"
+        });
+        let r = redact_bundle_json(&v);
+        assert_eq!(r["git"]["upstream"], "https://github.com/foo/bar.git");
+        assert_eq!(r["path"], "~/.ssh/id_rsa");
+        assert_eq!(r["processes"][0]["exe"], "env");
+        assert_eq!(r["processes"][0]["comm"], "zsh");
+        assert!(r["processes"][0].get("cmdline").is_none());
+        assert!(!r["note"].as_str().unwrap().contains('\n'));
+        // stored input untouched
+        assert_eq!(v["git"]["upstream"], "https://user:secret@github.com/foo/bar.git");
+        assert!(v["path"].as_str().unwrap().contains(".ssh"));
+    }
+
+    #[test]
+    fn parser_rejects_wrong_binding_and_garbage() {
+        let good = r#"{"binding":"B","candidate_id":"c1","verdict":"approve","reason":"ok"}"#;
+        assert_eq!(
+            parse_reviewer_reply(good, "B", "c1"),
+            Some((ReviewVote::Approve, Some("ok".to_string())))
+        );
+        assert_eq!(parse_reviewer_reply(good, "WRONG", "c1"), None);
+        assert_eq!(parse_reviewer_reply(good, "B", "other"), None);
+        assert_eq!(parse_reviewer_reply("not json", "B", "c1"), None);
+        assert_eq!(
+            parse_reviewer_reply(
+                r#"{"binding":"B","candidate_id":"c1","verdict":"maybe"}"#,
+                "B",
+                "c1"
+            ),
+            None
+        );
+    }
+
+    struct FakeRunner {
+        reply_for: fn(&str, &str, &Path) -> (String, bool),
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(
+            &self,
+            program: &str,
+            _args: &[String],
+            stdin_text: &str,
+            cwd: &Path,
+            _deadline: Duration,
+        ) -> Result<(String, bool), String> {
+            Ok((self.reply_for)(program, stdin_text, cwd))
+        }
+    }
+
+    fn approve_reply(stdin_text: &str) -> String {
+        // Extract binding/candidate the dispatcher embedded, echo approve.
+        let binding = stdin_text
+            .lines()
+            .find(|l| l.starts_with("Binding: "))
+            .unwrap()
+            .trim_start_matches("Binding: ");
+        let cand = stdin_text
+            .lines()
+            .find(|l| l.starts_with("Candidate: "))
+            .unwrap()
+            .trim_start_matches("Candidate: ");
+        format!(
+            r#"{{"binding":"{binding}","candidate_id":"{cand}","verdict":"approve","reason":"ok"}}"#
+        )
+    }
+
+    #[test]
+    fn cli_dispatcher_fake_approve_x2_reaches_quorum() {
+        let r = req(ReviewLevel::Dual);
+        let fake = FakeRunner {
+            reply_for: |_prog, stdin, _cwd| (approve_reply(stdin), true),
+        };
+        let d = CliDispatcher::with_runner(prompts(), Box::new(fake), Duration::from_secs(5));
+        let rep = run_quorum(&d, &r, r.ts);
+        assert_eq!(rep.outcome, QuorumOutcome::Approved);
+        assert_eq!(rep.approve, 2);
+    }
+
+    #[test]
+    fn cli_dispatcher_fake_failure_is_abstain_not_approve() {
+        let r = req(ReviewLevel::Dual);
+        let failing = FakeRunner {
+            reply_for: |_prog, _stdin, _cwd| (String::new(), false),
+        };
+        let d = CliDispatcher::with_runner(prompts(), Box::new(failing), Duration::from_secs(5));
+        let rep = run_quorum(&d, &r, r.ts);
+        assert_eq!(rep.outcome, QuorumOutcome::Partial);
+        assert_eq!(rep.approve, 0);
+        assert_eq!(rep.abstain, 2);
+    }
+
+    #[test]
+    fn dedup_same_reviewer_twice_does_not_satisfy_quorum() {
+        let r = req(ReviewLevel::Dual);
+        let responses = vec![
+            resp(&r, "claude", ReviewVote::Approve),
+            resp(&r, "claude", ReviewVote::Approve),
+        ];
+        let rep = aggregate_quorum(&r, &responses, r.ts);
+        assert_eq!(rep.approve, 1);
+        assert_eq!(rep.outcome, QuorumOutcome::Partial);
+    }
+
+    #[test]
+    fn expired_request_is_not_approved() {
+        let r = req(ReviewLevel::Dual);
+        let responses = vec![
+            resp(&r, "claude", ReviewVote::Approve),
+            resp(&r, "codex", ReviewVote::Approve),
+        ];
+        let after = r.expires_at.add(Duration::from_secs(1));
+        let rep = aggregate_quorum(&r, &responses, after);
+        assert_ne!(rep.outcome, QuorumOutcome::Approved);
+        assert_eq!(rep.outcome, QuorumOutcome::Partial);
+    }
+
+    #[test]
     fn collect_requests_filters_non_review() {
         let b = bundle();
         let v_none = verdict(ReviewLevel::None);
         let v_dual = verdict(ReviewLevel::Dual);
         let cands = [
-            ReviewCandidate { id: "a", bundle: &b, verdict: &v_none },
-            ReviewCandidate { id: "b", bundle: &b, verdict: &v_dual },
+            ReviewCandidate { id: "a", bundle: &b, verdict: &v_none, proposed_op_kind: "delete_tree" },
+            ReviewCandidate { id: "b", bundle: &b, verdict: &v_dual, proposed_op_kind: "delete_tree" },
         ];
-        let reqs = collect_requests(&cands, &reviewers(), Timestamp::from_millis(0), Duration::from_secs(60), "p", "q").unwrap();
+        let reqs = collect_requests(&cands, &reviewers(), Timestamp::from_millis(0), Duration::from_secs(60), "p", &prompts()).unwrap();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].candidate_ids, vec!["b".to_string()]);
     }

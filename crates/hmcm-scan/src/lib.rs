@@ -8,6 +8,7 @@ pub mod forecast;
 pub mod pressure;
 pub mod quarantine;
 pub mod replayctx;
+pub mod review;
 pub mod stowaway;
 pub mod veto;
 pub mod walker;
