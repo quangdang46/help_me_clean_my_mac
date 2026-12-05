@@ -60,7 +60,11 @@ pub struct CleanOpRecord {
     pub detail_json: String,
 }
 
-/// review_requests row.
+/// review_requests row. `id` IS the review binding (bead 54y step 1,
+/// `hmcm_scan::review::binding`); the binding columns below pin the exact
+/// policy/prompts/reviewers the approval was issued against. All are
+/// `Option` so pre-54y rows (binding NULL) read back instead of failing —
+/// such rows can never pass the consumption gate.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewRequestRow {
     pub id: String,
@@ -71,9 +75,17 @@ pub struct ReviewRequestRow {
     pub status: String,
     pub quorum_needed: u32,
     pub expires_at: Timestamp,
+    pub policy_version: Option<String>,
+    pub prompt_sha256: Option<String>,
+    pub binding: Option<String>,
+    pub reviewers_json: Option<String>,
+    pub approved_at: Option<Timestamp>,
+    pub assurance: String,
 }
 
-/// review_verdicts row.
+/// review_verdicts row. INSERT-OR-IGNORE semantics (bead 54y step 2):
+/// first vote per (request_id, reviewer) wins — a later conflicting
+/// verdict is dropped, never overwriting the stored vote.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewVerdictRow {
     pub request_id: String,
@@ -87,6 +99,9 @@ pub struct ReviewVerdictRow {
     pub missing_evidence: Option<String>,
     pub latency_ms: Option<u64>,
     pub ts: Timestamp,
+    /// Review binding this vote was cast against (== request id for rows
+    /// written by the 54y dispatcher; NULL for legacy rows).
+    pub binding: Option<String>,
 }
 
 /// leases row (path/owner/session_id composite PK).

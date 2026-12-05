@@ -36,7 +36,14 @@ CREATE TABLE IF NOT EXISTS review_requests (
   id TEXT PRIMARY KEY, ts INTEGER NOT NULL, evidence_hash TEXT NOT NULL,
   candidate_ids TEXT NOT NULL, bundle_json TEXT NOT NULL,
   status TEXT NOT NULL, quorum_needed INTEGER NOT NULL DEFAULT 2,
-  expires_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL,
+  -- bead 54y step 2 binding columns: `id` IS the binding (sha256 over
+  -- candidate/evidence/verdict/op/policy/prompts/reviewers/quorum).
+  -- Nullable so pre-54y rows read back as None instead of failing; the
+  -- daemon migration in db.rs adds these to live indexes the same way.
+  policy_version TEXT, prompt_sha256 TEXT, binding TEXT,
+  reviewers_json TEXT, approved_at INTEGER,
+  assurance TEXT NOT NULL DEFAULT 'same_host'
 );
 CREATE TABLE IF NOT EXISTS review_verdicts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -44,6 +51,7 @@ CREATE TABLE IF NOT EXISTS review_verdicts (
   reviewer TEXT NOT NULL, session_id TEXT, model_label TEXT,
   decision TEXT NOT NULL, confidence REAL, reasons TEXT,
   missing_evidence TEXT, latency_ms INTEGER, ts INTEGER NOT NULL,
+  binding TEXT,
   UNIQUE(request_id, reviewer)
 );
 

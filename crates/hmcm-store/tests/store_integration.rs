@@ -533,6 +533,12 @@ fn req_row(id: &str, exp_ms: i64, status: &str) -> ReviewRequestRow {
         status: status.into(),
         quorum_needed: 2,
         expires_at: Timestamp(exp_ms),
+        policy_version: Some("pol-v1".into()),
+        prompt_sha256: Some("psha".into()),
+        binding: Some(format!("bind-{id}")),
+        reviewers_json: Some("[\"claude\",\"codex\"]".into()),
+        approved_at: None,
+        assurance: "same_host".into(),
     }
 }
 
@@ -548,6 +554,7 @@ fn verdict_row(req: &str, reviewer: &str, decision: &str, ts_ms: i64) -> ReviewV
         missing_evidence: None,
         latency_ms: Some(42),
         ts: Timestamp(ts_ms),
+        binding: Some(format!("bind-{req}")),
     }
 }
 
@@ -604,7 +611,9 @@ fn review_request_verdict_lifecycle() {
         "completed"
     );
 
-    // verdicts: two reviewers, then same-reviewer replace
+    // verdicts: two reviewers; a SECOND vote from the same reviewer is
+    // IGNORED (insert-or-ignore — first vote wins, 54y step 2), never an
+    // overwrite, so stored votes match aggregate_quorum's dedup.
     store
         .review_verdict_upsert(verdict_row("R1", "devin", "approve", 10))
         .unwrap();
@@ -616,10 +625,11 @@ fn review_request_verdict_lifecycle() {
         .unwrap();
 
     let vs = store.review_verdicts_for_request("R1").unwrap();
-    assert_eq!(vs.len(), 2); // devin replaced, not duplicated
+    assert_eq!(vs.len(), 2); // devin not duplicated
     let devin = vs.iter().find(|v| v.reviewer == "devin").unwrap();
-    assert_eq!(devin.decision, "abstain");
-    assert_eq!(devin.ts, Timestamp(30));
+    assert_eq!(devin.decision, "approve"); // first vote kept
+    assert_eq!(devin.ts, Timestamp(10));
+    assert_eq!(devin.binding.as_deref(), Some("bind-R1"));
     assert_eq!(devin.session_id.as_deref(), Some("sess-1"));
     assert_eq!(devin.latency_ms, Some(42));
 
@@ -636,6 +646,84 @@ fn review_request_verdict_lifecycle() {
     );
     assert_eq!(store2.review_verdicts_for_request("R1").unwrap().len(), 2);
     store2.shutdown();
+}
+
+#[test]
+fn review_schema_migration_on_legacy_db() {
+    // 54y step 2: a pre-54y index (review tables WITHOUT the binding
+    // columns) must migrate in place — additive ALTER TABLE ADD COLUMN,
+    // idempotent across reopens — and legacy rows must read back.
+    use hmcm_store::db::Db;
+
+    let d = tmpdir();
+    let db_path = d.path().join("index.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE review_requests (
+               id TEXT PRIMARY KEY, ts INTEGER NOT NULL, evidence_hash TEXT NOT NULL,
+               candidate_ids TEXT NOT NULL, bundle_json TEXT NOT NULL,
+               status TEXT NOT NULL, quorum_needed INTEGER NOT NULL DEFAULT 2,
+               expires_at INTEGER NOT NULL);
+             CREATE TABLE review_verdicts (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               request_id TEXT NOT NULL REFERENCES review_requests(id),
+               reviewer TEXT NOT NULL, session_id TEXT, model_label TEXT,
+               decision TEXT NOT NULL, confidence REAL, reasons TEXT,
+               missing_evidence TEXT, latency_ms INTEGER, ts INTEGER NOT NULL,
+               UNIQUE(request_id, reviewer));
+             INSERT INTO review_requests (id, ts, evidence_hash, candidate_ids,
+               bundle_json, status, quorum_needed, expires_at)
+               VALUES ('old-1', 100, 'eh', '["c1"]', '{}', 'completed', 2, 999999);
+             INSERT INTO review_verdicts (request_id, reviewer, decision, ts)
+               VALUES ('old-1', 'claude', 'approve', 110);"#,
+        )
+        .unwrap();
+    }
+    // First open migrates; second open must be a no-op (duplicate-column
+    // guard) — both go through the real Db::open path.
+    for _ in 0..2 {
+        let (db, _) = Db::open(&db_path).unwrap();
+        let (db2, _) = Db::open_fast(&db_path).unwrap();
+        drop(db2);
+        let n_req: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM review_requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n_req, 1);
+        let binding: Option<String> = db
+            .conn()
+            .query_row("SELECT binding FROM review_requests WHERE id='old-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(binding, None); // legacy row: NULL until re-dispatched
+        let assurance: String = db
+            .conn()
+            .query_row(
+                "SELECT assurance FROM review_requests WHERE id='old-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(assurance, "same_host");
+        let vb: Option<String> = db
+            .conn()
+            .query_row(
+                "SELECT binding FROM review_verdicts WHERE request_id='old-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(vb, None);
+    }
+    // The store API reads the migrated legacy row back cleanly.
+    let (store, _) = Store::open(&d.path().to_path_buf(), clock()).unwrap();
+    let got = store.review_request_get("old-1").unwrap().unwrap();
+    assert_eq!(got.status, "completed");
+    assert_eq!(got.binding, None);
+    assert_eq!(got.assurance, "same_host");
+    store.shutdown();
 }
 
 #[test]

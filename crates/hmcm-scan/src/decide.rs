@@ -491,7 +491,7 @@ pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
             a.confidence,
             basis,
             vetoes,
-            ReviewLevel::None,
+            review, // 54y: UNCERTAIN propagates the class review level like SAFE
             false,
             quarantinable,
             rule_id,
@@ -512,7 +512,7 @@ pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
             a.confidence,
             basis,
             vetoes,
-            ReviewLevel::None,
+            review, // 54y: UNCERTAIN propagates the class review level like SAFE
             false,
             false,
             rule_id,
@@ -687,6 +687,23 @@ mod tests {
         x.policy = Arc::new(pol);
         let v = decide(&safe_cand(), &x);
         assert_eq!(v.tier, Tier::Safe);
+        assert_eq!(v.requires_review, ReviewLevel::Dual);
+    }
+
+    #[test]
+    fn uncertain_branch_propagates_review_level() {
+        // 54y step 2: the UNCERTAIN (quarantinable) branch must propagate
+        // policy.review_for(class) exactly like the SAFE branch — an
+        // identified-but-not-safe candidate is the primary review target.
+        let mut x = ctx();
+        let mut pol = StaticPolicy::default();
+        pol.reviews.insert("rust_target".into(), ReviewLevel::Dual);
+        x.policy = Arc::new(pol);
+        x.class.certainty = Certainty::Likely;
+        x.class.deterministic = false; // breaks SAFE cond2
+        x.class.descendant_audit_clean = false;
+        let v = decide(&safe_cand(), &x);
+        assert_eq!(v.tier, Tier::Uncertain);
         assert_eq!(v.requires_review, ReviewLevel::Dual);
     }
 

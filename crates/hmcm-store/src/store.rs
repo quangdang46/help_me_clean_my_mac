@@ -107,7 +107,8 @@ pub enum StoreCmd {
         before_ms: i64,
         reply: Sender<Result<Vec<ReviewRequestRow>, HmcmError>>,
     },
-    /// Reviewer verdict upsert — UNIQUE(request_id, reviewer) replaces.
+    /// Reviewer verdict insert — UNIQUE(request_id, reviewer); first vote
+    /// wins, later conflicts are IGNORED (no overwrite, bead 54y step 2).
     ReviewVerdictUpsert {
         row: ReviewVerdictRow,
         reply: Sender<Result<(), HmcmError>>,
@@ -760,7 +761,11 @@ impl Store {
             .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
     }
 
-    /// Insert or replace a reviewer verdict (UNIQUE request_id+reviewer).
+    /// Insert a reviewer verdict (UNIQUE request_id+reviewer). First vote
+    /// wins: a second vote from the same reviewer for the same request is
+    /// silently ignored (mirrors `aggregate_quorum`'s duplicate refusal),
+    /// so an early approve can never be flipped — or a reject softened —
+    /// by a later write.
     pub fn review_verdict_upsert(&self, row: ReviewVerdictRow) -> Result<(), HmcmError> {
         let (tx, rx) = channel();
         self.tx
@@ -1033,13 +1038,18 @@ fn review_request_upsert(
     let candidate_ids = serde_json::to_string(&r.candidate_ids)?;
     conn.execute(
         "INSERT INTO review_requests (id, ts, evidence_hash, candidate_ids,
-                                      bundle_json, status, quorum_needed, expires_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                                      bundle_json, status, quorum_needed, expires_at,
+                                      policy_version, prompt_sha256, binding,
+                                      reviewers_json, approved_at, assurance)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
          ON CONFLICT(id) DO UPDATE SET
            ts=excluded.ts, evidence_hash=excluded.evidence_hash,
            candidate_ids=excluded.candidate_ids, bundle_json=excluded.bundle_json,
            status=excluded.status, quorum_needed=excluded.quorum_needed,
-           expires_at=excluded.expires_at",
+           expires_at=excluded.expires_at, policy_version=excluded.policy_version,
+           prompt_sha256=excluded.prompt_sha256, binding=excluded.binding,
+           reviewers_json=excluded.reviewers_json,
+           approved_at=excluded.approved_at, assurance=excluded.assurance",
         rusqlite::params![
             r.id,
             r.ts.as_millis() as i64,
@@ -1049,6 +1059,12 @@ fn review_request_upsert(
             r.status,
             r.quorum_needed as i64,
             r.expires_at.as_millis() as i64,
+            r.policy_version,
+            r.prompt_sha256,
+            r.binding,
+            r.reviewers_json,
+            r.approved_at.map(|t| t.as_millis() as i64),
+            r.assurance,
         ],
     )?;
     Ok(())
@@ -1065,11 +1081,22 @@ fn review_request_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRequestRo
         status: r.get(5)?,
         quorum_needed: r.get::<_, i64>(6)? as u32,
         expires_at: hmcm_core::clock::Timestamp(r.get(7)?),
+        policy_version: r.get(8)?,
+        prompt_sha256: r.get(9)?,
+        binding: r.get(10)?,
+        reviewers_json: r.get(11)?,
+        approved_at: r
+            .get::<_, Option<i64>>(12)?
+            .map(hmcm_core::clock::Timestamp),
+        // Legacy rows predating the column carry the DEFAULT via the
+        // migration; COALESCE guards any other hole.
+        assurance: r.get::<_, Option<String>>(13)?.unwrap_or_else(|| "same_host".into()),
     })
 }
 
-const REVIEW_REQUEST_COLS: &str =
-    "id, ts, evidence_hash, candidate_ids, bundle_json, status, quorum_needed, expires_at";
+const REVIEW_REQUEST_COLS: &str = "id, ts, evidence_hash, candidate_ids, bundle_json, \
+    status, quorum_needed, expires_at, policy_version, prompt_sha256, binding, \
+    reviewers_json, approved_at, assurance";
 
 fn review_request_get(
     conn: &rusqlite::Connection,
@@ -1103,16 +1130,15 @@ fn review_verdict_upsert(
     conn: &mut rusqlite::Connection,
     r: &ReviewVerdictRow,
 ) -> Result<(), HmcmError> {
+    // INSERT OR IGNORE (bead 54y step 2): the first vote from a reviewer
+    // for a request wins; a duplicate insert is a no-op. This mirrors
+    // aggregate_quorum's "same reviewer twice — first vote wins" dedup,
+    // so the persisted record and the aggregated outcome cannot diverge.
     conn.execute(
-        "INSERT INTO review_verdicts (request_id, reviewer, session_id, model_label,
-                                      decision, confidence, reasons, missing_evidence,
-                                      latency_ms, ts)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
-         ON CONFLICT(request_id, reviewer) DO UPDATE SET
-           session_id=excluded.session_id, model_label=excluded.model_label,
-           decision=excluded.decision, confidence=excluded.confidence,
-           reasons=excluded.reasons, missing_evidence=excluded.missing_evidence,
-           latency_ms=excluded.latency_ms, ts=excluded.ts",
+        "INSERT OR IGNORE INTO review_verdicts (request_id, reviewer, session_id,
+                                      model_label, decision, confidence, reasons,
+                                      missing_evidence, latency_ms, ts, binding)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         rusqlite::params![
             r.request_id,
             r.reviewer,
@@ -1124,6 +1150,7 @@ fn review_verdict_upsert(
             r.missing_evidence,
             r.latency_ms.map(|v| v as i64),
             r.ts.as_millis() as i64,
+            r.binding,
         ],
     )?;
     Ok(())
@@ -1135,7 +1162,7 @@ fn review_verdicts_for_request(
 ) -> Result<Vec<ReviewVerdictRow>, HmcmError> {
     let mut st = conn.prepare(
         "SELECT request_id, reviewer, session_id, model_label, decision,
-                confidence, reasons, missing_evidence, latency_ms, ts
+                confidence, reasons, missing_evidence, latency_ms, ts, binding
          FROM review_verdicts WHERE request_id=?1 ORDER BY ts",
     )?;
     let rows = st
@@ -1151,6 +1178,7 @@ fn review_verdicts_for_request(
                 missing_evidence: r.get(7)?,
                 latency_ms: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
                 ts: hmcm_core::clock::Timestamp(r.get(9)?),
+                binding: r.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

@@ -41,7 +41,11 @@
 //! - `quarantine_move_safe` is `false` everywhere (the rename-probe +
 //!   per-volume qroot fact pipeline is not assembled) ⇒ UNCERTAIN
 //!   candidates stay preserve-only this cycle.
-//! - `agent_sessions`, `review_*`, `replay`, `verify` stay E_CAP.
+//! - `agent_sessions`, `replay`, `verify` stay E_CAP. `review_*` dispatch
+//!   via the §23.8 CliDispatcher (bead 54y step 2): advisory-only,
+//!   approval never mutates a Verdict (SI-8 ratchet); the plan
+//!   consumption gate revalidates binding + TTL + fresh decide() before
+//!   a review-required candidate may enter a plan.
 //! - `lease_acquire ttl_secs` accepted but ignored — `LeaseManager`
 //!   derives TTL from `LeaseConfig`.
 //! - `--config` is not plumbed into `run_daemon` (pre-existing run.rs
@@ -61,9 +65,11 @@ use hmcm_core::clock::SharedClock;
 use hmcm_core::traits::{FsEvent, FsOps, Pal, ProcOps, ProcPathRef, VolumeOps};
 use hmcm_core::verdict::ProcRelation as VerdictProcRelation;
 use hmcm_core::volume::Trigger;
+use hmcm_core::clock::Timestamp;
 use hmcm_core::{
     Certainty, CleanOp, Coverage, DeletionUnit, EntryKind, Lease, LeaseKind, Mode,
-    PartialPolicy, Plan, PlanItem, PressureLevel, SkippedItem, TccCoverage,
+    PartialPolicy, Plan, PlanItem, PressureLevel, ReviewLevel, SkipReason, SkippedItem,
+    TccCoverage, Verdict,
 };
 use hmcm_exec::{
     never_cancel, ExecEngine, ExecLimits, ExecRequest, ExecWorker, L4Hooks, NoQuarantine,
@@ -77,11 +83,16 @@ use hmcm_scan::evidence::{
 };
 use hmcm_scan::forecast::{ForecastConfig, ForecasterPool, HeadroomSample};
 use hmcm_scan::pressure::PressureConfig as ScanPressureConfig;
+use hmcm_scan::review::{
+    self, aggregate_quorum, binding as review_binding, collect_requests, prompts_sha256,
+    quorum_annotation, quorum_for, CliDispatcher, QuorumOutcome, ReviewPrompts,
+};
 use hmcm_scan::stowaway::{self, StowawayConfig};
 use hmcm_scan::veto::{ClassAssessment, DecisionCtx, PathProbe, PolicyView, StowawayScan};
 use hmcm_scan::walker::{scan_root, ProcSweep};
 use hmcm_scan::walkfd::WalkConfig;
 use hmcm_store::recover::{has_blocking_recovery, reconcile_journal, FsProbe, JournalRecovery};
+use hmcm_store::rows::{ReviewRequestRow, ReviewVerdictRow};
 
 use crate::ipc::{self, codes, CommandHandler, EventBus, IpcError, Request};
 use crate::monitor::{self, DegradationLevel, MonitorSample, MonitorState};
@@ -91,7 +102,7 @@ use hmcm::agent::{
     LeaseConfig as AgentLeaseConfig, LeaseIpcHandlers, LeaseManager, ScanHint, ScanHintSink,
 };
 use hmcm::policy::regret_events::{self, RegretSignal};
-use hmcm::policy::schema::GuardianConfig;
+use hmcm::policy::schema::{GuardianConfig, ReviewConfig};
 use hmcm::policy::{self, CellKey, Policy, WatchOutcome};
 use hmcm::scheduler::{
     self, Capability, CycleTracker, DirtyRoots, PauseScope, PauseSet, ScanKind, SchedulerConfig,
@@ -133,6 +144,10 @@ pub struct DaemonShared {
     pub rejected_plans: HashSet<String>,
     /// candidate_id → serialized EvidenceBundle (bounded) for `show`.
     pub evidence: HashMap<String, Value>,
+    /// candidate_id → (bundle, verdict) for review dispatch + the plan
+    /// consumption gate (54y step 2). Bounded like `evidence` (4096-cap
+    /// deque semantics in the scan publish step).
+    pub review_bundles: HashMap<String, (hmcm_core::EvidenceBundle, Verdict)>,
     /// Paths referenced by pending plan items (H-gate: plan_referenced).
     pub plan_referenced: HashSet<PathBuf>,
     /// candidate_id → cancel token for in-flight exec ops.
@@ -752,6 +767,7 @@ impl Daemon {
             plans: VecDeque::new(),
             rejected_plans: HashSet::new(),
             evidence: HashMap::new(),
+            review_bundles: HashMap::new(),
             plan_referenced: HashSet::new(),
             cancels: HashMap::new(),
             scan_history: VecDeque::new(),
@@ -1902,6 +1918,15 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     let mut ev_cleared = false;
     let mut ev_deque: std::collections::VecDeque<(String, Value)> =
         std::collections::VecDeque::with_capacity(4096);
+    // 54y step 2: (bundle, verdict) clones for review dispatch + the
+    // plan consumption gate, published beside ev_deque under the same
+    // 4096 cap. Zero cost when no class requires review (still cloned —
+    // bounded, and only for candidates carrying a verdict).
+    let mut rev_deque: std::collections::VecDeque<(
+        String,
+        hmcm_core::EvidenceBundle,
+        Verdict,
+    )> = std::collections::VecDeque::with_capacity(4096);
     let mut skipped: Vec<SkippedItem> = Vec::new();
     let mut plan_items: Vec<PlanItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -2170,9 +2195,25 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             let bundle_bytes = bundle.allocated_bytes;
 
 
+            // 54y step 2 consumption gate: a review-required candidate
+            // enters a plan ONLY with a stored Approved outcome whose
+            // binding matches a recomputation from THIS bundle+verdict,
+            // inside both TTLs, and a fresh decide() re-pass yielding the
+            // same tier/vetoes. Any failure → skip ReviewPartial. The
+            // gate is read-only — approval never mutates the Verdict.
+            let review_gate_failed = verdict.requires_review != ReviewLevel::None
+                && !review_approved_for(
+                    &ctx.store,
+                    &bundle,
+                    &verdict,
+                    &cid,
+                    &policy_version,
+                    &ctx.guardian.review,
+                    collected_at,
+                );
             // Plan item ONLY for safe_eligible candidates with a
             // constructible op (fingerprint required).
-            if verdict.tier == hmcm_core::Tier::Safe && verdict.safe_eligible {
+            if verdict.tier == hmcm_core::Tier::Safe && verdict.safe_eligible && !review_gate_failed {
                 if let Some(fp) = bundle_fp.clone() {
                     let op = CleanOp::DeleteTree {
                         path: bundle_canon.clone(),
@@ -2198,16 +2239,25 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                     });
                 }
             } else {
-                let reason = verdict
-                    .vetoes
-                    .first()
-                    .copied()
-                    .unwrap_or(hmcm_core::SkipReason::ProtectedClass);
+                let reason = if review_gate_failed {
+                    SkipReason::ReviewPartial
+                } else {
+                    verdict
+                        .vetoes
+                        .first()
+                        .copied()
+                        .unwrap_or(hmcm_core::SkipReason::ProtectedClass)
+                };
                 skipped.push(SkippedItem {
                     candidate_id: cid.clone(),
                     path: bundle_canon.clone(),
                     reason,
-                    detail: verdict.basis.clone(),
+                    detail: if review_gate_failed {
+                        "review approval missing, stale, or binding-mismatched — deferred (ReviewPartial); approval is advisory and never mutates the verdict"
+                            .into()
+                    } else {
+                        verdict.basis.clone()
+                    },
                 });
             }
 
@@ -2224,11 +2274,13 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 ev_len = 0;
                 ev_cleared = true;
                 ev_deque.clear();
+                rev_deque.clear();
             }
             if let Ok(j) = &bundle_json_res {
                 ev_deque.push_back((cid.clone(), j.clone()));
                 ev_len += 1;
             }
+            rev_deque.push_back((cid.clone(), bundle.clone(), verdict.clone()));
             let mut cv = to_ledger_candidate(&bundle, &verdict, &cid, "");
             if let Some(o) = cv.as_object_mut() {
                 o.insert("cycle_id".into(), json!(ctx.cycle_id));
@@ -2363,6 +2415,10 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         }
         for (cid, j) in ev_deque.drain(..) {
             s.evidence.insert(cid, j);
+        }
+        // 54y step 2: same tail-batch semantics as `evidence` above.
+        for (cid, b, v) in rev_deque.drain(..) {
+            s.review_bundles.insert(cid, (b, v));
         }
         if let Some(p) = &plan {
             s.plans.push_back(p.clone());
@@ -2739,6 +2795,250 @@ fn class_assessment(c: &classify::Classification) -> ClassAssessment {
 }
 
 // ---------------------------------------------------------------------------
+// Review dispatch + consumption gate (bead 54y step 2, spec §23.8 / SI-8)
+// ---------------------------------------------------------------------------
+
+/// Reviewer prompt pair from `review.prompts.<key>` (keys `forensic` /
+/// `risk`, see policies/guardian.example.yaml). Missing prompts fall back
+/// to empty text — the binding hash still pins whatever was dispatched,
+/// and an empty prompt can only produce abstains downstream.
+fn review_prompts_for(cfg: &ReviewConfig) -> ReviewPrompts {
+    ReviewPrompts {
+        forensic: cfg
+            .prompts
+            .get("forensic")
+            .cloned()
+            .unwrap_or_default(),
+        risk: cfg.prompts.get("risk").cloned().unwrap_or_default(),
+    }
+}
+
+/// Effective quorum rule (54y step 2 — ONE coherent rule): the per-class
+/// `ReviewLevel` from `classes.review.<class>` WINS — `decide()` already
+/// folded it into `verdict.requires_review`, and `quorum_for` maps
+/// Single→1 / Dual→2. `review.quorum` in guardian.yaml is the DEFAULT
+/// when a class is marked Dual (the level selects dual review; the
+/// config value sizes the reviewer pool that must approve — `collect_
+/// requests` requests exactly `quorum_for(Dual)=2` approvals from the
+/// configured pool, and the loader already enforces
+/// `review.quorum <= len(reviewers)`). Config values outside 1..=2
+/// clamp to the level's quorum so a misconfigured pool can never
+/// silently lower the bar below the class level.
+fn effective_reviewers(
+    cfg: &ReviewConfig,
+    level: ReviewLevel,
+) -> (Vec<String>, u32) {
+    let want = quorum_for(level);
+    let pool: Vec<String> = if cfg.reviewers.is_empty() {
+        vec!["claude".into(), "codex".into()]
+    } else {
+        cfg.reviewers.clone()
+    };
+    // Dual ⇒ the config quorum sizes how many of the pool must approve,
+    // clamped to [level quorum, pool len]; Single ⇒ first reviewer only.
+    let n = match level {
+        ReviewLevel::Dual => (cfg.quorum.max(want).min(pool.len() as u32)) as usize,
+        ReviewLevel::Single => 1usize.min(pool.len()),
+        ReviewLevel::None => 0,
+    };
+    (pool.into_iter().take(n).collect(), want)
+}
+
+/// Recompute the review binding for a candidate exactly as dispatch
+/// built it (54y step 1 `binding()`), from the CURRENT config. Used by
+/// both the dispatcher (via `collect_requests`) and the consumption
+/// gate, so the two can never drift apart.
+fn recompute_binding(
+    bundle: &hmcm_core::EvidenceBundle,
+    verdict: &Verdict,
+    candidate_id: &str,
+    policy_version: &str,
+    cfg: &ReviewConfig,
+) -> Result<(String, Vec<String>, u32, String), String> {
+    let prompts = review_prompts_for(cfg);
+    let psha = prompts_sha256(&prompts);
+    let (reviewers, quorum) = effective_reviewers(cfg, verdict.requires_review);
+    let eh = review::evidence_hash(bundle, policy_version, &psha)
+        .map_err(|e| format!("evidence hash: {e}"))?;
+    // Proposed op kind must match the dispatcher's derivation — the
+    // binding recomputation in the gate uses the same literal the
+    // dispatch handler passes to collect_requests. ponytail: the
+    // delete_tree default is the only op the scan plan builder emits;
+    // derive from the op kind_for equivalent when worktree/tool-native
+    // plan items land.
+    let bind = review_binding(
+        candidate_id,
+        &eh,
+        verdict,
+        "delete_tree",
+        policy_version,
+        &psha,
+        &reviewers,
+        quorum,
+    );
+    Ok((bind, reviewers, quorum, psha))
+}
+
+/// §23.8 consumption gate (54y step 2): true iff a stored review outcome
+/// APPROVED this exact binding, `now` is before
+/// `min(expires_at, approved_at + approval_ttl_secs)`, and a fresh
+/// `decide()` re-pass over the stored bundle yields the same tier and
+/// vetoes. Approval NEVER mutates the Verdict (advisory ratchet, SI-8) —
+/// this function is read-only on both.
+/// Honest limit of the re-pass: it runs on a MINIMAL ctx (stored bundle +
+/// default probe/policy), not the scan-cycle ctx, so it is structurally
+/// more conservative than the brief's "same tier/vetoes" — it can only
+/// ever REFUSE more. Exact parity needs the cycle ctx persisted beside
+/// the bundle (follow-up); until then a review-approved SAFE candidate
+/// whose facts shifted enough to change the minimal-ctx verdict is
+/// deferred, never planned.
+fn review_approved_for(
+    store: &hmcm_store::Store,
+    bundle: &hmcm_core::EvidenceBundle,
+    verdict: &Verdict,
+    candidate_id: &str,
+    policy_version: &str,
+    cfg: &ReviewConfig,
+    now: Timestamp,
+) -> bool {
+    if verdict.requires_review == ReviewLevel::None {
+        return true; // no review required — gate is not consulted
+    }
+    // Advisory ratchet floor: review can never plan PROTECTED/UNKNOWN or
+    // vetoed candidates, whatever the reviewers said.
+    if verdict.tier == hmcm_core::Tier::Protected
+        || verdict.tier == hmcm_core::Tier::Unknown
+        || !verdict.vetoes.is_empty()
+    {
+        return false;
+    }
+    let Ok((bind, _, _, _)) = recompute_binding(bundle, verdict, candidate_id, policy_version, cfg)
+    else {
+        return false;
+    };
+    let Ok(Some(row)) = store.review_request_get(&bind) else {
+        return false;
+    };
+    if row.status != "approved" {
+        return false;
+    }
+    let Some(approved_at) = row.approved_at else {
+        return false;
+    };
+    // Stored binding column must match the recomputed binding (rows
+    // written before the binding column existed fail closed).
+    if row.binding.as_deref() != Some(bind.as_str()) {
+        return false;
+    }
+    let approval_deadline =
+        approved_at.add(Duration::from_secs(cfg.approval_ttl_secs.max(1)));
+    let deadline = row.expires_at.min(approval_deadline);
+    if now >= deadline {
+        return false;
+    }
+    // Fresh decide() re-pass: same tier + same vetoes, or the world moved.
+    // ponytail: minimal ctx (stored bundle + default probe); when the
+    // full scan-cycle ctx is persisted beside the bundle, re-pass with it
+    // for exact parity.
+    let fresh = fresh_decide_for_gate(bundle, verdict);
+    fresh.tier == verdict.tier && fresh.vetoes == verdict.vetoes
+}
+
+/// Minimal-context decide() re-pass for the consumption gate. The stored
+/// bundle carries the scan-time facts; probe/coverage defaults are
+/// conservative (they can only ADD vetoes, never remove the stored ones).
+fn fresh_decide_for_gate(
+    bundle: &hmcm_core::EvidenceBundle,
+    _stored: &Verdict,
+) -> Verdict {
+    use hmcm_scan::veto::StaticPolicy;
+    // SAFETY of the unwrap: none — decide() is total/pure.
+    let ctx = DecisionCtx {
+        now: bundle.collected_at,
+        mode: Mode::Enforce,
+        home: bundle.path.ancestors().last().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")),
+        admitted_roots: vec![bundle
+            .canonical
+            .ancestors()
+            .find(|p| p.is_dir())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| bundle.canonical.clone())],
+        coverage: bundle.coverage.clone(),
+        suspended_categories: HashSet::new(),
+        tcc_gated_roots: vec![],
+        open_files: vec![],
+        open_files_index: None,
+        lease_index: vec![],
+        stowaway: StowawayScan::NotRun,
+        worktree_state: None,
+        probe: PathProbe {
+            exists: Some(true),
+            identity_available: bundle.fingerprint.is_some(),
+            canonical_ok: true,
+            escapes_admitted_roots: false,
+            no_symlink_components: true,
+            ancestor_has_protect_marker: false,
+        },
+        policy: Arc::new(StaticPolicy::default()),
+        quarantine_move_safe: false,
+        volume_avail_bytes: u64::MAX,
+        volume_reserve_bytes: 0,
+        fs_idle_days: 0.0,
+        plan_referenced: false,
+        class: ClassAssessment {
+            identified: bundle.fingerprint.is_some(),
+            certainty: Certainty::Likely,
+            confidence: 0.5,
+            deterministic: false,
+            class_name: Some(bundle.category.as_str().to_string()),
+            adapter_id: None,
+            tool_native_prune: false,
+            descendant_audit_clean: false,
+            descendant_audit_within_budget: false,
+            concurrent_use_tolerant: false,
+            tolerates_degraded_coverage: false,
+        },
+    };
+    decide(bundle, &ctx)
+}
+
+/// Run one §23.8 quorum CONCURRENTLY under the configured
+/// `max_concurrency` bound: forensic → reviewers[0], risk →
+/// reviewers[1] (positional roles in CliDispatcher), spawned as scoped
+/// threads in waves of at most `bound`. Aggregation is the pure
+/// `aggregate_quorum` — concurrency changes nothing about the outcome.
+fn run_quorum_concurrent<D>(
+    dispatcher: &D,
+    req: &review::ReviewRequest,
+    now: Timestamp,
+    max_concurrency: usize,
+) -> review::QuorumReport
+where
+    D: review::ReviewDispatcher + Sync,
+{
+    use std::sync::mpsc;
+    let bound = max_concurrency.max(1);
+    let mut responses = Vec::with_capacity(req.reviewers.len());
+    for wave in req.reviewers.chunks(bound) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for reviewer in wave {
+                let tx = tx.clone();
+                let scoped = req.for_reviewer(reviewer);
+                scope.spawn(move || {
+                    let _ = tx.send(dispatcher.dispatch(&scoped));
+                });
+            }
+        });
+        // Scope joined all wave threads; their senders are dropped.
+        for r in rx.iter() {
+            responses.push(r);
+        }
+    }
+    aggregate_quorum(req, &responses, now)
+}
+
+// ---------------------------------------------------------------------------
 // IPC dispatcher
 // ---------------------------------------------------------------------------
 
@@ -2834,10 +3134,8 @@ impl CommandHandler for DaemonDispatcher {
                 codes::E_CAP,
                 "session poller not wired (agent session-poller bead pending)",
             )),
-            "review_request" | "review_status" => Err(IpcError::protocol(
-                codes::E_CAP,
-                "review dispatcher not wired (reviewer backends pending)",
-            )),
+            "review_request" => self.review_request(req),
+            "review_status" => self.review_status(req),
             "regret_report" => self.regret_report(),
             "replay" => Err(IpcError::protocol(
                 codes::E_CAP,
@@ -3056,6 +3354,254 @@ impl DaemonDispatcher {
             }
         }
         Ok(submitted)
+    }
+
+    /// `review_request` (54y step 2): build §23.8 requests for candidates
+    /// with `requires_review != None`, dispatch forensic→reviewers[0] +
+    /// risk→reviewers[1] CONCURRENTLY (bounded by
+    /// `review.max_concurrency`), persist request + verdicts via the
+    /// existing store commands, set status, ledger-append the quorum
+    /// annotation. Approval is ADVISORY ONLY (SI-8) — nothing here
+    /// mutates a Verdict; the plan consumption gate is the only consumer.
+    ///
+    /// Blocking: dispatches run reviewer CLIs (≤120s each, bounded
+    /// concurrency), so this handler blocks its connection task for the
+    /// quorum duration — the reply IS the completed report. The IPC
+    /// serve loop is per-connection spawned, so other clients are
+    /// unaffected.
+    fn review_request(&self, req: &Request) -> Result<Value, IpcError> {
+        let d = &self.daemon;
+        let candidate_ids: Vec<String> = req
+            .args
+            .get("candidate_ids")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidate_ids.is_empty() {
+            return Err(IpcError::protocol(
+                codes::E_ARG,
+                "review_request requires candidate_ids",
+            ));
+        }
+        let (cfg, policy_version) = {
+            let s = d.shared.lock().unwrap();
+            (s.policy.config.review.clone(), s.policy.policy_version())
+        };
+        if !cfg.enabled {
+            return Err(IpcError::protocol(
+                codes::E_CAP,
+                "review disabled in policy (review.enabled=false)",
+            ));
+        }
+        // Gather (bundle, verdict) from the bounded review cache.
+        let gathered: Vec<(String, hmcm_core::EvidenceBundle, Verdict)> = {
+            let s = d.shared.lock().unwrap();
+            candidate_ids
+                .iter()
+                .filter_map(|id| {
+                    s.review_bundles
+                        .get(id)
+                        .map(|(b, v)| (id.clone(), b.clone(), v.clone()))
+                })
+                .collect()
+        };
+        if gathered.is_empty() {
+            return Err(IpcError::protocol(
+                codes::E_NOTFOUND,
+                "none of the candidate_ids are known to this daemon cycle",
+            ));
+        }
+        let now = d.clock.wall();
+        let prompts = review_prompts_for(&cfg);
+        let psha = prompts_sha256(&prompts);
+        let ttl = Duration::from_secs(cfg.request_ttl_secs.max(300));
+        let dispatcher = CliDispatcher::production(prompts.clone());
+        let logging = review::LoggingDispatcher { inner: dispatcher };
+        let max_conc = cfg.max_concurrency.max(1) as usize;
+
+        let mut reports = Vec::new();
+        for (cid, bundle, verdict) in &gathered {
+            if verdict.requires_review == ReviewLevel::None {
+                continue; // nothing to review; collect_requests would skip too
+            }
+            let (reviewers, _want) = effective_reviewers(&cfg, verdict.requires_review);
+            let rc = review::ReviewCandidate {
+                id: cid.as_str(),
+                bundle,
+                verdict,
+                proposed_op_kind: "delete_tree", // matches the plan builder's only op today
+            };
+            let reqs = collect_requests(
+                std::slice::from_ref(&rc),
+                &reviewers,
+                now,
+                ttl,
+                &policy_version,
+                &prompts,
+            )
+            .map_err(|e| IpcError::Frame(format!("review request build: {e}")))?;
+            for rreq in reqs {
+                // Persist pending BEFORE dispatch so a crash mid-quorum
+                // leaves an auditable pending row, not a silent gap.
+                let row = ReviewRequestRow {
+                    id: rreq.id.clone(),
+                    ts: rreq.ts,
+                    evidence_hash: rreq.evidence_hash.clone(),
+                    candidate_ids: rreq.candidate_ids.clone(),
+                    bundle_json: serde_json::to_string(&rreq.bundle)
+                        .unwrap_or_else(|_| "{}".into()),
+                    status: "pending".into(),
+                    quorum_needed: rreq.quorum,
+                    expires_at: rreq.expires_at,
+                    policy_version: Some(rreq.policy_version.clone()),
+                    prompt_sha256: Some(rreq.prompt_sha256.clone()),
+                    binding: Some(rreq.id.clone()),
+                    reviewers_json: Some(
+                        serde_json::to_string(&rreq.reviewers).unwrap_or_default(),
+                    ),
+                    approved_at: None,
+                    assurance: "same_host".into(),
+                };
+                d.store
+                    .review_request_upsert(row)
+                    .map_err(|e| IpcError::protocol(codes::E_JOURNAL, e.to_string()))?;
+
+                let report =
+                    run_quorum_concurrent(&logging, &rreq, now, max_conc);
+                // Persist every response (first vote wins at the store).
+                for resp in &report.responses {
+                    let _ = d.store.review_verdict_upsert(ReviewVerdictRow {
+                        request_id: resp.request_id.clone(),
+                        reviewer: resp.reviewer.clone(),
+                        session_id: None,
+                        model_label: Some(resp.reviewer.clone()),
+                        decision: resp.vote.as_str().into(),
+                        confidence: resp.confidence,
+                        reasons: resp.reasons.clone(),
+                        missing_evidence: resp.missing_evidence.clone(),
+                        latency_ms: resp.latency_ms,
+                        ts: resp.ts,
+                        binding: Some(rreq.id.clone()),
+                    });
+                }
+                let status = match report.outcome {
+                    QuorumOutcome::Approved => "approved",
+                    QuorumOutcome::Rejected => "rejected",
+                    QuorumOutcome::Partial => "partial",
+                };
+                // approved_at is only stamped on approval (gate TTL base);
+                // upsert the full row again so the stored row carries it.
+                if report.outcome == QuorumOutcome::Approved {
+                    let mut done = ReviewRequestRow {
+                        id: rreq.id.clone(),
+                        ts: rreq.ts,
+                        evidence_hash: rreq.evidence_hash.clone(),
+                        candidate_ids: rreq.candidate_ids.clone(),
+                        bundle_json: serde_json::to_string(&rreq.bundle)
+                            .unwrap_or_else(|_| "{}".into()),
+                        status: "approved".into(),
+                        quorum_needed: rreq.quorum,
+                        expires_at: rreq.expires_at,
+                        policy_version: Some(rreq.policy_version.clone()),
+                        prompt_sha256: Some(rreq.prompt_sha256.clone()),
+                        binding: Some(rreq.id.clone()),
+                        reviewers_json: Some(
+                            serde_json::to_string(&rreq.reviewers)
+                                .unwrap_or_default(),
+                        ),
+                        approved_at: Some(now),
+                        assurance: "same_host".into(),
+                    };
+                    done.status = status.into();
+                    let _ = d.store.review_request_upsert(done);
+                } else {
+                    let _ = d.store.review_request_set_status(&rreq.id, status);
+                }
+                // Ledger-append the quorum annotation (advisory ratchet
+                // text included; request/binding ids for audit joins).
+                let mut ann = quorum_annotation(&report)
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                ann.insert("candidate_id".into(), json!(cid));
+                ann.insert("binding".into(), json!(rreq.id));
+                let _ = d
+                    .store
+                    .ledger_append("review_quorum", ann, true);
+                reports.push(json!({
+                    "request_id": rreq.id,
+                    "candidate_id": cid,
+                    "evidence_hash": rreq.evidence_hash,
+                    "outcome": report.outcome.as_str(),
+                    "approve": report.approve,
+                    "reject": report.reject,
+                    "abstain": report.abstain,
+                    "timeouts": report.timeouts,
+                    "expires_at": rreq.expires_at.as_millis(),
+                    "advisory_only": true,
+                }));
+            }
+        }
+        Ok(json!({
+            "reports": reports,
+            "requested": gathered.len(),
+            "prompt_sha256": psha,
+            "policy_version": policy_version,
+        }))
+    }
+
+    /// `review_status`: read back the stored request + verdicts (and the
+    /// aggregated outcome) by request/binding id.
+    fn review_status(&self, req: &Request) -> Result<Value, IpcError> {
+        let d = &self.daemon;
+        let rid = req
+            .args
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if rid.is_empty() {
+            return Err(IpcError::protocol(
+                codes::E_ARG,
+                "review_status requires request_id",
+            ));
+        }
+        let row = d
+            .store
+            .review_request_get(rid)
+            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, e.to_string()))?
+            .ok_or_else(|| IpcError::protocol(codes::E_NOTFOUND, "review request not found"))?;
+        let verdicts = d
+            .store
+            .review_verdicts_for_request(rid)
+            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, e.to_string()))?;
+        Ok(json!({
+            "request_id": row.id,
+            "binding": row.binding,
+            "status": row.status,
+            "outcome": row.status,
+            "evidence_hash": row.evidence_hash,
+            "candidate_ids": row.candidate_ids,
+            "quorum_needed": row.quorum_needed,
+            "policy_version": row.policy_version,
+            "prompt_sha256": row.prompt_sha256,
+            "approved_at": row.approved_at.map(|t| t.as_millis()),
+            "expires_at": row.expires_at.as_millis(),
+            "assurance": row.assurance,
+            "verdicts": verdicts.iter().map(|v| json!({
+                "reviewer": v.reviewer,
+                "decision": v.decision,
+                "confidence": v.confidence,
+                "reasons": v.reasons,
+                "missing_evidence": v.missing_evidence,
+                "latency_ms": v.latency_ms,
+                "ts": v.ts.as_millis(),
+                "binding": v.binding,
+            })).collect::<Vec<_>>(),
+        }))
     }
 
     fn approve(&self, req: &Request) -> Result<Value, IpcError> {
@@ -3816,6 +4362,81 @@ mod tests {
         let a = vec![row(1, 1, "/r/a", 1), row(1, 2, "/r/b", 2)];
         let b = vec![row(1, 2, "/r/b", 2), row(1, 1, "/r/a", 1)];
         assert_eq!(sweep_rows_fingerprint(&a), sweep_rows_fingerprint(&b));
+    }
+
+    // ---- 54y step 2: review quorum rule + binding determinism -----------
+
+    fn review_cfg() -> ReviewConfig {
+        ReviewConfig {
+            prompts: [
+                ("forensic".to_string(), "FORENSIC".to_string()),
+                ("risk".to_string(), "RISK".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..ReviewConfig::default()
+        }
+    }
+
+    fn gated_verdict(level: ReviewLevel) -> Verdict {
+        Verdict {
+            tier: hmcm_core::Tier::Safe,
+            certainty: Certainty::Definite,
+            confidence: 0.9,
+            basis: "SAFE: test basis, vetoes=0, never auto-managed claims".into(),
+            alternatives: vec![],
+            factors: vec![],
+            vetoes: vec![],
+            requires_review: level,
+            safe_eligible: true,
+            quarantine_eligible: false,
+            policy_rule_id: None,
+        }
+    }
+
+    fn gated_bundle() -> hmcm_core::EvidenceBundle {
+        hmcm_core::EvidenceBundle {
+            path: PathBuf::from("/tmp/hmcm-test/target"),
+            canonical: PathBuf::from("/tmp/hmcm-test/target"),
+            category: hmcm_core::ArtifactCategory::new("rust_target"),
+            collected_at: Timestamp::from_millis(1_000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn effective_quorum_level_wins_config_sizes_pool() {
+        let cfg = review_cfg(); // quorum=2, reviewers=[claude, codex]
+        let (pool, want) = effective_reviewers(&cfg, ReviewLevel::Dual);
+        assert_eq!(want, 2);
+        assert_eq!(pool, vec!["claude".to_string(), "codex".to_string()]);
+        let (pool, want) = effective_reviewers(&cfg, ReviewLevel::Single);
+        assert_eq!(want, 1);
+        assert_eq!(pool, vec!["claude".to_string()]);
+        // Config quorum ABOVE the level still requests only the level's
+        // approvals from the pool head — the bar never drops below the
+        // class level, and the pool never grows past `reviewers`.
+        let mut big = review_cfg();
+        big.quorum = 3;
+        let (pool, want) = effective_reviewers(&big, ReviewLevel::Dual);
+        assert_eq!(want, 2);
+        assert!(pool.len() <= big.reviewers.len());
+    }
+
+    #[test]
+    fn recomputed_binding_is_stable_and_level_sensitive() {
+        let cfg = review_cfg();
+        let b = gated_bundle();
+        let v = gated_verdict(ReviewLevel::Dual);
+        let (bind1, _, _, psha1) = recompute_binding(&b, &v, "cand-1", "pol-v1", &cfg).unwrap();
+        let (bind2, _, _, _) = recompute_binding(&b, &v, "cand-1", "pol-v1", &cfg).unwrap();
+        assert_eq!(bind1, bind2);
+        assert_eq!(bind1.len(), 64);
+        assert_eq!(psha1.len(), 64);
+        let v_single = gated_verdict(ReviewLevel::Single);
+        let (bind3, _, _, _) =
+            recompute_binding(&b, &v_single, "cand-1", "pol-v1", &cfg).unwrap();
+        assert_ne!(bind1, bind3, "review level is part of the binding");
     }
 
     #[test]

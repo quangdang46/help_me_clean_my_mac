@@ -66,7 +66,35 @@ impl Db {
             }
         }
         conn.execute_batch(include_str!("schema.sql"))?;
+        Self::migrate_review_columns(&conn)?;
         Ok((Db { conn }, rebuilt))
+    }
+
+    /// Bead 54y step 2: additive review-binding columns for pre-existing
+    /// indexes (the live ~1.9G index predates them; `CREATE TABLE IF NOT
+    /// EXISTS` never adds columns to an existing table). Same pattern as
+    /// hmcm-quarantine `ensure_v2_columns`: ADD COLUMN, duplicate-column
+    /// error ⇒ already present. Metadata-only on SQLite — no row rewrite,
+    /// bounded by schema size, safe to run on every open.
+    fn migrate_review_columns(conn: &Connection) -> Result<(), HmcmError> {
+        for (table, col, ty) in [
+            ("review_requests", "policy_version", "TEXT"),
+            ("review_requests", "prompt_sha256", "TEXT"),
+            ("review_requests", "binding", "TEXT"),
+            ("review_requests", "reviewers_json", "TEXT"),
+            ("review_requests", "approved_at", "INTEGER"),
+            ("review_requests", "assurance", "TEXT NOT NULL DEFAULT 'same_host'"),
+            ("review_verdicts", "binding", "TEXT"),
+        ] {
+            let sql = format!("ALTER TABLE {table} ADD COLUMN {col} {ty}");
+            if let Err(e) = conn.execute(&sql, []) {
+                let msg = e.to_string();
+                if !(msg.contains("duplicate column") || msg.contains("already exists")) {
+                    return Err(HmcmError::Sqlite(e));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn conn(&self) -> &Connection {
