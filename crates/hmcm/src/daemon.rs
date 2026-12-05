@@ -148,7 +148,14 @@ pub struct DaemonShared {
     /// candidate_id → (bundle, verdict) for review dispatch + the plan
     /// consumption gate (54y step 2). Bounded like `evidence` (4096-cap
     /// deque semantics in the scan publish step).
-    pub review_bundles: HashMap<String, (hmcm_core::EvidenceBundle, Verdict)>,
+    pub review_bundles: HashMap<
+        String,
+        (
+            hmcm_core::EvidenceBundle,
+            Verdict,
+            hmcm_scan::veto::ClassAssessment,
+        ),
+    >,
     /// Paths referenced by pending plan items (H-gate: plan_referenced).
     pub plan_referenced: HashSet<PathBuf>,
     /// candidate_id → cancel token for in-flight exec ops.
@@ -1993,6 +2000,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         String,
         hmcm_core::EvidenceBundle,
         Verdict,
+        hmcm_scan::veto::ClassAssessment,
     )> = std::collections::VecDeque::with_capacity(4096);
     let mut skipped: Vec<SkippedItem> = Vec::new();
     let mut plan_items: Vec<PlanItem> = Vec::new();
@@ -2245,11 +2253,19 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 volume_reserve_bytes: guardian.exec.volume_reserve_bytes,
                 fs_idle_days: guardian.classify.fs_idle_days as f64,
                 plan_referenced: plan_refs.contains(&bundle.canonical),
-                class: assessment,
+                class: assessment.clone(),
             };
             let verdict = decide(&bundle, &ctx_d);
 
-            let cid = format!("cand-{}", uuid::Uuid::now_v7().simple());
+            // Bead xir: stable candidate identity derived from the
+            // artifact's physical identity — the same tree across scans
+            // keeps the same cid, so a stored review approval (bound to
+            // cid + stable evidence hash) can be consumed by a later
+            // scan's plan. A replaced artifact (new ino/link_id) gets a
+            // new cid and the old approval cannot apply. Ledger records
+            // remain append-only; uniqueness across cycles comes from
+            // (cid, cycle) joins, not cid freshness.
+            let cid = stable_candidate_id(&bundle);
             let bundle_json_res = bundle_to_json(&bundle);
             let bundle_json = bundle_json_res
                 .as_ref()
@@ -2273,6 +2289,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                     &ctx.store,
                     &bundle,
                     &verdict,
+                    &assessment,
                     &cid,
                     &policy_version,
                     &ctx.guardian.review,
@@ -2372,7 +2389,12 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 ev_deque.push_back((cid.clone(), j.clone()));
                 ev_len += 1;
             }
-            rev_deque.push_back((cid.clone(), bundle.clone(), verdict.clone()));
+            rev_deque.push_back((
+                cid.clone(),
+                bundle.clone(),
+                verdict.clone(),
+                assessment.clone(),
+            ));
             let mut cv = to_ledger_candidate(&bundle, &verdict, &cid, "");
             if let Some(o) = cv.as_object_mut() {
                 o.insert("cycle_id".into(), json!(ctx.cycle_id));
@@ -2497,6 +2519,20 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         let _ = ctx.store.ledger_append("plan", m, true);
     }
 
+    // Bead xir: snapshot this cycle's review-gated candidates BEFORE the
+    // publish drain, for the scheduler auto-dispatch after publish.
+    let auto_review_gathered: Vec<(String, hmcm_core::EvidenceBundle, Verdict)> =
+        if guardian.review.enabled {
+            rev_deque
+                .iter()
+                .filter(|(_, _, v, _)| v.requires_review != ReviewLevel::None)
+                .take(AUTO_REVIEW_PER_CYCLE)
+                .map(|(cid, b, v, _a)| (cid.clone(), b.clone(), v.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
     // ---- publish results -----------------------------------------------
     let summary = {
         let mut s = ctx.shared.lock().unwrap();
@@ -2509,8 +2545,8 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             s.evidence.insert(cid, j);
         }
         // 54y step 2: same tail-batch semantics as `evidence` above.
-        for (cid, b, v) in rev_deque.drain(..) {
-            s.review_bundles.insert(cid, (b, v));
+        for (cid, b, v, a) in rev_deque.drain(..) {
+            s.review_bundles.insert(cid, (b, v, a));
         }
         if let Some(p) = &plan {
             s.plans.push_back(p.clone());
@@ -2550,6 +2586,16 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         }
         summ
     };
+
+    // Bead xir: scheduler auto-dispatch — a completed scan hands its
+    // review-gated candidates to the same budgets + dispatch batch the
+    // review_request IPC uses, without waiting for a CLI call. Budget
+    // exhaustion or a busy daemon-wide slot defers to the next cycle
+    // (candidates stay in review_bundles; stable cids keep approvals
+    // consumable later). Dispatch failure never fails the scan.
+    if !auto_review_gathered.is_empty() {
+        auto_dispatch_reviews(&ctx, &auto_review_gathered, collected_at);
+    }
 
     if let Some(p) = &plan {
         ctx.notify.dispatch(
@@ -2842,6 +2888,31 @@ fn ledger_bytes(store: &hmcm_store::Store) -> u64 {
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(&sha2::Sha256::digest(data)[..16])
+}
+
+/// Bead xir: `cand-<32 hex>` from canonical path + physical identity
+/// (dev/ino, preferred link_id). No fingerprint identity (should not
+/// happen for plan items) falls back to path-only — such candidates
+/// cannot build ops anyway, but ledger rows still need a stable id.
+fn stable_candidate_id(bundle: &hmcm_core::EvidenceBundle) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"hmcm-candidate-v1\x00");
+    h.update(bundle.canonical.as_os_str().as_encoded_bytes());
+    h.update(b"\x00");
+    match &bundle.fingerprint {
+        Some(fp) => {
+            if let Some(id) = &fp.identity {
+                h.update(id.dev.to_le_bytes());
+                h.update(id.ino.to_le_bytes());
+            }
+            if let Some(link) = fp.link_id {
+                h.update(link.to_le_bytes());
+            }
+        }
+        None => h.update(b"noidentity"),
+    }
+    format!("cand-{}", hex::encode(&h.finalize()[..16]))
 }
 
 fn last_headroom_bytes(shared: &Arc<Mutex<DaemonShared>>) -> u64 {
@@ -3185,17 +3256,18 @@ fn recompute_binding(
 /// `decide()` re-pass over the stored bundle yields the same tier and
 /// vetoes. Approval NEVER mutates the Verdict (advisory ratchet, SI-8) —
 /// this function is read-only on both.
-/// Honest limit of the re-pass: it runs on a MINIMAL ctx (stored bundle +
-/// default probe/policy), not the scan-cycle ctx, so it is structurally
-/// more conservative than the brief's "same tier/vetoes" — it can only
-/// ever REFUSE more. Exact parity needs the cycle ctx persisted beside
-/// the bundle (follow-up); until then a review-approved SAFE candidate
-/// whose facts shifted enough to change the minimal-ctx verdict is
-/// deferred, never planned.
+/// Honest limit of the re-pass (bead xir): it runs on a minimal ctx
+/// (bundle + real ClassAssessment + default probe/policy), not the full
+/// scan-cycle ctx (no open-file/lease indexes). Compared against this
+/// cycle's full-ctx verdict it can only REFUSE more — a fact the full
+/// ctx saw but the minimal ctx cannot makes tier/vetoes differ and the
+/// gate defers. Stable candidate_id (bead xir) makes the stored
+/// approval discoverable by a later scan of the same artifact.
 fn review_approved_for(
     store: &hmcm_store::Store,
     bundle: &hmcm_core::EvidenceBundle,
     verdict: &Verdict,
+    class: &hmcm_scan::veto::ClassAssessment,
     candidate_id: &str,
     policy_version: &str,
     cfg: &ReviewConfig,
@@ -3237,19 +3309,24 @@ fn review_approved_for(
         return false;
     }
     // Fresh decide() re-pass: same tier + same vetoes, or the world moved.
-    // ponytail: minimal ctx (stored bundle + default probe); when the
-    // full scan-cycle ctx is persisted beside the bundle, re-pass with it
-    // for exact parity.
-    let fresh = fresh_decide_for_gate(bundle, verdict);
+    // Bead xir: the re-pass uses the REAL ClassAssessment from this
+    // cycle (deterministic/audit/tool-native facts), not a fabricated
+    // minimal one that structurally demoted every SAFE to UNCERTAIN.
+    // It is still compared against this cycle's full-ctx verdict, so a
+    // minimal-ctx blind spot (no open-file/lease index) can only refuse
+    // more: any veto the full ctx found makes the tiers/vetoes differ.
+    let fresh = fresh_decide_for_gate(bundle, class);
     fresh.tier == verdict.tier && fresh.vetoes == verdict.vetoes
 }
 
-/// Minimal-context decide() re-pass for the consumption gate. The stored
-/// bundle carries the scan-time facts; probe/coverage defaults are
-/// conservative (they can only ADD vetoes, never remove the stored ones).
+/// Minimal-context decide() re-pass for the consumption gate. The bundle
+/// carries the scan-time facts and `class` is this cycle's real
+/// ClassAssessment; probe/coverage defaults stay conservative (they can
+/// only ADD vetoes relative to the full scan ctx — the caller compares
+/// against the full-ctx verdict, so a blind spot refuses, never admits).
 fn fresh_decide_for_gate(
     bundle: &hmcm_core::EvidenceBundle,
-    _stored: &Verdict,
+    class: &hmcm_scan::veto::ClassAssessment,
 ) -> Verdict {
     use hmcm_scan::veto::StaticPolicy;
     // SAFETY of the unwrap: none — decide() is total/pure.
@@ -3285,19 +3362,7 @@ fn fresh_decide_for_gate(
         volume_reserve_bytes: 0,
         fs_idle_days: 0.0,
         plan_referenced: false,
-        class: ClassAssessment {
-            identified: bundle.fingerprint.is_some(),
-            certainty: Certainty::Likely,
-            confidence: 0.5,
-            deterministic: false,
-            class_name: Some(bundle.category.as_str().to_string()),
-            adapter_id: None,
-            tool_native_prune: false,
-            descendant_audit_clean: false,
-            descendant_audit_within_budget: false,
-            concurrent_use_tolerant: false,
-            tolerates_degraded_coverage: false,
-        },
+        class: class.clone(),
     };
     decide(bundle, &ctx)
 }
@@ -3307,6 +3372,260 @@ fn fresh_decide_for_gate(
 /// reviewers[1] (positional roles in CliDispatcher), spawned as scoped
 /// threads in waves of at most `bound`. Aggregation is the pure
 /// `aggregate_quorum` — concurrency changes nothing about the outcome.
+/// ponytail: ceiling on scheduler-auto-dispatched reviews per scan
+/// cycle. The daily cycle budget is the real bound; this only stops one
+/// huge scan from serializing thousands of 120s CLI calls into the
+/// blocking thread. Raise when dispatch runs off the scan thread.
+const AUTO_REVIEW_PER_CYCLE: usize = 16;
+
+/// Bead xir scheduler auto-trigger: same budgets + dispatch batch as the
+/// `review_request` IPC, invoked from the scan-cycle tail. Any refusal
+/// (disabled, budget exhausted, concurrency slot busy) is logged and
+/// deferred — the scan itself already succeeded and must not fail here.
+fn auto_dispatch_reviews(
+    ctx: &ScanCtx,
+    gathered: &[(String, hmcm_core::EvidenceBundle, Verdict)],
+    now: Timestamp,
+) {
+    let cfg = ctx.guardian.review.clone();
+    if !cfg.enabled {
+        return;
+    }
+    let (day_start_ms, today) = {
+        let ms = now.as_millis();
+        (utc_day(ms) * 86_400_000, utc_day(ms))
+    };
+    let max_cycles = cfg.max_cycles_per_day;
+    if max_cycles == 0 {
+        tracing::debug!("auto-review: cycle budget is 0 — deferred");
+        return;
+    }
+    let used_cycles = match ctx.store.review_requests_count_since(
+        day_start_ms,
+        day_start_ms + 86_400_000,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("auto-review: budget check failed (deferred): {e}");
+            return;
+        }
+    };
+    let need = gathered.len() as u64;
+    if used_cycles.saturating_add(need) > max_cycles {
+        tracing::debug!(
+            "auto-review: cycle budget exhausted ({used_cycles}+{need} > {max_cycles}) — deferred"
+        );
+        return;
+    }
+    let used_tokens = review_tokens_today_load(&ctx.store, today);
+    if cfg.max_tokens_per_day > 0 && used_tokens >= cfg.max_tokens_per_day {
+        tracing::debug!("auto-review: token budget exhausted — deferred");
+        return;
+    }
+    {
+        let mut s = ctx.shared.lock().unwrap();
+        if s.review_token_day != today {
+            s.review_token_day = today;
+            s.review_tokens_today = used_tokens;
+        }
+        if (s.review_in_flight as u64) >= cfg.max_concurrency.max(1) {
+            tracing::debug!("auto-review: daemon-wide concurrency slot busy — deferred");
+            return;
+        }
+        s.review_in_flight += 1;
+    }
+    struct InflightGuard(Arc<Mutex<DaemonShared>>);
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            if let Ok(mut s) = self.0.lock() {
+                s.review_in_flight = s.review_in_flight.saturating_sub(1);
+            }
+        }
+    }
+    let _guard = InflightGuard(ctx.shared.clone());
+    let policy_version = {
+        let s = ctx.shared.lock().unwrap();
+        s.policy.policy_version()
+    };
+    match dispatch_review_batch(
+        &ctx.store,
+        &ctx.shared,
+        &cfg,
+        gathered,
+        &policy_version,
+        now,
+        used_tokens,
+        today,
+    ) {
+        Ok(reports) => {
+            tracing::info!("auto-review: dispatched {} review(s)", reports.len());
+        }
+        Err(e) => {
+            tracing::warn!("auto-review: dispatch failed (deferred): {e}");
+        }
+    }
+}
+
+/// Shared review dispatch batch (bead xir): build requests, persist
+/// pending, run quorums, persist verdicts/status, record token spend,
+/// ledger-annotate. Used by the `review_request` IPC handler AND the
+/// scheduler auto-trigger at the end of a scan cycle — one dispatch
+/// semantics, two entry points. Budgets/inflight are the caller's job
+/// (checked BEFORE calling). Returns one report JSON per request.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_review_batch(
+    store: &hmcm_store::Store,
+    shared: &Arc<Mutex<DaemonShared>>,
+    cfg: &ReviewConfig,
+    gathered: &[(String, hmcm_core::EvidenceBundle, Verdict)],
+    policy_version: &str,
+    now: Timestamp,
+    used_tokens: u64,
+    today: i64,
+) -> Result<Vec<Value>, String> {
+    let prompts = review_prompts_for(cfg);
+    let ttl = Duration::from_secs(cfg.request_ttl_secs.max(300));
+    let dispatcher = CliDispatcher::production(prompts.clone());
+    let logging = review::LoggingDispatcher { inner: dispatcher };
+    let max_conc = cfg.max_concurrency.max(1) as usize;
+    let mut reports = Vec::new();
+    for (cid, bundle, verdict) in gathered {
+        if verdict.requires_review == ReviewLevel::None {
+            continue; // nothing to review; collect_requests would skip too
+        }
+        let (reviewers, _want) = effective_reviewers(cfg, verdict.requires_review);
+        let rc = review::ReviewCandidate {
+            id: cid.as_str(),
+            bundle,
+            verdict,
+            proposed_op_kind: "delete_tree", // matches the plan builder's only op today
+        };
+        let reqs = collect_requests(
+            std::slice::from_ref(&rc),
+            &reviewers,
+            now,
+            ttl,
+            policy_version,
+            &prompts,
+        )
+        .map_err(|e| format!("review request build: {e}"))?;
+        for rreq in reqs {
+            // Persist pending BEFORE dispatch so a crash mid-quorum
+            // leaves an auditable pending row, not a silent gap.
+            let row = ReviewRequestRow {
+                id: rreq.id.clone(),
+                ts: rreq.ts,
+                evidence_hash: rreq.evidence_hash.clone(),
+                candidate_ids: rreq.candidate_ids.clone(),
+                bundle_json: serde_json::to_string(&rreq.bundle)
+                    .unwrap_or_else(|_| "{}".into()),
+                status: "pending".into(),
+                quorum_needed: rreq.quorum,
+                expires_at: rreq.expires_at,
+                policy_version: Some(rreq.policy_version.clone()),
+                prompt_sha256: Some(rreq.prompt_sha256.clone()),
+                binding: Some(rreq.id.clone()),
+                reviewers_json: Some(
+                    serde_json::to_string(&rreq.reviewers).unwrap_or_default(),
+                ),
+                approved_at: None,
+                assurance: "same_host".into(),
+            };
+            store
+                .review_request_upsert(row)
+                .map_err(|e| e.to_string())?;
+
+            let report = run_quorum_concurrent(&logging, &rreq, now, max_conc);
+            // Persist every response (first vote wins at the store).
+            for resp in &report.responses {
+                let _ = store.review_verdict_upsert(ReviewVerdictRow {
+                    request_id: resp.request_id.clone(),
+                    reviewer: resp.reviewer.clone(),
+                    session_id: None,
+                    model_label: Some(resp.reviewer.clone()),
+                    decision: resp.vote.as_str().into(),
+                    confidence: resp.confidence,
+                    reasons: resp.reasons.clone(),
+                    missing_evidence: resp.missing_evidence.clone(),
+                    latency_ms: resp.latency_ms,
+                    ts: resp.ts,
+                    binding: Some(rreq.id.clone()),
+                });
+            }
+            let status = match report.outcome {
+                QuorumOutcome::Approved => "approved",
+                QuorumOutcome::Rejected => "rejected",
+                QuorumOutcome::Partial => "partial",
+            };
+            // approved_at is only stamped on approval (gate TTL base);
+            // upsert the full row again so the stored row carries it.
+            if report.outcome == QuorumOutcome::Approved {
+                let done = ReviewRequestRow {
+                    id: rreq.id.clone(),
+                    ts: rreq.ts,
+                    evidence_hash: rreq.evidence_hash.clone(),
+                    candidate_ids: rreq.candidate_ids.clone(),
+                    bundle_json: serde_json::to_string(&rreq.bundle)
+                        .unwrap_or_else(|_| "{}".into()),
+                    status: status.into(),
+                    quorum_needed: rreq.quorum,
+                    expires_at: rreq.expires_at,
+                    policy_version: Some(rreq.policy_version.clone()),
+                    prompt_sha256: Some(rreq.prompt_sha256.clone()),
+                    binding: Some(rreq.id.clone()),
+                    reviewers_json: Some(
+                        serde_json::to_string(&rreq.reviewers).unwrap_or_default(),
+                    ),
+                    approved_at: Some(now),
+                    assurance: "same_host".into(),
+                };
+                let _ = store.review_request_upsert(done);
+            } else {
+                let _ = store.review_request_set_status(&rreq.id, status);
+            }
+            // Bead 0p2: record CLI-reported tokens (when the
+            // envelope carried usage) against today's budget.
+            // Dispatches without usage data add 0 — never estimated.
+            let spent: u64 = report
+                .responses
+                .iter()
+                .filter_map(|r| r.tokens_used)
+                .sum();
+            if spent > 0 {
+                let mut s = shared.lock().unwrap();
+                if s.review_token_day != today {
+                    s.review_token_day = today;
+                    s.review_tokens_today = used_tokens;
+                }
+                s.review_tokens_today = s.review_tokens_today.saturating_add(spent);
+                review_tokens_today_store(store, today, s.review_tokens_today);
+            }
+            // Ledger-append the quorum annotation (advisory ratchet
+            // text included; request/binding ids for audit joins).
+            let mut ann = quorum_annotation(&report)
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            ann.insert("candidate_id".into(), json!(cid));
+            ann.insert("binding".into(), json!(rreq.id));
+            let _ = store.ledger_append("review_quorum", ann, true);
+            reports.push(json!({
+                "request_id": rreq.id,
+                "candidate_id": cid,
+                "evidence_hash": rreq.evidence_hash,
+                "outcome": report.outcome.as_str(),
+                "approve": report.approve,
+                "reject": report.reject,
+                "abstain": report.abstain,
+                "timeouts": report.timeouts,
+                "expires_at": rreq.expires_at.as_millis(),
+                "advisory_only": true,
+            }));
+        }
+    }
+    Ok(reports)
+}
+
 fn run_quorum_concurrent<D>(
     dispatcher: &D,
     req: &review::ReviewRequest,
@@ -3714,7 +4033,7 @@ impl DaemonDispatcher {
                 .filter_map(|id| {
                     s.review_bundles
                         .get(id)
-                        .map(|(b, v)| (id.clone(), b.clone(), v.clone()))
+                        .map(|(b, v, _a)| (id.clone(), b.clone(), v.clone()))
                 })
                 .collect()
         };
@@ -3801,158 +4120,18 @@ impl DaemonDispatcher {
             }
         }
         let _inflight = ReviewInflightGuard(d);
-        let prompts = review_prompts_for(&cfg);
-        let psha = prompts_sha256(&prompts);
-        let ttl = Duration::from_secs(cfg.request_ttl_secs.max(300));
-        let dispatcher = CliDispatcher::production(prompts.clone());
-        let logging = review::LoggingDispatcher { inner: dispatcher };
-        let max_conc = cfg.max_concurrency.max(1) as usize;
-
-        let mut reports = Vec::new();
-        for (cid, bundle, verdict) in &gathered {
-            if verdict.requires_review == ReviewLevel::None {
-                continue; // nothing to review; collect_requests would skip too
-            }
-            let (reviewers, _want) = effective_reviewers(&cfg, verdict.requires_review);
-            let rc = review::ReviewCandidate {
-                id: cid.as_str(),
-                bundle,
-                verdict,
-                proposed_op_kind: "delete_tree", // matches the plan builder's only op today
-            };
-            let reqs = collect_requests(
-                std::slice::from_ref(&rc),
-                &reviewers,
-                now,
-                ttl,
-                &policy_version,
-                &prompts,
-            )
-            .map_err(|e| IpcError::Frame(format!("review request build: {e}")))?;
-            for rreq in reqs {
-                // Persist pending BEFORE dispatch so a crash mid-quorum
-                // leaves an auditable pending row, not a silent gap.
-                let row = ReviewRequestRow {
-                    id: rreq.id.clone(),
-                    ts: rreq.ts,
-                    evidence_hash: rreq.evidence_hash.clone(),
-                    candidate_ids: rreq.candidate_ids.clone(),
-                    bundle_json: serde_json::to_string(&rreq.bundle)
-                        .unwrap_or_else(|_| "{}".into()),
-                    status: "pending".into(),
-                    quorum_needed: rreq.quorum,
-                    expires_at: rreq.expires_at,
-                    policy_version: Some(rreq.policy_version.clone()),
-                    prompt_sha256: Some(rreq.prompt_sha256.clone()),
-                    binding: Some(rreq.id.clone()),
-                    reviewers_json: Some(
-                        serde_json::to_string(&rreq.reviewers).unwrap_or_default(),
-                    ),
-                    approved_at: None,
-                    assurance: "same_host".into(),
-                };
-                d.store
-                    .review_request_upsert(row)
-                    .map_err(|e| IpcError::protocol(codes::E_JOURNAL, e.to_string()))?;
-
-                let report =
-                    run_quorum_concurrent(&logging, &rreq, now, max_conc);
-                // Persist every response (first vote wins at the store).
-                for resp in &report.responses {
-                    let _ = d.store.review_verdict_upsert(ReviewVerdictRow {
-                        request_id: resp.request_id.clone(),
-                        reviewer: resp.reviewer.clone(),
-                        session_id: None,
-                        model_label: Some(resp.reviewer.clone()),
-                        decision: resp.vote.as_str().into(),
-                        confidence: resp.confidence,
-                        reasons: resp.reasons.clone(),
-                        missing_evidence: resp.missing_evidence.clone(),
-                        latency_ms: resp.latency_ms,
-                        ts: resp.ts,
-                        binding: Some(rreq.id.clone()),
-                    });
-                }
-                let status = match report.outcome {
-                    QuorumOutcome::Approved => "approved",
-                    QuorumOutcome::Rejected => "rejected",
-                    QuorumOutcome::Partial => "partial",
-                };
-                // approved_at is only stamped on approval (gate TTL base);
-                // upsert the full row again so the stored row carries it.
-                if report.outcome == QuorumOutcome::Approved {
-                    let mut done = ReviewRequestRow {
-                        id: rreq.id.clone(),
-                        ts: rreq.ts,
-                        evidence_hash: rreq.evidence_hash.clone(),
-                        candidate_ids: rreq.candidate_ids.clone(),
-                        bundle_json: serde_json::to_string(&rreq.bundle)
-                            .unwrap_or_else(|_| "{}".into()),
-                        status: "approved".into(),
-                        quorum_needed: rreq.quorum,
-                        expires_at: rreq.expires_at,
-                        policy_version: Some(rreq.policy_version.clone()),
-                        prompt_sha256: Some(rreq.prompt_sha256.clone()),
-                        binding: Some(rreq.id.clone()),
-                        reviewers_json: Some(
-                            serde_json::to_string(&rreq.reviewers)
-                                .unwrap_or_default(),
-                        ),
-                        approved_at: Some(now),
-                        assurance: "same_host".into(),
-                    };
-                    done.status = status.into();
-                    let _ = d.store.review_request_upsert(done);
-                } else {
-                    let _ = d.store.review_request_set_status(&rreq.id, status);
-                }
-                // Bead 0p2: record CLI-reported tokens (when the
-                // envelope carried usage) against today's budget.
-                // Dispatches without usage data add 0 — never estimated.
-                let spent: u64 = report
-                    .responses
-                    .iter()
-                    .filter_map(|r| r.tokens_used)
-                    .sum();
-                if spent > 0 {
-                    let mut s = d.shared.lock().unwrap();
-                    if s.review_token_day != today {
-                        s.review_token_day = today;
-                        s.review_tokens_today = used_tokens;
-                    }
-                    s.review_tokens_today =
-                        s.review_tokens_today.saturating_add(spent);
-                    review_tokens_today_store(
-                        &d.store,
-                        today,
-                        s.review_tokens_today,
-                    );
-                }
-                // Ledger-append the quorum annotation (advisory ratchet
-                // text included; request/binding ids for audit joins).
-                let mut ann = quorum_annotation(&report)
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                ann.insert("candidate_id".into(), json!(cid));
-                ann.insert("binding".into(), json!(rreq.id));
-                let _ = d
-                    .store
-                    .ledger_append("review_quorum", ann, true);
-                reports.push(json!({
-                    "request_id": rreq.id,
-                    "candidate_id": cid,
-                    "evidence_hash": rreq.evidence_hash,
-                    "outcome": report.outcome.as_str(),
-                    "approve": report.approve,
-                    "reject": report.reject,
-                    "abstain": report.abstain,
-                    "timeouts": report.timeouts,
-                    "expires_at": rreq.expires_at.as_millis(),
-                    "advisory_only": true,
-                }));
-            }
-        }
+        let psha = prompts_sha256(&review_prompts_for(&cfg));
+        let reports = dispatch_review_batch(
+            &d.store,
+            &d.shared,
+            &cfg,
+            &gathered,
+            &policy_version,
+            now,
+            used_tokens,
+            today,
+        )
+        .map_err(|e| IpcError::Frame(format!("review dispatch: {e}")))?;
         Ok(json!({
             "reports": reports,
             "requested": gathered.len(),
@@ -4873,6 +5052,34 @@ mod tests {
     // PATH is process-global: the two tests that mutate it must not
     // interleave (libtest runs them in parallel by default).
     static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn stable_candidate_id_tracks_physical_identity() {
+        // Bead xir: same artifact across scans -> same cid (approval
+        // reusable); replaced artifact (new ino) -> new cid (old
+        // approval cannot apply).
+        use hmcm_core::{FsIdentity, PathFingerprint};
+        let mk = |ino: u64| {
+            let mut b = hmcm_core::EvidenceBundle::default();
+            b.canonical = PathBuf::from("/proj/target");
+            b.fingerprint = Some(PathFingerprint {
+                canonical_path: b.canonical.clone(),
+                identity: Some(FsIdentity {
+                    dev: 1,
+                    ino,
+                    kind: hmcm_core::EntryKind::Dir,
+                }),
+                size_bytes: 10,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                link_id: None,
+                computed_at: hmcm_core::Timestamp::from_millis(0),
+            });
+            b
+        };
+        assert_eq!(stable_candidate_id(&mk(42)), stable_candidate_id(&mk(42)));
+        assert_ne!(stable_candidate_id(&mk(42)), stable_candidate_id(&mk(43)));
+    }
 
     #[test]
     fn tool_prune_pnpm_yields_prune_op_never_delete_tree() {

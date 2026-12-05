@@ -203,7 +203,23 @@ pub fn prompts_sha256(prompts: &ReviewPrompts) -> String {
     hex::encode(h.finalize())
 }
 
-/// §23.8 evidence hash: `sha256(canonical_json(bundle) +
+/// Bundle JSON keys excluded from the evidence hash (bead xir): volatile
+/// per-cycle observations. Hashing them made every approval die at the
+/// next scan even when the artifact did not change. Reviewers still SEE
+/// these fields in the sent bundle; the binding pins only durable facts
+/// (path, fingerprint, category, sizes, structural/git signals, flags,
+/// volume, adapter class). Drift in volatile facts is caught by the
+/// consumption gate's fresh decide() re-pass + L4 revalidation, not by
+/// the hash.
+const EVIDENCE_HASH_EXCLUDED_KEYS: [&str; 5] = [
+    "collected_at",
+    "processes",
+    "leases",
+    "coverage",
+    "estimate_note",
+];
+
+/// §23.8 evidence hash: `sha256(canonical_json(stable bundle facts) +
 /// policy_version + prompt_sha256)`. `bundle_to_json` output is a
 /// `serde_json::Value` whose object map is key-sorted (serde_json's
 /// default `BTreeMap`), giving a stable canonical form.
@@ -212,7 +228,12 @@ pub fn evidence_hash(
     policy_version: &str,
     prompt_sha256: &str,
 ) -> Result<String, HmcmError> {
-    let v = bundle_to_json(bundle)?;
+    let mut v = bundle_to_json(bundle)?;
+    if let Value::Object(ref mut map) = v {
+        for k in EVIDENCE_HASH_EXCLUDED_KEYS {
+            map.remove(k);
+        }
+    }
     let canonical = serde_json::to_string(&v)?;
     let mut h = Sha256::new();
     h.update(canonical.as_bytes());
@@ -1143,6 +1164,31 @@ mod tests {
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
         assert_eq!(h1.len(), 64);
+    }
+
+    #[test]
+    fn evidence_hash_ignores_volatile_cycle_facts() {
+        // Bead xir: collected_at/processes/leases/coverage are per-cycle
+        // observations — an approval must survive a rescan of the same
+        // artifact, so they are excluded from the hash. Durable facts
+        // (size) still change the hash.
+        let b = bundle();
+        let h1 = evidence_hash(&b, "pol-v1", "prompt-v1").unwrap();
+        let mut b2 = b.clone();
+        b2.collected_at = Timestamp::from_millis(9_999_999);
+        b2.processes.push(hmcm_core::ProcessRef {
+            pid: 4242,
+            start_time_ns: 1,
+            boot_uuid: None,
+            comm: "somewhere".into(),
+            relation: hmcm_core::verdict::ProcRelation::OpenFdInside,
+        });
+        let h2 = evidence_hash(&b2, "pol-v1", "prompt-v1").unwrap();
+        assert_eq!(h1, h2, "volatile facts must not change the evidence hash");
+        let mut b3 = b.clone();
+        b3.size_bytes += 1;
+        let h3 = evidence_hash(&b3, "pol-v1", "prompt-v1").unwrap();
+        assert_ne!(h1, h3, "durable fact change must change the hash");
     }
 
     #[test]
