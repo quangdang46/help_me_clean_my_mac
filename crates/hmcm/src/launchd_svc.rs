@@ -223,6 +223,31 @@ pub fn install(ctx: &PlistContext) -> Result<LaunchctlOutput, String> {
             );
         }
     }
+    // Bead 541: launchd refuses unsigned binaries (OS_REASON_CODESIGNING
+    // on respawn). Ad-hoc sign the running binary first; a codesign
+    // failure aborts the install instead of registering a job that
+    // launchd will kill on sight. Already-signed binaries are re-signed
+    // harmlessly (same ad-hoc identity).
+    if let Ok(exe) = std::env::current_exe() {
+        let out = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&exe)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                return Err(format!(
+                    "codesign failed for {} (exit {}): {}",
+                    exe.display(),
+                    o.status,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("codesign spawn failed for {}: {e}", exe.display()));
+            }
+        }
+    }
     let dest = crate::paths::plist_path();
     write_plist(ctx, &dest).map_err(|e| format!("write plist: {e}"))?;
     launchd::bootstrap(&dest).map_err(|e| format!("launchctl bootstrap: {e}"))?;
