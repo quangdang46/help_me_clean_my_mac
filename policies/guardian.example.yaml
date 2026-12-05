@@ -197,8 +197,15 @@ exec:
   require_healthy_journal: true   # no mutate-before-audit
 
 # --- Reviewer quorum -------------------------------------------------------------------
+# NOTE: when enabled, review sends REDACTED evidence bundles to external
+# reviewer CLIs (claude / codex subprocesses) on this machine. The
+# example ships enabled:true for demonstration — set enabled:false unless
+# you deliberately want evidence leaving the machine. Daily cycle/token
+# budgets (max_cycles_per_day / max_tokens_per_day) are enforced
+# fail-closed in the daemon when a budget is exhausted.
 
 review:
+  # Sends redacted evidence to external CLIs — opt in deliberately.
   enabled: true
   quorum: 2                      # range 1–3; must be ≤ len(reviewers)
   reviewers:
@@ -236,10 +243,13 @@ review:
       - "No process observed" is not proof of "not in use". If coverage is
         incomplete, REJECT.
 
-      Output format (exactly):
-      VERDICT: approve|reject|abstain
-      CANDIDATE: <candidate_id from the bundle>
-      REASON: <one or two sentences citing specific evidence fields>
+      Output format — reply with EXACTLY ONE JSON object and NOTHING
+      else (no prose, no markdown fences, no extra keys text):
+      {"binding": "<binding from the prompt header>", "candidate_id": "<candidate_id from the bundle>", "verdict": "approve|reject|abstain", "reason": "<1-2 sentences citing specific evidence fields>", "missing_evidence": ["<evidence field name>", ...]}
+      - "binding" and "candidate_id" must be copied EXACTLY as given;
+        any other reply is discarded and counts as abstain.
+      - "missing_evidence" is OPTIONAL: list the evidence fields whose
+        absence forced your verdict ([] or omit the key when none).
     risk: |
       You are the RISK reviewer for HMCM, a macOS storage cleanup daemon.
       Your job: independently assess the blast radius if the forensic
@@ -264,10 +274,13 @@ review:
       - Disagreement is a valid and expected outcome: when in doubt, REJECT.
         A preserved file costs disk space; a wrongly deleted file costs data.
 
-      Output format (exactly):
-      VERDICT: approve|reject|abstain
-      CANDIDATE: <candidate_id from the bundle>
-      REASON: <one or two sentences naming the concrete risk>
+      Output format — reply with EXACTLY ONE JSON object and NOTHING
+      else (no prose, no markdown fences, no extra keys text):
+      {"binding": "<binding from the prompt header>", "candidate_id": "<candidate_id from the bundle>", "verdict": "approve|reject|abstain", "reason": "<1-2 sentences naming the concrete risk>", "missing_evidence": ["<evidence field name>", ...]}
+      - "binding" and "candidate_id" must be copied EXACTLY as given;
+        any other reply is discarded and counts as abstain.
+      - "missing_evidence" is OPTIONAL: list the evidence fields whose
+        absence forced your verdict ([] or omit the key when none).
 
 # --- Regret calibration (v2.2 single mechanism) ------------------------------------------
 # Beta(1,1) posterior per cell; suspend iff P(rate>alpha|data)>0.95 AND n>=10;

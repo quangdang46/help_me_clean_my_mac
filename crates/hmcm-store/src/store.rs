@@ -107,6 +107,13 @@ pub enum StoreCmd {
         before_ms: i64,
         reply: Sender<Result<Vec<ReviewRequestRow>, HmcmError>>,
     },
+    /// Count of review requests created in [since_ms, until_ms) (bead 0p2
+    /// daily budget enforcement).
+    ReviewRequestsCountSince {
+        since_ms: i64,
+        until_ms: i64,
+        reply: Sender<Result<u64, HmcmError>>,
+    },
     /// Reviewer verdict insert — UNIQUE(request_id, reviewer); first vote
     /// wins, later conflicts are IGNORED (no overwrite, bead 54y step 2).
     ReviewVerdictUpsert {
@@ -393,6 +400,14 @@ impl Store {
                         }
                         StoreCmd::ReviewRequestsExpiring { before_ms, reply } => {
                             let r = review_requests_expiring(db.conn(), before_ms);
+                            let _ = reply.send(r);
+                        }
+                        StoreCmd::ReviewRequestsCountSince {
+                            since_ms,
+                            until_ms,
+                            reply,
+                        } => {
+                            let r = review_requests_count_since(db.conn(), since_ms, until_ms);
                             let _ = reply.send(r);
                         }
                         StoreCmd::ReviewVerdictUpsert { row, reply } => {
@@ -754,6 +769,26 @@ impl Store {
         self.tx
             .send(StoreCmd::ReviewRequestsExpiring {
                 before_ms,
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        rx.recv()
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker dropped reply".into()))?
+    }
+
+    /// Count review requests created in `[since_ms, until_ms)` — drives
+    /// the `review.max_cycles_per_day` budget (bead 0p2). Distinct
+    /// `review_requests` rows (one per candidate binding), not retries.
+    pub fn review_requests_count_since(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<u64, HmcmError> {
+        let (tx, rx) = channel();
+        self.tx
+            .send(StoreCmd::ReviewRequestsCountSince {
+                since_ms,
+                until_ms,
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
@@ -1124,6 +1159,19 @@ fn review_requests_expiring(
         .query_map([before_ms], review_request_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn review_requests_count_since(
+    conn: &rusqlite::Connection,
+    since_ms: i64,
+    until_ms: i64,
+) -> Result<u64, HmcmError> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM review_requests WHERE ts >= ?1 AND ts < ?2",
+        rusqlite::params![since_ms, until_ms],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as u64)
 }
 
 fn review_verdict_upsert(

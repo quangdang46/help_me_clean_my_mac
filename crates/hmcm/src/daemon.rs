@@ -184,6 +184,16 @@ pub struct DaemonShared {
     /// the un-checkpointed tail so a crash can't leave a multi-GB WAL
     /// for the next boot's store_open replay.
     pub last_wal_checkpoint_mono: u64,
+    /// UTC day (ms since epoch / 86400000) the review token counter
+    /// belongs to; resets when the day rolls (bead 0p2).
+    pub review_token_day: i64,
+    /// CLI-reported tokens today (only dispatches whose envelope carried
+    /// usage; unknown usage is never estimated — see GAP in
+    /// `review_request`).
+    pub review_tokens_today: u64,
+    /// Count of review dispatches running daemon-wide right now —
+    /// global bound alongside the per-request `max_concurrency` (0p2).
+    pub review_in_flight: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +204,7 @@ struct DaemonL4Hooks {
     shared: Arc<Mutex<DaemonShared>>,
     leases: Arc<Mutex<LeaseManager>>,
     vol: Arc<dyn VolumeOps>,
+    proc: Arc<dyn hmcm_core::traits::ProcOps>,
     mounts_cache: Mutex<Vec<hmcm_core::traits::MountInfo>>,
     clock: SharedClock,
 }
@@ -231,7 +242,29 @@ impl L4Hooks for DaemonL4Hooks {
     }
 
     fn refresh_open_files(&self) -> Result<(), hmcm_core::error::HmcmError> {
-        // Refresh happens on the next scan cycle; L4 uses the cache.
+        // Bead hyi: real live sweep at L4 time — the scan-cycle cache can
+        // be minutes old while a process starts using the tree NOW.
+        // Partial coverage (list failed) is an Err so L4 fails closed.
+        let procs = self.proc.list_processes()?;
+        let mut refs: Vec<hmcm_core::traits::ProcPathRef> = Vec::new();
+        for p in &procs {
+            if p.pid == 0 || p.denied {
+                continue;
+            }
+            // Per-pid failure = process gone/denied mid-sweep; skip it
+            // (coverage gap is already encoded by `denied` on the row).
+            if let Ok(paths) = self.proc.proc_paths(p.pid) {
+                refs.extend(paths);
+            }
+        }
+        refs.truncate(50_000);
+        let now = self.clock.mono_ms();
+        let mut s = self
+            .shared
+            .lock()
+            .map_err(|_| hmcm_core::error::HmcmError::Internal("shared lock poisoned".into()))?;
+        s.open_files = refs;
+        s.open_files_mono_ms = now;
         Ok(())
     }
 
@@ -784,6 +817,9 @@ impl Daemon {
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
             last_wal_checkpoint_mono: 0,
+            review_token_day: -1,
+            review_tokens_today: 0,
+            review_in_flight: 0,
         }));
 
         // 10. Lease manager — persisted via StoreLeaseStore.
@@ -828,6 +864,10 @@ impl Daemon {
             shared: shared.clone(),
             leases: leases.clone(),
             vol: pal.vol.clone(),
+            proc: Arc::new(hmcm_macos::timeout_proc::TimeoutProcOps::new(
+                pal.proc.clone(),
+                Duration::from_secs(10),
+            )),
             mounts_cache: Mutex::new(Vec::new()),
             clock: clock.clone(),
         });
@@ -2811,6 +2851,43 @@ fn class_assessment(c: &classify::Classification) -> ClassAssessment {
 // Review dispatch + consumption gate (bead 54y step 2, spec §23.8 / SI-8)
 // ---------------------------------------------------------------------------
 
+/// UTC day number for a wall timestamp (ms / 86400000) — the budget
+/// window for `review.max_cycles_per_day` / `max_tokens_per_day` (bead
+/// 0p2). Local-timezone days would need a tz database; UTC is the
+/// honest, dependency-free boundary.
+fn utc_day(ms: i64) -> i64 {
+    ms.div_euclid(86_400_000)
+}
+
+/// Meta key holding `<day>:<tokens>` for the token budget, so the count
+/// survives a daemon restart (bead 0p2).
+const REVIEW_TOKEN_META_KEY: &str = "review_tokens";
+
+/// Load today's CLI-reported token total from the store meta KV
+/// (0 when absent, stale-day, or unreadable — fail-open for the token
+/// budget only; the cycles budget is enforced from rows and fails
+/// closed). GAP: tokens are only known when a CLI envelope reports
+/// usage (claude json does; codex -o does not), so this undercounts
+/// codex dispatches. Cycles remain the hard budget; token spend is
+/// tracked best-effort, never fabricated (bead 0p2).
+fn review_tokens_today_load(store: &hmcm_store::Store, today: i64) -> u64 {
+    let Ok(Some(raw)) = store.meta_get(REVIEW_TOKEN_META_KEY) else {
+        return 0;
+    };
+    let Some((day, n)) = raw.split_once(':') else {
+        return 0;
+    };
+    if day.parse::<i64>().unwrap_or(i64::MIN) != today {
+        return 0;
+    }
+    n.parse::<u64>().unwrap_or(0)
+}
+
+/// Persist today's token total (`<day>:<n>`) to the store meta KV.
+fn review_tokens_today_store(store: &hmcm_store::Store, today: i64, n: u64) {
+    let _ = store.meta_set(REVIEW_TOKEN_META_KEY, &format!("{today}:{n}"));
+}
+
 /// Reviewer prompt pair from `review.prompts.<key>` (keys `forensic` /
 /// `risk`, see policies/guardian.example.yaml). Missing prompts fall back
 /// to empty text — the binding hash still pins whatever was dispatched,
@@ -3429,6 +3506,82 @@ impl DaemonDispatcher {
             ));
         }
         let now = d.clock.wall();
+        // Bead 0p2 budgets — fail closed BEFORE any dispatch:
+        // - cycles: distinct review_requests created today (UTC) vs
+        //   `max_cycles_per_day`; a store read failure refuses dispatch.
+        // - tokens: CLI-reported usage today vs `max_tokens_per_day`
+        //   (best-effort; see GAP on `review_tokens_today_load`).
+        // - global concurrency: refuse while other review_request calls
+        //   hold the daemon-wide dispatch slots (`max_concurrency`).
+        let (day_start_ms, today) = {
+            let ms = now.as_millis();
+            (utc_day(ms) * 86_400_000, utc_day(ms))
+        };
+        let max_cycles = cfg.max_cycles_per_day;
+        if max_cycles == 0 {
+            return Err(IpcError::protocol(
+                codes::E_CAP,
+                "review daily cycle budget is 0 (max_cycles_per_day=0)",
+            ));
+        }
+        let used_cycles = d
+            .store
+            .review_requests_count_since(day_start_ms, day_start_ms + 86_400_000)
+            .map_err(|e| {
+                IpcError::protocol(
+                    codes::E_CAP,
+                    format!("review budget check failed (fail closed): {e}"),
+                )
+            })?;
+        // Candidates that actually need review (level != None) each
+        // create one request row; refuse upfront if the batch would
+        // exceed the budget — partial dispatch would be worse.
+        let need: u64 = gathered
+            .iter()
+            .filter(|(_, _, v)| v.requires_review != ReviewLevel::None)
+            .count() as u64;
+        if used_cycles.saturating_add(need) > max_cycles {
+            return Err(IpcError::protocol(
+                codes::E_CAP,
+                format!(
+                    "review daily cycle budget exhausted: {used_cycles} used + {need} requested > max_cycles_per_day={max_cycles}"
+                ),
+            ));
+        }
+        let used_tokens = review_tokens_today_load(&d.store, today);
+        if cfg.max_tokens_per_day > 0 && used_tokens >= cfg.max_tokens_per_day {
+            return Err(IpcError::protocol(
+                codes::E_CAP,
+                format!(
+                    "review daily token budget exhausted: {used_tokens} used >= max_tokens_per_day={}",
+                    cfg.max_tokens_per_day
+                ),
+            ));
+        }
+        {
+            let mut s = d.shared.lock().unwrap();
+            if s.review_token_day != today {
+                s.review_token_day = today;
+                s.review_tokens_today = used_tokens;
+            }
+            if (s.review_in_flight as u64) >= cfg.max_concurrency.max(1) {
+                return Err(IpcError::protocol(
+                    codes::E_CAP,
+                    "review concurrency bound reached (daemon-wide)",
+                ));
+            }
+            s.review_in_flight += 1;
+        }
+        // Released on every exit path below via the guard drop.
+        struct ReviewInflightGuard<'a>(&'a Daemon);
+        impl Drop for ReviewInflightGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut s) = self.0.shared.lock() {
+                    s.review_in_flight = s.review_in_flight.saturating_sub(1);
+                }
+            }
+        }
+        let _inflight = ReviewInflightGuard(d);
         let prompts = review_prompts_for(&cfg);
         let psha = prompts_sha256(&prompts);
         let ttl = Duration::from_secs(cfg.request_ttl_secs.max(300));
@@ -3533,6 +3686,28 @@ impl DaemonDispatcher {
                     let _ = d.store.review_request_upsert(done);
                 } else {
                     let _ = d.store.review_request_set_status(&rreq.id, status);
+                }
+                // Bead 0p2: record CLI-reported tokens (when the
+                // envelope carried usage) against today's budget.
+                // Dispatches without usage data add 0 — never estimated.
+                let spent: u64 = report
+                    .responses
+                    .iter()
+                    .filter_map(|r| r.tokens_used)
+                    .sum();
+                if spent > 0 {
+                    let mut s = d.shared.lock().unwrap();
+                    if s.review_token_day != today {
+                        s.review_token_day = today;
+                        s.review_tokens_today = used_tokens;
+                    }
+                    s.review_tokens_today =
+                        s.review_tokens_today.saturating_add(spent);
+                    review_tokens_today_store(
+                        &d.store,
+                        today,
+                        s.review_tokens_today,
+                    );
                 }
                 // Ledger-append the quorum annotation (advisory ratchet
                 // text included; request/binding ids for audit joins).

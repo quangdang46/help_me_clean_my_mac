@@ -111,6 +111,19 @@ impl ReviewRequest {
         r.reviewer = Some(reviewer.to_string());
         r
     }
+
+    /// Reviewers to dispatch to, deduplicated (first occurrence wins).
+    /// A duplicated id must never count as two independent votes —
+    /// `aggregate_quorum` also dedups by reviewer name, this keeps the
+    /// dispatch from running the same CLI twice (bead 0p2).
+    pub fn deduped_reviewers(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.reviewers
+            .iter()
+            .filter(|r| seen.insert(r.as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Reviewer vote vocabulary — matches `review_verdicts.decision`
@@ -151,6 +164,10 @@ pub struct ReviewResponse {
     pub missing_evidence: Option<String>,
     pub latency_ms: Option<u64>,
     pub ts: Timestamp,
+    /// CLI-reported token usage (input+output) when the envelope carries
+    /// it; `None` when unknown. Never estimated — see bead 0p2 GAP.
+    #[serde(default)]
+    pub tokens_used: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -568,17 +585,62 @@ fn abstain(req: &ReviewRequest, reviewer: &str, why: &str, latency_ms: u64) -> R
         missing_evidence: None,
         latency_ms: Some(latency_ms),
         ts: req.ts,
+        tokens_used: None,
     }
 }
 
-/// Strict reviewer-response parser: expects JSON
-/// `{binding, candidate_id, verdict: approve|reject|abstain, reason}`.
-/// Wrong binding/candidate or any parse failure → Abstain.
+/// Only these reviewer ids map to a real CLI (bead 0p2). Any other id
+/// must abstain — never alias to another CLI, or `["claude","other"]`
+/// would run claude twice and count as two independent reviewers.
+pub const VALID_REVIEWERS: [&str; 2] = ["claude", "codex"];
+
+pub fn is_valid_reviewer(id: &str) -> bool {
+    VALID_REVIEWERS.contains(&id)
+}
+
+/// Unwrap a CLI envelope to the reviewer's reply text, when present:
+/// - claude `--output-format json` wraps the reply in `.result`;
+/// - codex `-o <file>` writes the final message raw (no envelope);
+/// - a bare reply object has none of these keys and parses as-is.
+///
+/// Pure unwrap — the reply itself must still pass the strict
+/// [`parse_reviewer_reply`] binding/candidate/verdict checks.
+fn unwrap_envelope(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let obj = v.as_object()?;
+    match obj.get("result") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => None, // envelope present but result is not text
+        None => None,
+    }
+}
+
+/// Token usage reported by a CLI envelope, when present (advisory —
+/// claude json carries `usage{input_tokens,output_tokens}`; codex -o
+/// writes no envelope so usage is usually absent). Never estimated.
+fn envelope_tokens(raw: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let usage = v.get("usage")?;
+    let get = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let total = get("input_tokens") + get("output_tokens");
+    if total > 0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Strict reviewer-response parser: expects ONE JSON object
+/// `{binding, candidate_id, verdict: approve|reject|abstain, reason,
+/// missing_evidence?}`. Wrong binding/candidate or any parse failure
+/// → `None` (caller maps to Abstain; no lenient text fallback).
+/// `missing_evidence` (array of strings, may be omitted) is captured
+/// advisory-only — it never changes the vote.
 pub fn parse_reviewer_reply(
     raw: &str,
     expect_binding: &str,
     expect_candidate: &str,
-) -> Option<(ReviewVote, Option<String>)> {
+) -> Option<(ReviewVote, Option<String>, Option<String>)> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let obj = v.as_object()?;
     if obj.get("binding")?.as_str()? != expect_binding {
@@ -589,7 +651,19 @@ pub fn parse_reviewer_reply(
     }
     let vote = ReviewVote::parse(obj.get("verdict")?.as_str()?)?;
     let reason = obj.get("reason").and_then(Value::as_str).map(str::to_string);
-    Some((vote, reason))
+    let missing = match obj.get("missing_evidence") {
+        None => None,
+        Some(Value::Array(items)) => {
+            let fields: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if fields.is_empty() {
+                None
+            } else {
+                Some(fields.join(", "))
+            }
+        }
+        Some(_) => None, // malformed advisory field must not fail a valid vote
+    };
+    Some((vote, reason, missing))
 }
 
 /// Transport that dispatches to real reviewer CLIs behind a
@@ -623,6 +697,15 @@ impl ReviewDispatcher for CliDispatcher {
     fn dispatch(&self, req: &ReviewRequest) -> ReviewResponse {
         let start = Instant::now();
         let reviewer = req.reviewer.clone().unwrap_or_default();
+        // Bead 0p2: unknown reviewer ids abstain — never alias to a CLI.
+        if !is_valid_reviewer(&reviewer) {
+            return abstain(
+                req,
+                &reviewer,
+                "unknown reviewer (only claude/codex are dispatchable)",
+                start.elapsed().as_millis() as u64,
+            );
+        }
         let idx = req
             .reviewers
             .iter()
@@ -655,6 +738,8 @@ impl ReviewDispatcher for CliDispatcher {
                 )
             }
         };
+        // `is_valid_reviewer` above makes this match exhaustive in
+        // practice; the wildcard arm is unreachable defense-in-depth.
         let (program, args): (&str, Vec<String>) = match reviewer.as_str() {
             "codex" => {
                 let out = dir.join("out.json");
@@ -671,7 +756,7 @@ impl ReviewDispatcher for CliDispatcher {
                     ],
                 )
             }
-            _ => (
+            "claude" => (
                 "claude",
                 vec![
                     "-p".into(),
@@ -682,6 +767,14 @@ impl ReviewDispatcher for CliDispatcher {
                     "--no-session-persistence".into(),
                 ],
             ),
+            _ => {
+                return abstain(
+                    req,
+                    &reviewer,
+                    "unknown reviewer (only claude/codex are dispatchable)",
+                    start.elapsed().as_millis() as u64,
+                )
+            }
         };
         let out_file = dir.join("out.json");
         let run = self.runner.run(program, &args, &stdin_text, &dir, self.deadline);
@@ -704,16 +797,23 @@ impl ReviewDispatcher for CliDispatcher {
             );
         }
         let stdout = file_reply.unwrap_or(stdout);
-        match parse_reviewer_reply(&stdout, &req.id, &candidate_id) {
-            Some((vote, reason)) => ReviewResponse {
+        // Envelope unwrap (bead w16): claude --output-format json wraps
+        // the reply text in `.result`; codex -o writes it raw. Try the
+        // unwrap first, then the raw text — both must still pass the
+        // strict parse. Token usage is read from the envelope only.
+        let tokens_used = envelope_tokens(&stdout);
+        let reply_text = unwrap_envelope(&stdout).unwrap_or(stdout);
+        match parse_reviewer_reply(&reply_text, &req.id, &candidate_id) {
+            Some((vote, reason, missing)) => ReviewResponse {
                 request_id: req.id.clone(),
                 reviewer: reviewer.clone(),
                 vote,
                 confidence: None,
                 reasons: reason,
-                missing_evidence: None,
+                missing_evidence: missing,
                 latency_ms: Some(start.elapsed().as_millis() as u64),
                 ts: req.ts,
+                tokens_used,
             },
             None => abstain(
                 req,
@@ -744,6 +844,7 @@ impl ReviewDispatcher for NoopDispatcher {
             missing_evidence: None,
             latency_ms: Some(0),
             ts: req.ts,
+            tokens_used: None,
         }
     }
 }
@@ -824,6 +925,8 @@ pub fn aggregate_quorum(
     let mut approve = 0u32;
     let mut reject = 0u32;
     let mut abstain = 0u32;
+    // Dedup by reviewer name: the same id twice counts ONCE (bead 0p2).
+    // `timeouts` is computed against the deduped pool below.
     let mut seen: HashSet<&str> = HashSet::new();
     for r in responses {
         if r.request_id != req.id {
@@ -838,7 +941,8 @@ pub fn aggregate_quorum(
             ReviewVote::Abstain => abstain += 1,
         }
     }
-    let timeouts = (req.reviewers.len() as u32).saturating_sub(seen.len() as u32);
+    let pool = req.deduped_reviewers().len() as u32;
+    let timeouts = pool.saturating_sub(seen.len() as u32);
 
     let outcome = if expired {
         QuorumOutcome::Partial
@@ -871,8 +975,9 @@ pub fn run_quorum<D: ReviewDispatcher + ?Sized>(
     req: &ReviewRequest,
     now: Timestamp,
 ) -> QuorumReport {
-    let mut responses = Vec::with_capacity(req.reviewers.len());
-    for reviewer in &req.reviewers {
+    let deduped = req.deduped_reviewers();
+    let mut responses = Vec::with_capacity(deduped.len());
+    for reviewer in &deduped {
         responses.push(dispatcher.dispatch(&req.for_reviewer(reviewer)));
     }
     aggregate_quorum(req, &responses, now)
@@ -1000,6 +1105,7 @@ mod tests {
             missing_evidence: None,
             latency_ms: Some(10),
             ts: req.ts,
+            tokens_used: None,
         }
     }
 
@@ -1194,7 +1300,7 @@ mod tests {
         let good = r#"{"binding":"B","candidate_id":"c1","verdict":"approve","reason":"ok"}"#;
         assert_eq!(
             parse_reviewer_reply(good, "B", "c1"),
-            Some((ReviewVote::Approve, Some("ok".to_string())))
+            Some((ReviewVote::Approve, Some("ok".to_string()), None))
         );
         assert_eq!(parse_reviewer_reply(good, "WRONG", "c1"), None);
         assert_eq!(parse_reviewer_reply(good, "B", "other"), None);
@@ -1207,6 +1313,49 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn parser_text_format_reply_is_abstain_not_lenient() {
+        // The pre-fix prompt format (VERDICT:/CANDIDATE:/REASON:) must
+        // NOT parse — single JSON schema only (bead w16).
+        let text = "VERDICT: approve\nCANDIDATE: c1\nREASON: looks fine";
+        assert_eq!(parse_reviewer_reply(text, "B", "c1"), None);
+    }
+
+    #[test]
+    fn parser_captures_missing_evidence_advisory() {
+        let good = r#"{"binding":"B","candidate_id":"c1","verdict":"reject","reason":"no proof","missing_evidence":["owner","coverage"]}"#;
+        assert_eq!(
+            parse_reviewer_reply(good, "B", "c1"),
+            Some((
+                ReviewVote::Reject,
+                Some("no proof".to_string()),
+                Some("owner, coverage".to_string())
+            ))
+        );
+        // Empty array / omitted field both capture as None.
+        let empty = r#"{"binding":"B","candidate_id":"c1","verdict":"approve","reason":"ok","missing_evidence":[]}"#;
+        assert_eq!(
+            parse_reviewer_reply(empty, "B", "c1"),
+            Some((ReviewVote::Approve, Some("ok".to_string()), None))
+        );
+    }
+
+    #[test]
+    fn unwrap_envelope_handles_claude_shape_only() {
+        assert_eq!(
+            unwrap_envelope(r#"{"result":"hello","usage":{}}"#),
+            Some("hello".to_string())
+        );
+        // Bare reply JSON (codex -o raw) has no envelope.
+        assert_eq!(
+            unwrap_envelope(r#"{"binding":"B","candidate_id":"c1"}"#),
+            None
+        );
+        assert_eq!(unwrap_envelope("not json"), None);
+        assert_eq!(envelope_tokens(r#"{"usage":{"input_tokens":10,"output_tokens":5}}"#), Some(15));
+        assert_eq!(envelope_tokens(r#"{"binding":"B"}"#), None);
     }
 
     struct FakeRunner {
@@ -1266,6 +1415,102 @@ mod tests {
         assert_eq!(rep.outcome, QuorumOutcome::Partial);
         assert_eq!(rep.approve, 0);
         assert_eq!(rep.abstain, 2);
+    }
+
+    #[test]
+    fn unknown_reviewer_abstains_never_aliases() {
+        // Bead 0p2: an unknown id must abstain WITHOUT running any CLI.
+        // The fake runner panics if invoked, proving no alias dispatch.
+        struct PanicRunner;
+        impl CommandRunner for PanicRunner {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[String],
+                _stdin_text: &str,
+                _cwd: &Path,
+                _deadline: Duration,
+            ) -> Result<(String, bool), String> {
+                panic!("unknown reviewer must not dispatch to any CLI");
+            }
+        }
+        let r = req(ReviewLevel::Dual);
+        let d = CliDispatcher::with_runner(
+            prompts(),
+            Box::new(PanicRunner),
+            Duration::from_secs(5),
+        );
+        let gem = d.dispatch(&r.for_reviewer("gemini"));
+        assert_eq!(gem.vote, ReviewVote::Abstain);
+        assert_eq!(gem.reviewer, "gemini");
+        // ...and in aggregation it can never satisfy quorum.
+        let mut dup = r.clone();
+        dup.reviewers = vec!["claude".into(), "gemini".into()];
+        let responses = vec![
+            resp(&dup, "claude", ReviewVote::Approve),
+            resp(&dup, "gemini", ReviewVote::Abstain),
+        ];
+        assert_eq!(aggregate_quorum(&dup, &responses, dup.ts).outcome, QuorumOutcome::Partial);
+    }
+
+    #[test]
+    fn duplicate_reviewer_in_pool_counted_once() {
+        // Bead 0p2: ["claude","claude"] is ONE independent reviewer.
+        let mut r = req(ReviewLevel::Dual);
+        r.reviewers = vec!["claude".into(), "claude".into()];
+        assert_eq!(r.deduped_reviewers(), vec!["claude".to_string()]);
+        let responses = vec![resp(&r, "claude", ReviewVote::Approve)];
+        let rep = aggregate_quorum(&r, &responses, r.ts);
+        assert_eq!(rep.approve, 1);
+        assert_eq!(rep.timeouts, 0, "deduped pool of 1, 1 answered");
+        assert_eq!(rep.outcome, QuorumOutcome::Partial, "quorum 2 unmet by one reviewer");
+    }
+
+    #[test]
+    fn cli_dispatcher_claude_envelope_and_codex_raw_both_parse() {
+        let r = req(ReviewLevel::Dual);
+        // claude: --output-format json envelope wrapping the reply in .result
+        let claude_fake = FakeRunner {
+            reply_for: |prog, stdin, _cwd| {
+                assert_eq!(prog, "claude");
+                let inner = approve_reply(stdin);
+                (
+                    format!(
+                        r#"{{"type":"result","result":{},"usage":{{"input_tokens":100,"output_tokens":10}}}}"#,
+                        serde_json::json!(inner).to_string()
+                    ),
+                    true,
+                )
+            },
+        };
+        let d = CliDispatcher::with_runner(prompts(), Box::new(claude_fake), Duration::from_secs(5));
+        let resp = d.dispatch(&r.for_reviewer("claude"));
+        assert_eq!(resp.vote, ReviewVote::Approve);
+        assert_eq!(resp.tokens_used, Some(110));
+
+        // codex: -o file carries the raw JSON (exercised via stdout here;
+        // the file-preference path is covered by the same parse below).
+        let codex_fake = FakeRunner {
+            reply_for: |prog, stdin, _cwd| {
+                assert_eq!(prog, "codex");
+                (approve_reply(stdin), true)
+            },
+        };
+        let d = CliDispatcher::with_runner(prompts(), Box::new(codex_fake), Duration::from_secs(5));
+        let resp = d.dispatch(&r.for_reviewer("codex"));
+        assert_eq!(resp.vote, ReviewVote::Approve);
+        assert_eq!(resp.tokens_used, None);
+    }
+
+    #[test]
+    fn cli_dispatcher_garbage_reply_is_abstain() {
+        let r = req(ReviewLevel::Dual);
+        let garbage = FakeRunner {
+            reply_for: |_prog, _stdin, _cwd| ("VERDICT: approve\nnot json at all".into(), true),
+        };
+        let d = CliDispatcher::with_runner(prompts(), Box::new(garbage), Duration::from_secs(5));
+        let resp = d.dispatch(&r.for_reviewer("claude"));
+        assert_eq!(resp.vote, ReviewVote::Abstain);
     }
 
     #[test]
