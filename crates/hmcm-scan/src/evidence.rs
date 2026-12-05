@@ -359,6 +359,7 @@ mod tests {
             region_sweep_completed: true,
             fsevents_dropped: false,
             tcc: Default::default(),
+            external_volumes_observed: 0,
             network_volumes_skipped: 0,
             scan_completed_at: Timestamp::from_millis(1_800_000_000_000),
             roots_covered: vec![PathBuf::from("/")],

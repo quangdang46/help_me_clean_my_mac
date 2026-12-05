@@ -120,6 +120,9 @@ scan:
   stowaway_budget_entries: 20000        # range 0–200k
   stowaway_max_depth: 12
   fd_budget: 256                 # range 64–1024
+  # Observe-only /Volumes inventory in doctor/scan reports (default false).
+  # Never admits external mounts as scan roots or cleanup targets.
+  observe_external_volumes: false
 
 # --- Classification --------------------------------------------------------------
 

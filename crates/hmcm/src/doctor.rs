@@ -478,6 +478,10 @@ pub fn collect(deep: bool) -> DoctorReport {
 
     // ---- local APFS snapshots / backup destinations (read-only)
     checks.push(snapshot_probe(false));
+    // ---- /Volumes observation: opt-in, report-only, never a scan root.
+    if observe_external_volumes() {
+        checks.push(external_volumes_probe());
+    }
 
     assemble(checks)
 }
@@ -972,6 +976,14 @@ fn disk_probe(data_root: &Path) -> Check {
     }
 }
 
+fn observe_external_volumes() -> bool {
+    hmcm::policy::Policy::load_or_fallback(None, None)
+        .policy
+        .config
+        .scan
+        .observe_external_volumes
+}
+
 fn io_err() -> String {
     std::io::Error::last_os_error().to_string()
 }
@@ -1012,6 +1024,58 @@ pub fn snapshot_check_with(runner: &dyn hmcm_macos::tmutil::TmutilRunner, deep: 
 
 pub fn snapshot_probe(deep: bool) -> Check {
     snapshot_check_with(&hmcm_macos::tmutil::ProcessTmutilRunner, deep)
+}
+
+/// Pure check builder for /Volumes observation. Injectable mount list and
+/// size lookup keep this testable with fake volumes (no real /Volumes).
+///
+/// `seen` counts every direct non-network mount under /Volumes; `sized`
+/// counts those with a real `ATTR_VOL_SPACEUSED`. The difference is the
+/// coverage gap — an unknown size is null, never zero. Only per-volume
+/// `space_used` is reported: on APFS it is NOT the shared container size.
+/// No path is admitted to any scan root, planner, or executor here.
+pub fn external_volumes_check_with(
+    mounts: &[hmcm_macos::vol::MountEntry],
+    sized: &dyn Fn(&std::path::Path) -> Option<u64>,
+) -> Check {
+    let observed = hmcm_macos::vol::external_volumes(mounts, |m| sized(m));
+    let sized_count = observed.iter().filter(|v| v.used_bytes.is_some()).count();
+    let entries: Vec<Value> = observed
+        .iter()
+        .map(|v| {
+            json!({
+                "path": v.mount_point,
+                "fstypename": v.fstypename,
+                "used_bytes": v.used_bytes,
+                "read_only": v.read_only,
+                "report_only": true,
+            })
+        })
+        .collect();
+    Check::ok(
+        "external_volumes",
+        json!({
+            "seen": entries.len(),
+            "sized": sized_count,
+            "coverage_gap": entries.len() - sized_count,
+            "volumes": entries,
+            "admitted_as_scan_roots": false,
+            "read_only": true,
+        }),
+    )
+}
+
+fn sized_of(mount: &std::path::Path) -> Option<u64> {
+    hmcm_macos::vol::volume_attrs(mount)
+        .ok()
+        .and_then(|set| set.vol_spaceused)
+}
+
+fn external_volumes_probe() -> Check {
+    match hmcm_macos::vol::list_mounts() {
+        Ok(mounts) => external_volumes_check_with(&mounts, &sized_of),
+        Err(e) => Check::fail("external_volumes", json!({"error": e.to_string()})),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,6 +1250,57 @@ mod tests {
         assert_eq!(
             runner.argv.lock().unwrap().as_slice(),
             &[vec!["listlocalsnapshots", "/"], vec!["listbackups"]]
+        );
+    }
+
+    #[test]
+    fn external_volumes_check_reports_fake_mounts_without_scan_roots() {
+        // MNT_LOCAL is 0x1000 on macOS; use the raw bit so this test
+        // needs no libc dependency in the hmcm crate.
+        let local = 0x1000u32;
+        let fake = |p: &str, flags: u32| hmcm_macos::vol::MountEntry {
+            mount_point: PathBuf::from(p),
+            fstypename: "apfs".into(),
+            mntfromname: String::new(),
+            flags,
+            bsize: 4096,
+            blocks: 1000,
+            bfree: 500,
+            bavail: 400,
+        };
+        let mounts = vec![
+            fake("/", 0),
+            fake("/Volumes/Drive", local),
+            fake("/Volumes/Opaque", local),
+            fake("/Volumes/Net", 0), // remote — skipped
+        ];
+        let looked_up = std::sync::Mutex::new(Vec::new());
+        let sized = |p: &std::path::Path| {
+            looked_up.lock().unwrap().push(p.to_path_buf());
+            (p.file_name().and_then(|n| n.to_str()) == Some("Drive")).then_some(9_000)
+        };
+        let c = external_volumes_check_with(&mounts, &sized);
+        let d = c.detail.as_ref().unwrap();
+        assert_eq!(c.id, "external_volumes");
+        assert_eq!(c.ok, Some(true));
+        assert_eq!(d["seen"], 2);
+        assert_eq!(d["sized"], 1);
+        assert_eq!(d["coverage_gap"], 1);
+        assert_eq!(d["admitted_as_scan_roots"], false);
+        assert_eq!(d["read_only"], true);
+        let rows = d["volumes"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["path"], "/Volumes/Drive");
+        assert_eq!(rows[0]["used_bytes"], 9_000);
+        assert_eq!(rows[0]["report_only"], true);
+        assert!(
+            rows[1]["used_bytes"].is_null(),
+            "unknown size is null, not zero"
+        );
+        assert_eq!(
+            looked_up.lock().unwrap().len(),
+            2,
+            "no walk: only two attr probes"
         );
     }
 

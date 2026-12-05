@@ -23,7 +23,7 @@ A copy-paste starting point lives at `policies/guardian.example.yaml`.
 |---|---|---|---|
 | `version` | int | `2` | policy schema version |
 | `mode` | enum | `observe` | `observe` \| `canary` \| `enforce` \| `fallback_safe`; observe is the floor default (§44) |
-| `roots` | list[str] | see §28 / example | scan roots; `~/Downloads` and `~/.docker` are REPORT_ONLY floor |
+| `roots` | list[str] | see §28 / example | scan roots; `~/Downloads` and `~/.docker` are REPORT_ONLY floor. `/Volumes/*` is never a root: external volumes are observed only in `hmcm doctor`, never admitted for management |
 | `exclude_roots` | list[str] | see §28 / example | never-touch roots; `{quarantine_root}` auto-added |
 | `adapters_dir` | path | `<data_root>/adapters` | plus built-ins compiled in |
 | `policy_file` | path | `~/.config/hmcm/guardian.yaml` | self-reference |
@@ -59,6 +59,7 @@ A copy-paste starting point lives at `policies/guardian.example.yaml`.
 | `stowaway_budget_entries` | 20000 | 0–200k |
 | `stowaway_max_depth` | 12 | — |
 | `fd_budget` | 256 | 64–1024 |
+| `observe_external_volumes` | `false` | opt-in report-only /Volumes inventory; external mounts are never scan roots or cleanup targets |
 
 ## `classify`
 

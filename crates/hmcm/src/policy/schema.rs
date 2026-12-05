@@ -199,6 +199,9 @@ pub struct ScanConfig {
     pub stowaway_max_depth: u64,
     /// range 64–1024
     pub fd_budget: u64,
+    /// Observe-only /Volumes inventory in doctor/scan reports. Never
+    /// admits external mounts as scan roots or cleanup targets.
+    pub observe_external_volumes: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -517,6 +520,7 @@ impl Default for ScanConfig {
             stowaway_budget_entries: 20_000,
             stowaway_max_depth: 12,
             fd_budget: 256,
+            observe_external_volumes: false,
         }
     }
 }

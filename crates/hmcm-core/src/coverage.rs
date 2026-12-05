@@ -46,6 +46,10 @@ pub struct Coverage {
     pub fsevents_dropped: bool,
     pub tcc: TccCoverage,
     pub network_volumes_skipped: u32,
+    /// Direct /Volumes mounts observed but never admitted as scan roots.
+    /// Report-only observation: their bytes are NOT part of managed scope.
+    #[serde(default)]
+    pub external_volumes_observed: u32,
     pub scan_completed_at: Timestamp,
     pub roots_covered: Vec<PathBuf>,
     pub root_windows: Vec<RootWindow>,

@@ -1,0 +1,16 @@
+# Device backup inventory (group 9): Finder/iTunes backups and their
+# Manifest databases live under ~/Library/MobileSync/Backup.
+# REPORT_ONLY by design — these are device snapshots, not regenerable
+# caches; no delete/truncate action is defined for this adapter.
+
+id = "ios-backup"
+kind = "ecosystem"
+platforms = ["macos"]
+
+[[artifact]]
+name = "{MobileSync/Backup,MobileSync/Backup/*}"
+under = ["{home}/Library"]
+class = "report_only"
+action = "report_only"
+category = "device.backup"
+note = "device backups are user data — measure and report only, never auto-manage"

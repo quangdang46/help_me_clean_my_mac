@@ -140,6 +140,7 @@ fn section_keys(section: &str) -> &'static [&'static str] {
             "stowaway_budget_entries",
             "stowaway_max_depth",
             "fd_budget",
+            "observe_external_volumes",
         ],
         "classify" => &[
             "min_idle_days_default",

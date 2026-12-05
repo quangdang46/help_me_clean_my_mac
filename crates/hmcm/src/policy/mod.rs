@@ -699,6 +699,19 @@ mod tests {
     }
 
     #[test]
+    fn external_volume_observation_is_opt_in() {
+        let off = load_from_str("version: 2\n", std::path::Path::new("test")).unwrap();
+        assert!(!off.config.scan.observe_external_volumes);
+        let on = load_from_str(
+            "version: 2\nscan:\n  observe_external_volumes: true\n",
+            std::path::Path::new("test"),
+        )
+        .unwrap();
+        assert!(on.config.scan.observe_external_volumes);
+        assert!(on.warnings.is_empty(), "{:?}", on.warnings);
+    }
+
+    #[test]
     fn unknown_key_warns_not_rejects() {
         let yaml = "version: 2\nbogus_key: 1\npressure:\n  frobnicate: true\n";
         let l = load_from_str(yaml, std::path::Path::new("test")).unwrap();

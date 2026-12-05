@@ -2233,6 +2233,22 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // take next cycle. Simplification: read current flag state (take()
     // cleared it; the flag ALSO feeds sweep_due which already ran).
     coverage.fsevents_dropped = ctx.shared.lock().map(|s| s.dirty.dropped).unwrap_or(false);
+    // Report-only /Volumes observation — counted for coverage honesty,
+    // never added to `roots`. Unknown size is a gap, not a zero-byte drive.
+    let vol_observed: Vec<PathBuf> = if ctx.guardian.scan.observe_external_volumes {
+        ctx.vol
+            .mounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.path)
+            .filter(|p| {
+                p.parent() == Some(std::path::Path::new("/Volumes")) && !p.starts_with(&ctx.home)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    coverage.external_volumes_observed = vol_observed.len() as u32;
 
     // Dedupe proc refs across roots (the proc sweep is system-wide and
     // identical per scan_root call) and hard-cap — `open_files_intersect`
@@ -2861,6 +2877,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             "roots": roots.len(),
             "candidates": candidates_total,
             "proc_refs": proc_seen,
+            "external_volumes_observed": vol_observed,
             "plan_items": plan.as_ref().map(|p| p.item_count()).unwrap_or(0),
             "plan_id": plan.as_ref().map(|p| p.plan_id.clone()),
             "skipped": skipped.len(),
@@ -2934,6 +2951,8 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     sc.insert("trigger".into(), json!(format!("{:?}", ctx.kind)));
     sc.insert("roots".into(), json!(roots.len()));
     sc.insert("entries_seen".into(), json!(entries_seen_total));
+    // Report-only /Volumes observation: count + paths, never scan roots.
+    sc.insert("external_volumes_observed".into(), json!(vol_observed));
     sc.insert("candidates".into(), json!(candidates_total));
     sc.insert("skipped".into(), json!(skipped.len()));
     sc.insert(

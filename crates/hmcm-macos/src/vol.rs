@@ -111,6 +111,58 @@ impl MountEntry {
     }
 }
 
+/// A non-system volume mounted under `/Volumes`, observed only.
+///
+/// `sizes` uses `ATTR_VOL_SPACEUSED` (per-volume used bytes; on APFS it is
+/// NOT the pool size). `None` is reported honestly, never as zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalVolume {
+    pub mount_point: PathBuf,
+    pub fstypename: String,
+    pub used_bytes: Option<u64>,
+    pub read_only: bool,
+}
+
+/// Filter a raw mount table for report-only external volumes under
+/// `/Volumes`. Deliberately conservative:
+///
+/// - the mount point must be a DIRECT child of `/Volumes` (this excludes
+///   the firmlinked system volumes and their mount aliases);
+/// - remote (`!MNT_LOCAL`) and `MNT_AUTOMOUNTED` mounts are skipped
+///   (network behavior is different and v1 never mutates across volumes);
+/// - an unreadable volume still appears with `used_bytes: None` — the
+///   mount-table record itself is the observation.
+///
+/// No filesystem walk, stat or mutation happens here. `used_bytes`
+/// comes from the caller's `volume_attrs` probe, which is also read-only.
+pub fn external_volumes(
+    mounts: &[MountEntry],
+    attrs: impl Fn(&Path) -> Option<u64>,
+) -> Vec<ExternalVolume> {
+    let mut out: Vec<ExternalVolume> = mounts
+        .iter()
+        .filter(|m| {
+            let ok = m
+                .mount_point
+                .parent()
+                .is_some_and(|p| p == Path::new("/Volumes"));
+            ok && m.mount_point.components().count() == 3
+                // libc has no MNT_NETWORK constant; MNT_LOCAL is the
+                // reliable inverse (network mounts do not set it).
+                && m.flags & (libc::MNT_LOCAL as u32) != 0
+                && m.flags & (libc::MNT_AUTOMOUNTED as u32) == 0
+        })
+        .map(|m| ExternalVolume {
+            mount_point: m.mount_point.clone(),
+            fstypename: m.fstypename.clone(),
+            used_bytes: attrs(&m.mount_point),
+            read_only: m.read_only(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+    out
+}
+
 /// Convert a NUL-terminated fixed char array (statfs path fields) to a
 /// PathBuf without UTF-8 lossiness.
 fn path_from_cstr_array<const N: usize>(raw: &[libc::c_char; N]) -> PathBuf {
@@ -432,4 +484,60 @@ pub fn container_pools(volumes: &[VolumeInfo]) -> HashMap<String, Vec<usize>> {
         pools.entry(v.container_pool_key()).or_default().push(i);
     }
     pools
+}
+
+#[cfg(test)]
+mod external_volume_tests {
+    use super::*;
+
+    fn mount(path: &str, fstype: &str, flags: u32) -> MountEntry {
+        MountEntry {
+            mount_point: PathBuf::from(path),
+            fstypename: fstype.into(),
+            mntfromname: String::new(),
+            flags,
+            bsize: 4096,
+            blocks: 1000,
+            bfree: 500,
+            bavail: 400,
+        }
+    }
+
+    #[test]
+    fn only_direct_non_network_volumes_children_are_observed() {
+        let mounts = vec![
+            mount("/", "apfs", 0),
+            mount("/System/Volumes/Data", "apfs", 0),
+            mount("/Volumes", "apfs", 0),
+            mount("/Volumes/Backup", "apfs", libc::MNT_LOCAL as u32),
+            mount("/Volumes/USB", "exfat", libc::MNT_LOCAL as u32),
+            mount("/Volumes/USB/nested", "apfs", 0),
+            mount("/Volumes/Net", "smbfs", 0),
+            mount("/Volumes/Auto", "apfs", libc::MNT_AUTOMOUNTED as u32),
+            mount(
+                "/Volumes/RO",
+                "hfs",
+                libc::MNT_LOCAL as u32 | libc::MNT_RDONLY as u32,
+            ),
+        ];
+        let seen = external_volumes(&mounts, |p| {
+            (p.file_name().and_then(|n| n.to_str()) == Some("Backup")).then_some(7_000)
+        });
+        let paths: Vec<_> = seen.iter().map(|v| v.mount_point.as_path()).collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("/Volumes/Backup"),
+                Path::new("/Volumes/RO"),
+                Path::new("/Volumes/USB"),
+            ]
+        );
+        assert_eq!(seen[0].used_bytes, Some(7_000));
+        assert_eq!(
+            seen[1].used_bytes, None,
+            "unreadable volume is not zero bytes"
+        );
+        assert!(seen[1].read_only);
+        assert_eq!(seen[2].fstypename, "exfat");
+    }
 }

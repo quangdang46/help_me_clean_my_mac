@@ -117,6 +117,10 @@ const BUILTIN_TOMLS: &[(&str, &str)] = &[
         include_str!("../../../adapters/ecosystems/hf.toml"),
     ),
     (
+        "builtin:ecosystems/ios-backup.toml",
+        include_str!("../../../adapters/ecosystems/ios-backup.toml"),
+    ),
+    (
         "builtin:ecosystems/jvm.toml",
         include_str!("../../../adapters/ecosystems/jvm.toml"),
     ),
@@ -1206,6 +1210,30 @@ action = "report_only"
             false,
         );
         assert_eq!(r.step, ClassifyStep::Floor);
+    }
+
+    #[test]
+    fn ios_backup_rows_classify_report_only() {
+        let clf = builtin_adapters().into_classifier_input();
+        let home = std::env::var("HOME").unwrap();
+        for p in [
+            format!("{home}/Library/MobileSync/Backup"),
+            format!("{home}/Library/MobileSync/Backup/00000000-0000-0000-0000-000000000000"),
+        ] {
+            let r = s265_classify(&clf, &p, true);
+            assert_eq!(r.outcome, ClassOutcome::ReportOnly, "{p}");
+            assert_eq!(r.step, ClassifyStep::Adapter, "{p}");
+            assert_eq!(r.adapter_class, Some(AdapterClass::ReportOnly), "{p}");
+            assert_eq!(r.action, Some(AdapterAction::ReportOnly), "{p}");
+        }
+        // A different Application Support child stays unclassified —
+        // the adapter does not widen to all app data.
+        let r = s265_classify(
+            &clf,
+            &format!("{home}/Library/Application Support/OtherApp"),
+            true,
+        );
+        assert_ne!(r.step, ClassifyStep::Adapter);
     }
 
     #[test]
