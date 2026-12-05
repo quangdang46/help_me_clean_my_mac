@@ -124,6 +124,11 @@ use hmcm::scheduler::{
 /// (live stall on 58617, bead ilj).
 const LEDGER_MAINTENANCE_COOLDOWN_MS: u64 = 60 * 60 * 1000;
 
+/// A gate-report worker is in-process: a marker left `running` across a
+/// daemon restart has no worker behind it. Re-run after this ceiling
+/// (generous for multi-GB ledgers, bounded for operators).
+const GATE_REPORT_STALE_MS: i64 = 10 * 60 * 1000;
+
 /// Bead a8i: bounded auto-review work queue. `push` never blocks on
 /// reviewer CLIs — it does a short lock, then notifies one sleeping
 /// worker. Workers block on the condvar (no polling sleeps).
@@ -5225,15 +5230,25 @@ impl DaemonDispatcher {
             .unwrap_or(policy::SOAK_REQUIRED_DAYS);
         let key = format!("soak:{days}");
         let meta_key = format!("hmcm.gate_report.{key}");
+        let now_ms = self.daemon.clock.wall().as_millis();
         if let Ok(Some(raw)) = self.daemon.store.meta_get(&meta_key) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if v.get("status").and_then(Value::as_str) != Some("running") {
                     return Ok(v);
                 }
+                // A worker dies with its daemon process. A marker left
+                // "running" across a restart (or longer than the scan
+                // ceiling) is stale — re-run instead of polling forever.
+                let started = v.get("started_ms").and_then(Value::as_i64).unwrap_or(i64::MIN);
+                if now_ms.saturating_sub(started) < GATE_REPORT_STALE_MS {
+                    return Ok(json!({"accepted": true, "running": true, "key": key}));
+                }
             }
-            return Ok(json!({"accepted": true, "running": true, "key": key}));
         }
-        let _ = self.daemon.store.meta_set(&meta_key, &json!({"status":"running","key":key}).to_string());
+        let _ = self.daemon.store.meta_set(
+            &meta_key,
+            &json!({"status":"running","key":key,"started_ms":now_ms}).to_string(),
+        );
         let dir = self.daemon.store.ledger_dir().clone();
         let store = self.daemon.store.clone();
         let mk = meta_key.clone();
@@ -5258,15 +5273,22 @@ impl DaemonDispatcher {
         }
         let key = format!("phase2:{}", criteria.min_verified_ops);
         let meta_key = format!("hmcm.gate_report.{key}");
+        let now_ms = self.daemon.clock.wall().as_millis();
         if let Ok(Some(raw)) = self.daemon.store.meta_get(&meta_key) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if v.get("status").and_then(Value::as_str) != Some("running") {
                     return Ok(v);
                 }
+                let started = v.get("started_ms").and_then(Value::as_i64).unwrap_or(i64::MIN);
+                if now_ms.saturating_sub(started) < GATE_REPORT_STALE_MS {
+                    return Ok(json!({"accepted": true, "running": true, "key": key}));
+                }
             }
-            return Ok(json!({"accepted": true, "running": true, "key": key}));
         }
-        let _ = self.daemon.store.meta_set(&meta_key, &json!({"status":"running","key":key}).to_string());
+        let _ = self.daemon.store.meta_set(
+            &meta_key,
+            &json!({"status":"running","key":key,"started_ms":now_ms}).to_string(),
+        );
         let dir = self.daemon.store.ledger_dir().clone();
         let store = self.daemon.store.clone();
         let mk = meta_key.clone();
