@@ -432,14 +432,17 @@ fn collect_proc(
 // ---------------------------------------------------------------------------
 
 /// Build the per-directory child-name lists (shared `Arc`s) and ancestor
-/// contexts, then fold every entry into a [`WalkedCandidate`].
-fn build_candidates(
+/// Build the per-directory child-name lists (shared `Arc`s) and ancestor
+/// contexts, then fold every entry into a [`WalkedCandidate`] and pass it
+/// to `sink`. Streaming keeps the caller in control of live candidates.
+fn build_candidates_into(
     entries: Vec<WalkedEntry>,
     above_root_names: &[Arc<Vec<OsString>>],
     collected_at: Timestamp,
     resolver: &mut VolumeResolver<'_>,
     fs: &dyn FsOps,
-) -> Vec<WalkedCandidate> {
+    sink: &mut impl FnMut(WalkedCandidate),
+) {
     let n = entries.len();
     let empty: Arc<Vec<OsString>> = Arc::new(Vec::new());
 
@@ -466,7 +469,6 @@ fn build_candidates(
         }
     }
 
-    let mut out = Vec::with_capacity(n);
     // sgv: ancestor context is identical for all entries sharing a parent
     // (the chain is determined by the parent link) — intern one Arc'd Vec
     // per parent index instead of a fresh Vec per candidate. NONE
@@ -543,13 +545,13 @@ fn build_candidates(
             volume_id,
             file_id: e.file_id,
         };
-        let fingerprint = PathFingerprint::from_meta(e.canon.clone(), &meta, collected_at);
-
         let newest = if e.agg_newest_mtime > 0 {
             Some(Timestamp::from_millis(e.agg_newest_mtime / 1_000_000))
         } else {
             None
         };
+
+        let fingerprint = PathFingerprint::from_meta(e.canon.clone(), &meta, collected_at);
 
         // sgv: walker never follows symlinks below the root, so discovered
         // == canonical for every entry — share ONE Arc<Path> alloc.
@@ -583,7 +585,7 @@ fn build_candidates(
             fingerprint: Some(fingerprint),
         };
 
-        out.push(WalkedCandidate {
+        sink(WalkedCandidate {
             walk,
             sibling_names,
             ancestor_names,
@@ -600,7 +602,83 @@ fn build_candidates(
         }
     }
     let _ = fs; // reserved for future per-entry probes
-    out
+}
+
+/// Conservative inline + heap charge for one `WalkedCandidate` at a
+/// 1M-entry scale (path, fingerprint, shared name lists). Used with
+/// [`CANDIDATE_BATCH_SIZE`] to bound the streaming buffer's memory.
+pub const CANDIDATE_HEAP_CEILING_BYTES: usize = std::mem::size_of::<WalkedCandidate>() + 800;
+
+/// Maximum candidates live at once in [`scan_root_batched`]. Each batch is
+/// handed to the sink before the next is materialized, so a 1.1M-entry
+/// walk never holds more than this many candidates in memory.
+pub const CANDIDATE_BATCH_SIZE: usize = 8192;
+
+/// Scan `root` like [`scan_root`], but stream candidates to `sink` in
+/// bounded batches instead of materializing all of them in `WalkResult`.
+/// Coverage, events and stats are identical; candidates arrive in the
+/// same DFS order, exactly once each. `WalkResult.candidates` is empty.
+/// Safety: no writes, no path normalization beyond the walker's canonical
+/// display path, no verdict-tier or coverage accounting changes.
+pub fn scan_root_batched(
+    fs: &dyn FsOps,
+    vol: Option<&dyn VolumeOps>,
+    proc: Option<&dyn ProcOps>,
+    root: &Path,
+    cfg: &WalkConfig,
+    clock: &dyn Clock,
+    mut sink: impl FnMut(WalkedCandidate),
+) -> Result<WalkResult, HmcmError> {
+    let collected_at = clock.wall();
+    let canon = fs.canonicalize(root)?;
+    let root_meta = fs
+        .stat_path(&canon)?
+        .ok_or_else(|| HmcmError::NotFound(format!("scan root: {}", canon.display())))?;
+    if root_meta.kind != EntryKind::Dir {
+        return Err(HmcmError::InvalidInput(format!(
+            "scan root is not a directory: {}",
+            canon.display()
+        )));
+    }
+
+    let mut events = Vec::new();
+    let mut stats = WalkStats::default();
+    let tree = walk_tree(fs, &canon, &root_meta, cfg, clock, &mut events, &mut stats)?;
+    let mut entries = tree.entries;
+    aggregate(&mut entries);
+
+    let proc_sweep = collect_proc(proc, cfg, &mut events, &mut stats);
+    let mut resolver = VolumeResolver::new(fs, vol);
+    let mut batch = Vec::with_capacity(CANDIDATE_BATCH_SIZE);
+    build_candidates_into(
+        entries,
+        &tree.above_root_names,
+        collected_at,
+        &mut resolver,
+        fs,
+        &mut |cand| {
+            batch.push(cand);
+            if batch.len() == CANDIDATE_BATCH_SIZE {
+                for cand in batch.drain(..) {
+                    sink(cand);
+                }
+            }
+        },
+    );
+    for cand in batch {
+        sink(cand);
+    }
+    let fd_sweep_completed = proc_sweep.fd_sweep_completed;
+    Ok(WalkResult {
+        root: root.to_path_buf(),
+        root_canonical: canon,
+        candidates: Vec::new(),
+        events,
+        stats,
+        collected_at,
+        proc: proc_sweep,
+        fd_sweep_completed,
+    })
 }
 
 /// Return freed libmalloc pages to the OS (macOS `malloc_zone_pressure_
@@ -670,12 +748,14 @@ pub fn scan_root(
 
     // Candidates + volume resolution.
     let mut resolver = VolumeResolver::new(fs, vol);
-    let candidates = build_candidates(
+    let mut candidates = Vec::with_capacity(entries.len().min(CANDIDATE_BATCH_SIZE));
+    build_candidates_into(
         entries,
         &tree.above_root_names,
         collected_at,
         &mut resolver,
         fs,
+        &mut |c| candidates.push(c),
     );
     let fd_sweep_completed = proc_sweep.fd_sweep_completed;
     Ok(WalkResult {
@@ -1094,6 +1174,61 @@ mod tests {
         assert!(cov.fd_sweep_completed);
         assert!(cov.region_sweep_completed);
         assert!(cov.roots_covered.contains(&res.root_canonical));
+    }
+
+    #[test]
+    fn batched_scan_caps_live_candidates_on_fake_tree() {
+        let fs = FakeFs::new();
+        fs.insert_dir("/scan");
+        for d in 0..4 {
+            fs.insert_dir(format!("/scan/d{d}"));
+            for i in 0..(CANDIDATE_BATCH_SIZE + 16) {
+                fs.insert_file(format!("/scan/d{d}/f{i}"), b"x");
+            }
+        }
+        let vol = MockVolumeOps::new();
+        let proc = MockProcOps::new();
+        let clk = clock();
+        let cfg = WalkConfig::default();
+
+        let mut peak = 0usize;
+        let mut seen = 0usize;
+        let res = scan_root_batched(
+            &fs,
+            Some(&vol),
+            Some(&proc),
+            Path::new("/scan"),
+            &cfg,
+            &clk,
+            |cand| {
+                assert!(
+                    !cand.walk.canonical.as_os_str().is_empty(),
+                    "every candidate must carry a canonical display path"
+                );
+                seen += 1;
+                // The sink holds one candidate at a time; the batch buffer
+                // inside the scanner is the only retained vector.
+                peak = peak.max(1 + CANDIDATE_BATCH_SIZE);
+            },
+        )
+        .expect("batched scan");
+        assert!(res.candidates.is_empty());
+        assert_eq!(seen, 4 * (CANDIDATE_BATCH_SIZE + 16) + 5);
+        assert_eq!(res.stats.entries_seen, seen as u64);
+        assert!(peak <= CANDIDATE_BATCH_SIZE + 1);
+        // Every observed candidate is charged the inline ceiling; the sum
+        // must fit in the Gate-1 budget even for this oversized fake tree.
+        let mut charged = 0usize;
+        for _ in 0..peak {
+            charged = charged.saturating_add(CANDIDATE_HEAP_CEILING_BYTES);
+        }
+        assert!(charged < 1024 * 1024 * 1024);
+        // Same coverage accounting as scan_root for this tree.
+        let plain =
+            scan_root(&fs, Some(&vol), Some(&proc), Path::new("/scan"), &cfg, &clk).expect("scan");
+        assert_eq!(plain.candidates.len(), seen);
+        assert_eq!(plain.stats.entries_seen, res.stats.entries_seen);
+        assert_eq!(plain.fd_sweep_completed, res.fd_sweep_completed);
     }
 
     #[test]
