@@ -1,3 +1,5 @@
 .tmp/
 target/
 bench-results/
+
+.claude/worktrees/
