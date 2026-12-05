@@ -1846,7 +1846,11 @@ fn sweep_rows_fingerprint(rows: &[hmcm_store::rows::SweepIndexRow]) -> String {
         r.path.to_string_lossy().hash(&mut h);
         r.kind.hash(&mut h);
         r.size_bytes.hash(&mut h);
-        r.mtime_ns.hash(&mut h);
+        // ponytail: mtime_ns deliberately excluded — a touched-but-
+        // unchanged file (active logs/caches) must not force a full
+        // root rewrite (~100s MB WAL, bead umi driver). The derived
+        // index may carry a stale mtime until the next changed sweep;
+        // identity/size/flags drift still rewrites.
         r.fs_flags.hash(&mut h);
         let v = h.finish();
         sum = sum.wrapping_add(v);
