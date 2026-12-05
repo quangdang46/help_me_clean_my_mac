@@ -3876,17 +3876,11 @@ impl CommandHandler for DaemonDispatcher {
                 .lease_ipc
                 .handle(&req.cmd, &req.args)
                 .map_err(|e| IpcError::protocol(&e.code, e.message)),
-            "agent_sessions" => Err(IpcError::protocol(
-                codes::E_CAP,
-                "session poller not wired (agent session-poller bead pending)",
-            )),
+            "agent_sessions" => self.agent_sessions(),
             "review_request" => self.review_request(req),
             "review_status" => self.review_status(req),
             "regret_report" => self.regret_report(),
-            "replay" => Err(IpcError::protocol(
-                codes::E_CAP,
-                "evidence replay store not wired",
-            )),
+            "replay" => self.replay(req),
             "ledger_tail" => self.ledger_tail(req),
             "ledger_stats" => self.ledger_stats(),
             // S52.3 rollout gates — read-only reports over the ledger.
@@ -4916,6 +4910,43 @@ impl DaemonDispatcher {
     }
 
     // -- misc --------------------------------------------------------------------
+
+    fn agent_sessions(&self) -> Result<Value, IpcError> {
+        // No live session poller wired (bead). Report honestly from
+        // leases + config so the command is useful for dogfood/ops.
+        let leases = self.daemon.store.lease_load_all().unwrap_or_default();
+        let hook_agents_enabled = self
+            .daemon
+            .shared
+            .lock()
+            .map(|s| s.policy.config.agents.enabled.clone())
+            .unwrap_or_default();
+        Ok(json!({
+            "wired": false,
+            "status": "session poller not wired (agent session-poller bead pending)",
+            "active_leases": leases.len(),
+            "hook_agents_enabled": hook_agents_enabled,
+        }))
+    }
+
+    fn replay(&self, req: &Request) -> Result<Value, IpcError> {
+        let from = req.args.get("from").and_then(Value::as_i64).unwrap_or(i64::MIN);
+        let to = req.args.get("to").and_then(Value::as_i64).unwrap_or(i64::MAX);
+        let kinds = ["candidate", "decision"];
+        let dir = self.daemon.store.ledger_dir().clone();
+        let rows = std::thread::spawn(move || hmcm_store::ledger::Ledger::open(&dir).and_then(|l| l.read_range(from, to, &kinds)))
+            .join()
+            .map_err(|_| IpcError::protocol(codes::E_JOURNAL, "replay panicked".to_string()))?
+            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("replay: {e}")))?;
+        let mut candidates = 0u64;
+        let mut decisions = 0u64;
+        let mut items = Vec::new();
+        for r in rows.into_iter().rev().take(200).collect::<Vec<_>>().into_iter().rev() {
+            if r.kind == "candidate" { candidates += 1; } else { decisions += 1; }
+            items.push(json!({"seq": r.seq, "ts_ms": r.ts_ms, "kind": r.kind, "payload": r.payload}));
+        }
+        Ok(json!({"from": from, "to": to, "candidates": candidates, "decisions": decisions, "items": items}))
+    }
 
     fn regret_report(&self) -> Result<Value, IpcError> {
         let s = self.daemon.shared.lock().unwrap();
