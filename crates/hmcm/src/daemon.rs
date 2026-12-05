@@ -167,6 +167,12 @@ pub struct DaemonShared {
     /// Open-file index cache for L4 hooks + DecisionCtx (ProcPathRefs).
     pub open_files: Vec<ProcPathRef>,
     pub open_files_mono_ms: u64,
+    /// Bead aij: true only when the cached index came from a COMPLETE
+    /// process sweep (no denied pids, no per-pid errors, not truncated).
+    /// An incomplete cache is never treated as "no process is using
+    /// this" — `open_files_stale` reports true and refresh must succeed
+    /// completely for L4 to proceed.
+    pub open_files_complete: bool,
     /// try_send/queue overflow counter (§25.1 backpressure metric).
     pub backpressure_events: u64,
     /// Boot-time journal recovery report (§12.4) for status/doctor.
@@ -243,7 +249,10 @@ impl L4Hooks for DaemonL4Hooks {
         self.shared
             .lock()
             .map(|s| {
-                s.open_files_mono_ms == 0
+                // Bead aij: an incomplete sweep is stale by definition,
+                // however recent — its emptiness proves nothing.
+                !s.open_files_complete
+                    || s.open_files_mono_ms == 0
                     || self.clock.mono_ms().saturating_sub(s.open_files_mono_ms) > 60_000
             })
             .unwrap_or(true)
@@ -252,28 +261,49 @@ impl L4Hooks for DaemonL4Hooks {
     fn refresh_open_files(&self) -> Result<(), hmcm_core::error::HmcmError> {
         // Bead hyi: real live sweep at L4 time — the scan-cycle cache can
         // be minutes old while a process starts using the tree NOW.
-        // Partial coverage (list failed) is an Err so L4 fails closed.
+        // Bead aij: coverage honesty — a sweep with denied pids, per-pid
+        // errors, or truncated results is INCOMPLETE evidence: it is
+        // stored (better than nothing for diagnostics) but the stamp is
+        // NOT freshened, complete=false, and Err is returned so L4
+        // aborts (OpenScanIncomplete) instead of treating a partial
+        // snapshot as proof of no concurrent use.
         let procs = self.proc.list_processes()?;
         let mut refs: Vec<hmcm_core::traits::ProcPathRef> = Vec::new();
+        let mut denied = 0u64;
+        let mut errors = 0u64;
         for p in &procs {
-            if p.pid == 0 || p.denied {
+            if p.pid == 0 {
                 continue;
             }
-            // Per-pid failure = process gone/denied mid-sweep; skip it
-            // (coverage gap is already encoded by `denied` on the row).
-            if let Ok(paths) = self.proc.proc_paths(p.pid) {
-                refs.extend(paths);
+            if p.denied {
+                denied += 1;
+                continue;
+            }
+            match self.proc.proc_paths(p.pid) {
+                Ok(paths) => refs.extend(paths),
+                Err(_) => errors += 1,
             }
         }
-        refs.truncate(50_000);
+        let truncated = refs.len() > 50_000;
+        if truncated {
+            refs.truncate(50_000);
+        }
+        let complete = denied == 0 && errors == 0 && !truncated;
         let now = self.clock.mono_ms();
         let mut s = self
             .shared
             .lock()
             .map_err(|_| hmcm_core::error::HmcmError::Internal("shared lock poisoned".into()))?;
         s.open_files = refs;
-        s.open_files_mono_ms = now;
-        Ok(())
+        s.open_files_complete = complete;
+        if complete {
+            s.open_files_mono_ms = now;
+            Ok(())
+        } else {
+            Err(hmcm_core::error::HmcmError::Internal(format!(
+                "process sweep incomplete (denied={denied} errors={errors} truncated={truncated}) — L4 must abort"
+            )))
+        }
     }
 
     fn policy_recheck(&self, op: &CleanOp) -> Result<(), hmcm_core::SkipReason> {
@@ -813,6 +843,7 @@ impl Daemon {
             last_scan: None,
             open_files: Vec::new(),
             open_files_mono_ms: 0,
+            open_files_complete: false,
             backpressure_events: 0,
             recovery,
             admitted_roots: admitted_roots.clone(),
@@ -1968,6 +1999,8 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             all_open_files.push(r);
         }
     }
+    // Bead aij: remember whether the 50k cap dropped evidence.
+    let open_files_truncated = all_open_files.len() > 50_000;
     all_open_files.truncate(50_000);
     // sgv: do NOT retain one EvidenceBundle+Verdict per candidate — a
     // 1.1M-entry root would pin >1GB until post-loop persistence. Ledger
@@ -2564,8 +2597,12 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 })
                 .collect();
         }
-        // refresh open-file cache stamp + bound
+        // refresh open-file cache stamp + bound (bead aij: completeness
+        // follows the cycle's real coverage — an incomplete proc sweep
+        // must not stamp the cache fresh).
         s.open_files = all_open_files;
+        s.open_files_complete =
+            coverage.fd_sweep_completed && coverage.pids_denied == 0 && !open_files_truncated;
         s.open_files_mono_ms = now_mono;
         let summ = json!({
             "cycle_id": ctx.cycle_id,
@@ -2958,14 +2995,25 @@ fn build_tool_prune_op(
         ("adapter:node/.pnpm-store", ToolKind::Pnpm, &["pnpm", "store", "prune"]),
         ("adapter:node/.yarn/cache", ToolKind::YarnV1, &["yarn", "cache", "clean"]),
         ("adapter:node/.bun/install/cache", ToolKind::Bun, &["bun", "pm", "cache", "prune"]),
-        ("adapter:brew/Homebrew", ToolKind::Brew, &["brew", "cleanup", "--prune=all"]),
-        ("adapter:go/pkg/mod/cache", ToolKind::Go, &["go", "clean", "-cache", "-testcache"]),
         ("adapter:python/pip", ToolKind::Pip, &["pip", "cache", "purge"]),
         ("adapter:python/uv", ToolKind::Uv, &["uv", "cache", "prune"]),
         ("adapter:php/composer", ToolKind::Composer, &["composer", "clear-cache", "--gc"]),
-        ("adapter:android/caches", ToolKind::GradleCache, &["gradle", "--stop"]),
-        ("adapter:xcode/CoreSimulator/Caches", ToolKind::XcodeSimCache, &["xcrun", "simctl", "delete", "unavailable"]),
-        ("adapter:playwright/ms-playwright", ToolKind::Playwright, &["playwright", "uninstall"]),
+        // Bead 40s (Gate A): the following mappings were REMOVED because
+        // their semantics/blast radius do not match the candidate they
+        // prune — they now fall through to the no-mapping skip below
+        // (report-only) until a per-command blast-radius contract is
+        // proven:
+        // - brew/Homebrew: `brew cleanup --prune=all` can remove
+        //   installed Cellar versions; the floor protects Cellar/
+        //   Caskroom from manual delete, this command reaches them.
+        // - go/pkg/mod/cache: `go clean -cache` prunes the BUILD cache,
+        //   not pkg/mod.
+        // - android/caches: `gradle --stop` stops daemons; it cleans
+        //   nothing.
+        // - xcode/CoreSimulator/Caches: `simctl delete unavailable`
+        //   deletes simulator DEVICES, wider than the cache candidate.
+        // - playwright/ms-playwright: `playwright uninstall` is
+        //   unscoped; needs exact browser-install targeting first.
     ];
     let rule_id = c.rule_id.as_deref().unwrap_or("");
     let Some(&(_, kind, argv_ref)) = TOOL_PRUNE_MAP.iter().find(|(r, _, _)| *r == rule_id) else {
@@ -5112,6 +5160,24 @@ mod tests {
             other => panic!("expected PruneToolCache, got {}", other.kind_name()),
         }
         assert_ne!(op.kind_name(), "delete_tree");
+    }
+
+    #[test]
+    fn demoted_prune_mappings_yield_skip_never_op() {
+        // Bead 40s: wrong-semantics mappings (brew --prune=all reaching
+        // Cellar, go clean -cache for pkg/mod, gradle --stop, simctl
+        // delete, playwright uninstall) must produce NO typed op.
+        for rule in [
+            "adapter:brew/Homebrew",
+            "adapter:go/pkg/mod/cache",
+            "adapter:android/caches",
+            "adapter:xcode/CoreSimulator/Caches",
+            "adapter:playwright/ms-playwright",
+        ] {
+            let r = build_tool_prune_op(&tool_prune_classification(rule));
+            assert!(r.is_err(), "{rule} must not construct a prune op");
+            assert_eq!(r.unwrap_err().0, hmcm_core::SkipReason::ToolNeverAllowed);
+        }
     }
 
     #[test]
