@@ -476,6 +476,9 @@ pub fn collect(deep: bool) -> DoctorReport {
     // ---- disk
     checks.push(disk_probe(&data_root));
 
+    // ---- local APFS snapshots / backup destinations (read-only)
+    checks.push(snapshot_probe(false));
+
     assemble(checks)
 }
 
@@ -960,7 +963,10 @@ fn disk_probe(data_root: &Path) -> Check {
             } else {
                 0.0
             };
-            disk_check(free_pct, &format!("{} ({})", data_root.display(), st.fstypename))
+            disk_check(
+                free_pct,
+                &format!("{} ({})", data_root.display(), st.fstypename),
+            )
         }
         Err(e) => Check::fail("disk", json!({"error": e.to_string()})),
     }
@@ -968,6 +974,47 @@ fn disk_probe(data_root: &Path) -> Check {
 
 fn io_err() -> String {
     std::io::Error::last_os_error().to_string()
+}
+
+/// Pure check builder for the read-only APFS snapshot inventory.
+/// `deep` includes backup destination lines; both commands are pure reads.
+/// Fail closed: any probe error becomes `ok:false` with no fabricated count.
+pub fn snapshot_check_with(
+    runner: &dyn hmcm_macos::tmutil::TmutilRunner,
+    deep: bool,
+) -> Check {
+    use hmcm_macos::tmutil::{list_backups_with, list_local_snapshots_with, DOCTOR_TMUTIL_TIMEOUT};
+
+    let (snapshot_timed_out, names) =
+        match list_local_snapshots_with("/", runner, DOCTOR_TMUTIL_TIMEOUT) {
+            Ok(v) => v,
+            Err(e) => return Check::fail("snapshots", json!({"error": e.to_string()})),
+        };
+    let (backup_timed_out, destinations) = if deep {
+        match list_backups_with(runner, DOCTOR_TMUTIL_TIMEOUT) {
+            Ok(v) => v,
+            Err(e) => return Check::fail("snapshots", json!({"error": e.to_string()})),
+        }
+    } else {
+        (false, Vec::new())
+    };
+    let mut detail = json!({
+        "mount": "/",
+        "count": names.len(),
+        "names": names,
+        "timed_out": snapshot_timed_out,
+        "read_only": true,
+    });
+    if deep {
+        detail["backup_count"] = json!(destinations.len());
+        detail["backup_destinations"] = json!(destinations);
+        detail["backup_timed_out"] = json!(backup_timed_out);
+    }
+    Check::ok("snapshots", detail)
+}
+
+pub fn snapshot_probe(deep: bool) -> Check {
+    snapshot_check_with(&hmcm_macos::tmutil::ProcessTmutilRunner, deep)
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,6 +1142,72 @@ mod tests {
         assert!(keys.contains(&"ok"));
         assert!(keys.contains(&"detail"));
         assert!(!keys.contains(&"warn"), "warn must be omitted when false");
+    }
+
+    struct FakeTmutil {
+        fail: bool,
+        argv: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeTmutil {
+        fn new() -> Self {
+            Self {
+                fail: false,
+                argv: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl hmcm_macos::tmutil::TmutilRunner for FakeTmutil {
+        fn run(
+            &self,
+            argv: &[&str],
+            _timeout: Duration,
+        ) -> hmcm_macos::Result<(bool, Vec<u8>)> {
+            self.argv
+                .lock()
+                .unwrap()
+                .push(argv.iter().map(|s| s.to_string()).collect());
+            if self.fail {
+                return Err(hmcm_macos::MacOsError::Unsupported("fake spawn failure"));
+            }
+            let out = match argv.first().copied() {
+                Some("listlocalsnapshots") => {
+                    b"Snapshots for volume group associated with disk /:\ncom.apple.TimeMachine.2026-12-01-120000.local\n".to_vec()
+                }
+                Some("listbackups") => b"/Volumes/Backup\n".to_vec(),
+                _ => panic!("unexpected tmutil verb"),
+            };
+            Ok((false, out))
+        }
+    }
+
+    #[test]
+    fn snapshot_check_from_fake_runner() {
+        let runner = FakeTmutil::new();
+        let c = snapshot_check_with(&runner, true);
+        assert_eq!(c.ok, Some(true));
+        assert_eq!(c.detail.as_ref().unwrap()["count"], 1);
+        assert_eq!(c.detail.as_ref().unwrap()["backup_count"], 1);
+        assert_eq!(c.detail.as_ref().unwrap()["read_only"], true);
+        assert_eq!(
+            runner.argv.lock().unwrap().as_slice(),
+            &[
+                vec!["listlocalsnapshots", "/"],
+                vec!["listbackups"]
+            ]
+        );
+    }
+
+    #[test]
+    fn snapshot_check_fails_closed_on_probe_error() {
+        let mut runner = FakeTmutil::new();
+        runner.fail = true;
+        let c = snapshot_check_with(&runner, false);
+        assert_eq!(c.ok, Some(false));
+        assert_eq!(c.id, "snapshots");
+        assert!(c.detail.as_ref().unwrap()["error"].is_string());
+        assert!(c.detail.as_ref().unwrap().get("count").is_none());
     }
 
     #[test]

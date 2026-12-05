@@ -584,8 +584,10 @@ pub async fn run(cli: &Cli) -> i32 {
         Commands::Doctor { deep, fix } => {
             let _ = fix; // GAP(pol): --fix remediation actions TBD
             let report = if *deep {
-                let mut r = crate::doctor::collect(true);
+                let mut r = crate::doctor::collect(false);
                 r.checks.extend(crate::doctor::collect_deep_extras());
+                // One runner call covers both read-only tmutil verbs.
+                r.checks.push(crate::doctor::snapshot_probe(true));
                 r
             } else {
                 crate::doctor::collect(false)
