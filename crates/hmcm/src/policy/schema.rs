@@ -607,7 +607,9 @@ impl Default for ExecConfig {
 impl Default for ReviewConfig {
     fn default() -> Self {
         ReviewConfig {
-            enabled: true,
+            // Bead 0ho: review sends redacted evidence bundles to
+            // external reviewer CLIs — opt-in OFF by default (privacy).
+            enabled: false,
             quorum: 2,
             reviewers: vec!["claude".into(), "codex".into()],
             approval_ttl_secs: 1800,

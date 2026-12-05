@@ -2,6 +2,8 @@
 
 An autonomous, safety-first storage lifecycle manager for macOS. It continuously discovers, evaluates, and reclaims unnecessary storage across the entire Mac environment while preserving valuable user data, active work, and recoverability — without requiring routine human intervention.
 
+**Why this exists.** Whenever the disk filled up, the manual ritual was: open `claude`, run the self-made `clean-storage` skill, wait for agents to scan the whole machine, answer a round of questions about what to delete, and only then did anything get removed. That ritual is exactly what HMCM replaces: a background daemon watches storage continuously, applies the same evidence-first judgement by itself, and removes only what is provably regenerable — so the disk-full day no longer costs an afternoon of prompting and babysitting agents.
+
 <div align="center">
   <img src="docs/assets/hmcm_illustration.webp" alt="hmcm keeping regenerable data separate from protected work" width="800">
 </div>
@@ -94,7 +96,7 @@ Mode progression is conservative and mostly manual: `observe → canary` require
 
 ## Build and run
 
-Requires Rust (see `rust-toolchain.toml`; the workspace targets Rust 1.85+) and macOS 13+.
+Requires Rust (see `rust-toolchain.toml`; the workspace targets Rust 1.89+) and macOS 13+.
 
 ```bash
 cargo build --release -p hmcm
@@ -232,19 +234,25 @@ two independent reviewer agents vote → quorum decides; disagreement or timeout
   transport: the daemon redacts the evidence bundle, dispatches it to the two reviewer CLIs
   (Claude Code + Codex) concurrently, binds each vote to a signed candidate/evidence hash,
   and persists request + verdicts (`CliDispatcher`, beads 54y steps 1–2).
-- **Not finished yet:** the scheduler does not yet trigger reviews automatically when a scan
-  finds review-gated candidates (today you start one with `hmcm review request`), and the
-  review→plan lifecycle has known integration defects being fixed before any mutating mode
-  uses it (prompt/parser contract alignment, stable candidate identity across scans,
-  gate re-pass parity — see beads `w16`/`xir`). Reviewer daily budgets are partially enforced.
-  Treat dual review as implemented-but-not-yet-autonomous in the scan loop.
+- **Implemented (bead `xir`):** scheduler auto-dispatch — a completed scan hands its
+  review-gated candidates to the same budgeted dispatch batch (daily cycle cap hard,
+  token cap best-effort, daemon-wide concurrency bound); stable candidate identity
+  across scans; gate re-pass with the real class assessment. `hmcm review request`
+  remains available for manual runs.
+- **Implemented (bead `0ho`):** `review.quorum` is the approval threshold (the class
+  level is a floor config can only raise), reviewer ids are validated unique +
+  whitelisted at load, the daily token read fails closed, and review is opt-in
+  OFF by default — enabling it sends redacted evidence to external CLIs.
+- **Not finished yet:** dispatch still runs synchronously at the tail of the scan
+  cycle (bounded queue/worker pool is planned), and ToolPrune preconditions and
+  blast-radius contracts are being hardened (Gate A beads `adj`/`a1w`/`40s`).
 - **Hard limit (unchanged):** reviewers are advisory. A dual approval can allow a Tier-2 item
   to proceed to quarantine; it can never promote `PROTECTED`/`UNKNOWN` to `SAFE`, override the
   compiled floor, or authorize a mutation in `observe` mode.
 
 ## Scope and limitations
 
-- **macOS only**, Rust 1.85+. No supported release/installer beyond building from source and `./install.sh`.
+- **macOS only**, Rust 1.89+. No supported release/installer beyond building from source and `./install.sh`.
 - **Default mode is `observe`: no mutation.** Cleanup requires explicit opt-in (`canary` with configured roots, later `enforce`).
 - **Incomplete coverage lowers safety.** Process inspection is limited by macOS permissions (TCC); a fresh install has no historical inactivity data, so nothing is treated as idle until coverage is continuous. Filesystem-event gaps demote candidates rather than letting them through.
 - **Report-only in v1 scope:** Downloads/Documents/Desktop/Pictures and other user dirs, Docker volumes, Xcode archives and simulator runtimes. **Not yet instrumented:** APFS snapshots, device backups, network volumes, and external drives — planned as observe/report first, but no measuring code exists today.

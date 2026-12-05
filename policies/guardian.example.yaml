@@ -198,16 +198,18 @@ exec:
 
 # --- Reviewer quorum -------------------------------------------------------------------
 # NOTE: when enabled, review sends REDACTED evidence bundles to external
-# reviewer CLIs (claude / codex subprocesses) on this machine. The
-# example ships enabled:true for demonstration — set enabled:false unless
-# you deliberately want evidence leaving the machine. Daily cycle/token
-# budgets (max_cycles_per_day / max_tokens_per_day) are enforced
-# fail-closed in the daemon when a budget is exhausted.
+# reviewer CLIs (claude / codex subprocesses) on this machine. This is
+# privacy-sensitive (evidence leaves the machine), so review is opt-in
+# OFF by default (bead 0ho) — set enabled:true only if you deliberately
+# want it. Daily cycle budget (max_cycles_per_day) is a HARD cap,
+# enforced fail-closed from stored rows; the token cap
+# (max_tokens_per_day) is best-effort accounting (fail-closed store
+# read; tokens only exist when a reviewer CLI reports usage).
 
 review:
   # Sends redacted evidence to external CLIs — opt in deliberately.
-  enabled: true
-  quorum: 2                      # range 1–3; must be ≤ len(reviewers)
+  enabled: false
+  quorum: 2                      # approval threshold, range 1–3; the class level (classes.review) is a floor config can only raise; must be ≤ distinct valid reviewers
   reviewers:
     - claude
     - codex

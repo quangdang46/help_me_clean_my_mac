@@ -752,11 +752,30 @@ mod tests {
 
     #[test]
     fn quorum_must_not_exceed_reviewers() {
-        let yaml = "review:\n  quorum: 3\n  reviewers: [claude]\n";
+        let yaml = "review:\n  enabled: true\n  quorum: 3\n  reviewers: [claude]\n";
         assert!(matches!(
             load_from_str(yaml, std::path::Path::new("t")),
             Err(LoadError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn reviewers_must_be_unique_whitelisted() {
+        // Bead 0ho: duplicates inflate the pool without an independent
+        // vote; unknown ids are not dispatchable CLIs.
+        let dup = "review:\n  enabled: true\n  quorum: 2\n  reviewers: [claude, claude]\n";
+        assert!(matches!(
+            load_from_str(dup, std::path::Path::new("t")),
+            Err(LoadError::Validation(_))
+        ));
+        let unknown = "review:\n  enabled: true\n  quorum: 1\n  reviewers: [gpt-9]\n";
+        assert!(matches!(
+            load_from_str(unknown, std::path::Path::new("t")),
+            Err(LoadError::Validation(_))
+        ));
+        // Disabled review skips reviewer validation (default OFF path).
+        let off = "review:\n  quorum: 3\n  reviewers: [gpt-9]\n";
+        assert!(load_from_str(off, std::path::Path::new("t")).is_ok());
     }
 
     #[test]

@@ -64,6 +64,12 @@ pub struct ReviewCandidate<'a> {
     pub verdict: &'a Verdict,
     /// Proposed operation kind (e.g. "delete_tree") — part of the binding.
     pub proposed_op_kind: &'a str,
+    /// Approval threshold for this candidate (bead 0ho): the caller
+    /// (daemon) derives it from the class level AND the configured
+    /// `review.quorum` — `max(quorum_for(level), cfg.quorum)`, clamped
+    /// to the reviewer pool size. `build_request` uses it verbatim so
+    /// the stored `quorum_needed` and the binding always agree.
+    pub quorum: u32,
 }
 
 /// Reviewer prompt pair (bead 54y step 1). Roles are POSITIONAL in
@@ -304,7 +310,10 @@ pub fn build_request(
     }
     let psha = prompts_sha256(prompts);
     let eh = evidence_hash(cand.bundle, policy_version, &psha)?;
-    let quorum = quorum_for(cand.verdict.requires_review);
+    // Bead 0ho: the threshold comes from the candidate (daemon-derived:
+    // max(class-level floor, configured review.quorum)); the class level
+    // alone no longer silently fixes it here.
+    let quorum = cand.quorum;
     let bind = binding(
         cand.id,
         &eh,
@@ -1105,7 +1114,7 @@ mod tests {
         let b = bundle();
         let v = verdict(level);
         build_request(
-            ReviewCandidate { id: "cand-1", bundle: &b, verdict: &v, proposed_op_kind: "delete_tree" },
+            ReviewCandidate { id: "cand-1", bundle: &b, verdict: &v, proposed_op_kind: "delete_tree", quorum: quorum_for(level) },
             &reviewers(),
             Timestamp::from_millis(2_000),
             Duration::from_secs(1800),
@@ -1135,7 +1144,7 @@ mod tests {
         let b = bundle();
         let v = verdict(ReviewLevel::None);
         let r = build_request(
-            ReviewCandidate { id: "c", bundle: &b, verdict: &v, proposed_op_kind: "delete_tree" },
+            ReviewCandidate { id: "c", bundle: &b, verdict: &v, proposed_op_kind: "delete_tree", quorum: 0 },
             &reviewers(),
             Timestamp::from_millis(0),
             Duration::from_secs(60),
@@ -1590,8 +1599,8 @@ mod tests {
         let v_none = verdict(ReviewLevel::None);
         let v_dual = verdict(ReviewLevel::Dual);
         let cands = [
-            ReviewCandidate { id: "a", bundle: &b, verdict: &v_none, proposed_op_kind: "delete_tree" },
-            ReviewCandidate { id: "b", bundle: &b, verdict: &v_dual, proposed_op_kind: "delete_tree" },
+            ReviewCandidate { id: "a", bundle: &b, verdict: &v_none, proposed_op_kind: "delete_tree", quorum: 0 },
+            ReviewCandidate { id: "b", bundle: &b, verdict: &v_dual, proposed_op_kind: "delete_tree", quorum: quorum_for(ReviewLevel::Dual) },
         ];
         let reqs = collect_requests(&cands, &reviewers(), Timestamp::from_millis(0), Duration::from_secs(60), "p", &prompts()).unwrap();
         assert_eq!(reqs.len(), 1);

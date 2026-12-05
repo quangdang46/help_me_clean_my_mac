@@ -134,13 +134,13 @@ A copy-paste starting point lives at `policies/guardian.example.yaml`.
 
 | Key | Default | Range/constraint |
 |---|---|---|
-| `enabled` | true | — |
-| `quorum` | 2 | 1–3; must be ≤ `len(reviewers)` |
-| `reviewers` | `[claude, codex]` | — |
+| `enabled` | false | opt-in OFF by default (privacy: bundles go to external CLIs) — bead `0ho` |
+| `quorum` | 2 | 1–3; approval THRESHOLD. The class level (`classes.review`) is a floor config can only raise: threshold = `max(quorum_for(level), quorum)`, clamped to distinct valid reviewers. Changing it invalidates previously issued approvals (binding) |
+| `reviewers` | `[claude, codex]` | unique ids from `{claude, codex}` (validated at load when enabled) |
 | `approval_ttl_secs` | 1800 | — |
 | `request_ttl_secs` | 1800 | 300–7200 |
 | `max_cycles_per_day` | 50 | 1–500 |
-| `max_tokens_per_day` | 2000000 | 100k–50M |
+| `max_tokens_per_day` | 2000000 | 100k–50M; cycles are the HARD cap, tokens best-effort (only when a CLI reports usage) with a fail-closed store read |
 | `max_concurrency` | 2 | — |
 | `prompts` | `{forensic, risk}` | each ≤32KB |
 

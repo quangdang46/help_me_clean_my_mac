@@ -85,8 +85,8 @@ use hmcm_scan::evidence::{
 use hmcm_scan::forecast::{ForecastConfig, ForecasterPool, HeadroomSample};
 use hmcm_scan::pressure::PressureConfig as ScanPressureConfig;
 use hmcm_scan::review::{
-    self, aggregate_quorum, binding as review_binding, collect_requests, prompts_sha256,
-    quorum_annotation, quorum_for, CliDispatcher, QuorumOutcome, ReviewPrompts,
+    self, aggregate_quorum, binding as review_binding, collect_requests, is_valid_reviewer,
+    prompts_sha256, quorum_annotation, quorum_for, CliDispatcher, QuorumOutcome, ReviewPrompts,
 };
 use hmcm_scan::stowaway::{self, StowawayConfig};
 use hmcm_scan::veto::{ClassAssessment, DecisionCtx, PathProbe, PolicyView, StowawayScan};
@@ -3195,23 +3195,28 @@ fn utc_day(ms: i64) -> i64 {
 const REVIEW_TOKEN_META_KEY: &str = "review_tokens";
 
 /// Load today's CLI-reported token total from the store meta KV
-/// (0 when absent, stale-day, or unreadable — fail-open for the token
-/// budget only; the cycles budget is enforced from rows and fails
-/// closed). GAP: tokens are only known when a CLI envelope reports
-/// usage (claude json does; codex -o does not), so this undercounts
-/// codex dispatches. Cycles remain the hard budget; token spend is
-/// tracked best-effort, never fabricated (bead 0p2).
-fn review_tokens_today_load(store: &hmcm_store::Store, today: i64) -> u64 {
-    let Ok(Some(raw)) = store.meta_get(REVIEW_TOKEN_META_KEY) else {
-        return 0;
+/// (0 when absent or stale-day). A store READ error is an `Err` —
+/// callers must fail closed (bead 0ho): treating an unreadable store
+/// as "0 tokens spent" would silently disable the daily token budget.
+/// GAP: tokens are only known when a CLI envelope reports usage
+/// (claude json does; codex -o does not), so this undercounts codex
+/// dispatches even when it reads fine. Cycles (enforced from rows)
+/// remain the HARD budget; the token cap is best-effort accounting
+/// with a fail-closed store read — never fabricated (bead 0p2).
+fn review_tokens_today_load(store: &hmcm_store::Store, today: i64) -> Result<u64, String> {
+    let Some(raw) = store
+        .meta_get(REVIEW_TOKEN_META_KEY)
+        .map_err(|e| format!("review token budget read failed (fail closed): {e}"))?
+    else {
+        return Ok(0);
     };
     let Some((day, n)) = raw.split_once(':') else {
-        return 0;
+        return Ok(0);
     };
     if day.parse::<i64>().unwrap_or(i64::MIN) != today {
-        return 0;
+        return Ok(0);
     }
-    n.parse::<u64>().unwrap_or(0)
+    Ok(n.parse::<u64>().unwrap_or(0))
 }
 
 /// Persist today's token total (`<day>:<n>`) to the store meta KV.
@@ -3235,34 +3240,52 @@ fn review_prompts_for(cfg: &ReviewConfig) -> ReviewPrompts {
 }
 
 /// Effective quorum rule (54y step 2 — ONE coherent rule): the per-class
-/// `ReviewLevel` from `classes.review.<class>` WINS — `decide()` already
-/// folded it into `verdict.requires_review`, and `quorum_for` maps
-/// Single→1 / Dual→2. `review.quorum` in guardian.yaml is the DEFAULT
-/// when a class is marked Dual (the level selects dual review; the
-/// config value sizes the reviewer pool that must approve — `collect_
-/// requests` requests exactly `quorum_for(Dual)=2` approvals from the
-/// configured pool, and the loader already enforces
-/// `review.quorum <= len(reviewers)`). Config values outside 1..=2
-/// clamp to the level's quorum so a misconfigured pool can never
-/// silently lower the bar below the class level.
+/// Bead 0ho — `review.quorum` is the APPROVAL THRESHOLD (what the name
+/// says), not a pool size. The class level (`classes.review.<class>` →
+/// `verdict.requires_review`, folded by `decide()`) is a floor that
+/// config can only raise: `want = clamp(max(quorum_for(level),
+/// cfg.quorum), 1, pool.len())` — config can never silently lower the
+/// bar below the class level, and the threshold can never exceed the
+/// pool (the loader also enforces `quorum <= len(reviewers)`).
+///
+/// The returned pool is EVERY configured reviewer (deduped, filtered to
+/// the `{claude, codex}` whitelist): reviewers beyond the threshold
+/// still vote, so a reject from any of them blocks (fail-closed), and
+/// `run_quorum_concurrent` dispatches concurrently up to
+/// `max_concurrency`. Changing `review.quorum` changes the binding →
+/// previously issued approvals stop matching the gate (intended).
 fn effective_reviewers(
     cfg: &ReviewConfig,
     level: ReviewLevel,
 ) -> (Vec<String>, u32) {
-    let want = quorum_for(level);
-    let pool: Vec<String> = if cfg.reviewers.is_empty() {
-        vec!["claude".into(), "codex".into()]
+    if level == ReviewLevel::None {
+        return (Vec::new(), 0);
+    }
+    let mut pool: Vec<String> = Vec::new();
+    let configured: &[String] = if cfg.reviewers.is_empty() {
+        &["claude".to_string(), "codex".to_string()]
     } else {
-        cfg.reviewers.clone()
+        &cfg.reviewers
     };
-    // Dual ⇒ the config quorum sizes how many of the pool must approve,
-    // clamped to [level quorum, pool len]; Single ⇒ first reviewer only.
-    let n = match level {
-        ReviewLevel::Dual => (cfg.quorum.max(want).min(pool.len() as u32)) as usize,
-        ReviewLevel::Single => 1usize.min(pool.len()),
-        ReviewLevel::None => 0,
-    };
-    (pool.into_iter().take(n).collect(), want)
+    for r in configured {
+        if !is_valid_reviewer(r) {
+            tracing::warn!("review: dropping unknown reviewer id {r:?} (whitelist: claude, codex)");
+            continue;
+        }
+        if !pool.iter().any(|p| p == r) {
+            pool.push(r.clone());
+        }
+    }
+    if pool.is_empty() {
+        // Config named only unknown reviewers (loader rejects this
+        // today, but stay fail-closed): no pool ⇒ no dispatch.
+        return (pool, 0);
+    }
+    let want = cfg
+        .quorum
+        .max(quorum_for(level))
+        .clamp(1, pool.len() as u32);
+    (pool, want)
 }
 
 /// Recompute the review binding for a candidate exactly as dispatch
@@ -3467,7 +3490,15 @@ fn auto_dispatch_reviews(
         );
         return;
     }
-    let used_tokens = review_tokens_today_load(&ctx.store, today);
+    let used_tokens = match review_tokens_today_load(&ctx.store, today) {
+        Ok(n) => n,
+        Err(e) => {
+            // Bead 0ho: unreadable token ledger ⇒ fail closed (defer),
+            // never assume 0 spent.
+            tracing::warn!("auto-review: {e} — deferred");
+            return;
+        }
+    };
     if cfg.max_tokens_per_day > 0 && used_tokens >= cfg.max_tokens_per_day {
         tracing::debug!("auto-review: token budget exhausted — deferred");
         return;
@@ -3543,12 +3574,21 @@ fn dispatch_review_batch(
         if verdict.requires_review == ReviewLevel::None {
             continue; // nothing to review; collect_requests would skip too
         }
-        let (reviewers, _want) = effective_reviewers(cfg, verdict.requires_review);
+        let (reviewers, want) = effective_reviewers(cfg, verdict.requires_review);
+        if want == 0 || reviewers.is_empty() {
+            // Fail closed: no usable reviewer pool (config named only
+            // unknown ids) — never dispatch to a pool that cannot meet
+            // the threshold. Loader rejects this config today; belt and
+            // suspenders for the live path.
+            tracing::warn!("auto-review: no valid reviewer pool for candidate {cid} — skipped");
+            continue;
+        }
         let rc = review::ReviewCandidate {
             id: cid.as_str(),
             bundle,
             verdict,
             proposed_op_kind: "delete_tree", // matches the plan builder's only op today
+            quorum: want,
         };
         let reqs = collect_requests(
             std::slice::from_ref(&rc),
@@ -4136,7 +4176,9 @@ impl DaemonDispatcher {
                 ),
             ));
         }
-        let used_tokens = review_tokens_today_load(&d.store, today);
+        let used_tokens = review_tokens_today_load(&d.store, today).map_err(|e| {
+            IpcError::protocol(codes::E_CAP, e)
+        })?;
         if cfg.max_tokens_per_day > 0 && used_tokens >= cfg.max_tokens_per_day {
             return Err(IpcError::protocol(
                 codes::E_CAP,
@@ -5041,22 +5083,51 @@ mod tests {
     }
 
     #[test]
-    fn effective_quorum_level_wins_config_sizes_pool() {
+    fn effective_quorum_is_threshold_with_level_floor() {
+        // Bead 0ho: cfg.quorum is the approval THRESHOLD; the class
+        // level is a floor config can raise but never lower. The pool
+        // is every valid reviewer (deduped) — extra reviewers still
+        // vote, so any reject blocks.
         let cfg = review_cfg(); // quorum=2, reviewers=[claude, codex]
         let (pool, want) = effective_reviewers(&cfg, ReviewLevel::Dual);
-        assert_eq!(want, 2);
+        assert_eq!(want, 2); // max(quorum_for(Dual)=2, cfg=2)
         assert_eq!(pool, vec!["claude".to_string(), "codex".to_string()]);
         let (pool, want) = effective_reviewers(&cfg, ReviewLevel::Single);
-        assert_eq!(want, 1);
-        assert_eq!(pool, vec!["claude".to_string()]);
-        // Config quorum ABOVE the level still requests only the level's
-        // approvals from the pool head — the bar never drops below the
-        // class level, and the pool never grows past `reviewers`.
+        assert_eq!(want, 2, "cfg threshold 2 wins over the Single floor of 1");
+        assert_eq!(pool.len(), 2, "Single still dispatches to the full pool");
+        // Config quorum ABOVE the level raises the bar, clamped to the
+        // pool size (here 2 reviewers ⇒ threshold 2, never 3).
         let mut big = review_cfg();
         big.quorum = 3;
-        let (pool, want) = effective_reviewers(&big, ReviewLevel::Dual);
+        let (_, want) = effective_reviewers(&big, ReviewLevel::Dual);
+        assert_eq!(want, 2, "threshold clamped to pool size");
+        // Config quorum BELOW the level cannot lower the class floor.
+        let mut low = review_cfg();
+        low.quorum = 1;
+        let (_, want) = effective_reviewers(&low, ReviewLevel::Dual);
+        assert_eq!(want, 2, "class floor wins over a lower config quorum");
+        let (_, want) = effective_reviewers(&low, ReviewLevel::Single);
+        assert_eq!(want, 1);
+        // None ⇒ nothing dispatched.
+        assert_eq!(effective_reviewers(&cfg, ReviewLevel::None), (vec![], 0));
+    }
+
+    #[test]
+    fn effective_reviewers_dedups_and_filters_unknown() {
+        let mut cfg = review_cfg();
+        cfg.reviewers = vec![
+            "claude".into(),
+            "claude".into(),
+            "gpt-9".into(),
+            "codex".into(),
+        ];
+        let (pool, want) = effective_reviewers(&cfg, ReviewLevel::Dual);
+        assert_eq!(pool, vec!["claude".to_string(), "codex".to_string()]);
         assert_eq!(want, 2);
-        assert!(pool.len() <= big.reviewers.len());
+        // Only unknown ids ⇒ empty pool and zero threshold (fail closed
+        // at dispatch: no pool that could meet the threshold).
+        cfg.reviewers = vec!["gpt-9".into()];
+        assert_eq!(effective_reviewers(&cfg, ReviewLevel::Dual), (vec![], 0));
     }
 
     #[test]

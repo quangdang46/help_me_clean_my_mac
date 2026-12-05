@@ -583,17 +583,32 @@ pub fn validate(cfg: &GuardianConfig) -> Vec<String> {
         ));
     }
 
-    // --- review: quorum ≤ reviewers count ---------------------------------
+    // --- review: quorum ≤ reviewers count; unique + whitelisted ids ------
+    // Bead 0ho: `review.quorum` is the approval threshold; `reviewers`
+    // must be unique ids from the {claude, codex} whitelist (the only
+    // CLIs the daemon knows how to dispatch). Duplicates would inflate
+    // the pool without adding an independent vote; unknown ids would
+    // abstain at dispatch and silently shrink the effective pool.
     let r = &cfg.review;
     if r.enabled {
         if r.quorum == 0 || r.quorum > 3 {
             errs.push(format!("review.quorum {} outside 1–3", r.quorum));
         }
-        if (r.quorum as usize) > r.reviewers.len() {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for id in &r.reviewers {
+            if id != "claude" && id != "codex" {
+                errs.push(format!(
+                    "review.reviewers contains unknown reviewer {id:?} (allowed: claude, codex)"
+                ));
+            } else if !seen.insert(id.as_str()) {
+                errs.push(format!("review.reviewers contains duplicate {id:?}"));
+            }
+        }
+        if (r.quorum as usize) > seen.len() {
             errs.push(format!(
-                "review.quorum {} > reviewers count {}",
+                "review.quorum {} > distinct valid reviewers count {}",
                 r.quorum,
-                r.reviewers.len()
+                seen.len()
             ));
         }
     }
