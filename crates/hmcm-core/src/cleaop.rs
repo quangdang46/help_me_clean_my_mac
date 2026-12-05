@@ -35,6 +35,15 @@ pub enum CleanOp {
         argv: Vec<String>,
         cwd: Option<PathBuf>,
         tool_version_detected: String,
+        /// Canonical cache target the prune is expected to affect (P0#1
+        /// execution contract). When present, L4 revalidates it via the
+        /// same path/volume/ancestor/fingerprint pipeline as DeleteTree.
+        /// `None` is fail-closed at L4 for mutating dispatch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<PathBuf>,
+        /// Fingerprint of `target` at plan time (same contract).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<PathFingerprint>,
     },
     GitWorktreeRemove {
         repo: PathBuf,
@@ -94,7 +103,7 @@ impl CleanOp {
             | CleanOp::TruncateLog { path, .. }
             | CleanOp::QuarantineMove { path, .. } => Some(path),
             CleanOp::GitWorktreeRemove { worktree, .. } => Some(worktree),
-            CleanOp::PruneToolCache { cwd, .. } => cwd.as_deref(),
+            CleanOp::PruneToolCache { target, cwd, .. } => target.as_deref().or(cwd.as_deref()),
             _ => None,
         }
     }

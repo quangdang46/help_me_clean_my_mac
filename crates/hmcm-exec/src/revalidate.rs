@@ -285,9 +285,24 @@ pub fn revalidate_l4(op: &CleanOp, ctx: &L4Context) -> Result<(), SkipReason> {
             argv,
             cwd,
             tool_version_detected,
-        } => ctx
-            .hooks
-            .tool_preflight(*tool, argv, cwd.as_deref(), tool_version_detected),
+            target,
+            fingerprint,
+        } => {
+            // P0#1: tool-native prune still touches the filesystem.
+            // Revalidate the declared canonical target through the SAME
+            // path/volume/ancestor/fingerprint pipeline as DeleteTree,
+            // then run the tool preflight. Missing contract is fail-closed.
+            let (Some(t), Some(fp)) = (target.as_ref(), fingerprint.as_ref()) else {
+                return Err(SkipReason::IdentityUnavailable);
+            };
+            // The fingerprint must describe the same path the op declares.
+            if fp.canonical_path != *t {
+                return Err(SkipReason::FingerprintChanged);
+            }
+            revalidate_path_op(ctx, fp)?;
+            ctx.hooks
+                .tool_preflight(*tool, argv, cwd.as_deref(), tool_version_detected)
+        }
     }
     .and_then(|()| {
         // kind-specific extras that apply AFTER the path/id checks

@@ -501,8 +501,7 @@ impl ExecEngine {
             confounders: Confounders::default(),
             // §23.9 regret-cell attribution (bead 4m5) — the verify
             // resolution pass feeds the final verdict into RegretTracker.
-            candidate_id: (!req.ctx.candidate_id.is_empty())
-                .then(|| req.ctx.candidate_id.clone()),
+            candidate_id: (!req.ctx.candidate_id.is_empty()).then(|| req.ctx.candidate_id.clone()),
             tier: Some(req.ctx.tier.as_str().to_string()),
             artifact_class: req.ctx.artifact_class.clone(),
             skip_class: req.ctx.skip_class.clone(),
@@ -632,6 +631,7 @@ impl ExecEngine {
                 argv,
                 cwd,
                 tool_version_detected,
+                ..
             } => {
                 // NEVER-list + fixed-argv + version gate re-validation
                 // happen inside tool_preflight (L4Hooks) AND again inside
@@ -1543,11 +1543,29 @@ commands = [
     }
 
     fn prune_op(argv: &[&str], version: &str) -> CleanOp {
+        prune_op_with_target(argv, version, PathBuf::from("/test/.npm/_cacache"))
+    }
+
+    fn prune_op_with_target(argv: &[&str], version: &str, target: PathBuf) -> CleanOp {
         CleanOp::PruneToolCache {
             tool: hmcm_core::ToolKind::Npm,
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: None,
             tool_version_detected: version.into(),
+            target: Some(target.clone()),
+            fingerprint: Some(hmcm_core::fingerprint::PathFingerprint {
+                canonical_path: target.clone(),
+                identity: Some(hmcm_core::types::FsIdentity {
+                    dev: 1,
+                    ino: 1,
+                    kind: hmcm_core::types::EntryKind::Dir,
+                }),
+                size_bytes: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                link_id: None,
+                computed_at: hmcm_core::Timestamp::from_millis(0),
+            }),
         }
     }
 
@@ -1555,7 +1573,9 @@ commands = [
     fn tool_prune_success_commits_with_audit() {
         let tooldir = tempfile::tempdir().unwrap();
         let bindir = fake_npm(&tooldir, 0);
-        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        let fs = FakeFs::new();
+        fs.insert_dir("/test/.npm/_cacache");
+        let (mut engine, _dir) = prune_engine(fs, &bindir);
         let op = prune_op(&["npm", "cache", "prune"], "9.9.9");
         let (req, _rx) = req_for(op);
         let result = engine.execute(&req);
@@ -1570,7 +1590,9 @@ commands = [
     fn tool_prune_version_gate_never_executes() {
         let tooldir = tempfile::tempdir().unwrap();
         let bindir = fake_npm(&tooldir, 0);
-        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        let fs = FakeFs::new();
+        fs.insert_dir("/test/.npm/_cacache");
+        let (mut engine, _dir) = prune_engine(fs, &bindir);
         // 1.0.0 < adapter min_version 2.0 → REPORT_ONLY; NEVER spawned.
         let op = prune_op(&["npm", "cache", "prune"], "1.0.0");
         let (req, _rx) = req_for(op);
@@ -1594,7 +1616,9 @@ commands = [
     fn tool_prune_report_only_cls_never_executes() {
         let tooldir = tempfile::tempdir().unwrap();
         let bindir = fake_npm(&tooldir, 0);
-        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        let fs = FakeFs::new();
+        fs.insert_dir("/test/.npm/_cacache");
+        let (mut engine, _dir) = prune_engine(fs, &bindir);
         // "npm cache verify" is cls=report_only in the table → NoEffect,
         // nothing spawned, reason recorded.
         let op = prune_op(&["npm", "cache", "verify"], "9.9.9");
@@ -1609,11 +1633,16 @@ commands = [
     fn tool_prune_failure_partial_and_breaker_counts() {
         let tooldir = tempfile::tempdir().unwrap();
         let bindir = fake_npm(&tooldir, 3);
-        let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        let fs = FakeFs::new();
+        fs.insert_dir("/test/.npm/_cacache");
+        let (mut engine, _dir) = prune_engine(fs, &bindir);
         for i in 0..3 {
             // §52.1: Partial halts the volume until reconcile; clear the
-            // block to simulate the next-cycle retry path.
-            engine.clear_volume_block("kind:prune_tool_cache");
+            // block to simulate the next-cycle retry path (keyed by
+            // volume/path now that PruneToolCache carries a target).
+            for (k, _) in engine.blocked_volumes() {
+                engine.clear_volume_block(&k);
+            }
             let op = prune_op(&["npm", "cache", "prune"], "9.9.9");
             let (req, _rx) = req_for(op);
             let result = engine.execute(&req);
@@ -1627,7 +1656,9 @@ commands = [
             engine.breaker().state("prune_tool_cache"),
             crate::breaker::BreakerState::Open
         );
-        engine.clear_volume_block("kind:prune_tool_cache");
+        for (k, _) in engine.blocked_volumes() {
+            engine.clear_volume_block(&k);
+        }
         let op = prune_op(&["npm", "cache", "prune"], "9.9.9");
         let (req, _rx) = req_for(op);
         let result = engine.execute(&req);
@@ -1636,10 +1667,35 @@ commands = [
     }
 
     #[test]
-    fn tool_prune_never_list_arg_rejected_at_dispatch() {
+    fn tool_prune_missing_target_contract_fails_closed() {
         let tooldir = tempfile::tempdir().unwrap();
         let bindir = fake_npm(&tooldir, 0);
         let (mut engine, _dir) = prune_engine(FakeFs::new(), &bindir);
+        let op = CleanOp::PruneToolCache {
+            tool: hmcm_core::ToolKind::Npm,
+            argv: vec!["npm".into(), "cache".into(), "prune".into()],
+            cwd: None,
+            tool_version_detected: "9.9.9".into(),
+            target: None,
+            fingerprint: None,
+        };
+        let (req, _rx) = req_for(op);
+        let result = engine.execute(&req);
+        assert_eq!(result.terminal, TerminalState::Skipped);
+        assert_eq!(result.skip, Some(SkipReason::IdentityUnavailable));
+        assert!(
+            !npm_ran(&tooldir),
+            "missing execution contract must never spawn tool"
+        );
+    }
+
+    #[test]
+    fn tool_prune_never_list_arg_rejected_at_dispatch() {
+        let tooldir = tempfile::tempdir().unwrap();
+        let bindir = fake_npm(&tooldir, 0);
+        let fs = FakeFs::new();
+        fs.insert_dir("/test/.npm/_cacache");
+        let (mut engine, _dir) = prune_engine(fs, &bindir);
         // argv not in the fixed table → ToolNeverAllowed skip at L4,
         // nothing spawned.
         let op = prune_op(&["npm", "cache", "prune", "--force", "extra"], "9.9.9");

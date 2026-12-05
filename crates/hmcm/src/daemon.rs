@@ -62,14 +62,13 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use hmcm_core::clock::SharedClock;
+use hmcm_core::clock::Timestamp;
 use hmcm_core::traits::{FsEvent, FsOps, Pal, ProcOps, ProcPathRef, VolumeOps};
 use hmcm_core::verdict::ProcRelation as VerdictProcRelation;
 use hmcm_core::volume::Trigger;
-use hmcm_core::clock::Timestamp;
 use hmcm_core::{
-    Certainty, CleanOp, Coverage, DeletionUnit, EntryKind, Lease, LeaseKind, Mode,
-    PartialPolicy, Plan, PlanItem, PressureLevel, ReviewLevel, SkipReason, SkippedItem,
-    TccCoverage, Verdict,
+    Certainty, CleanOp, Coverage, DeletionUnit, EntryKind, Lease, LeaseKind, Mode, PartialPolicy,
+    Plan, PlanItem, PressureLevel, ReviewLevel, SkipReason, SkippedItem, TccCoverage, Verdict,
 };
 use hmcm_exec::{
     never_cancel, never_fragment_hit, version_gate, ExecEngine, ExecLimits, ExecRequest,
@@ -916,8 +915,8 @@ impl Daemon {
                 // child PATH includes ~/.local/bin etc. (bead 806 follow-up:
                 // PruneToolCache ops must actually execute, fail-closed preflight).
                 ToolPruneRunner::new(
-                    std::time::Duration::from_secs(600),
-                    toolprune::default_path_env(pal.paths.home_dir().as_path()),
+                    Duration::from_secs(600),
+                    hmcm_exec::default_path_env(Some(&crate::paths::home_dir().to_string_lossy())),
                 ),
                 pal.fs.clone(),
             )
@@ -926,14 +925,6 @@ impl Daemon {
             // real host process table (fail-closed when absent).
             .with_proc_ops(proc_ops),
         );
-            ToolPruneRunner::new(
-                Duration::from_secs(600),
-                hmcm_exec::default_path_env(
-                    Some(&crate::paths::home_dir().to_string_lossy()),
-                ),
-            ),
-            pal.fs.clone(),
-        ));
         let engine = ExecEngine::new(
             pal.fs.clone(),
             store.clone(),
@@ -1176,8 +1167,11 @@ impl Daemon {
         // ponytail: a user-requested scan must not starve behind the
         // (potentially very long) boot reconcile sweep — run Scan first.
         let actions = {
-            let mut scans: Vec<_> =
-                actions.iter().filter(|a| matches!(a, TickAction::Scan(_))).copied().collect();
+            let mut scans: Vec<_> = actions
+                .iter()
+                .filter(|a| matches!(a, TickAction::Scan(_)))
+                .copied()
+                .collect();
             let mut rest: Vec<_> = actions
                 .into_iter()
                 .filter(|a| !matches!(a, TickAction::Scan(_)))
@@ -1684,12 +1678,8 @@ impl Daemon {
                         // to trip macOS's 2GB/day dirty-bytes kill.
                         let fp = sweep_rows_fingerprint(&rows);
                         let key = format!("sweep_fp:{}", root.to_string_lossy());
-                        let unchanged = store
-                            .meta_get(&key)
-                            .ok()
-                            .flatten()
-                            .as_deref()
-                            == Some(fp.as_str());
+                        let unchanged =
+                            store.meta_get(&key).ok().flatten().as_deref() == Some(fp.as_str());
                         if unchanged {
                             report["skipped_unchanged"] =
                                 json!(report["skipped_unchanged"].as_u64().unwrap_or(0) + n);
@@ -1699,8 +1689,7 @@ impl Daemon {
                             // set as persisted.
                             if store.sweep_replace_streaming(root, rows).is_ok() {
                                 let _ = store.meta_set(&key, &fp);
-                                report["rows"] =
-                                    json!(report["rows"].as_u64().unwrap_or(0) + n);
+                                report["rows"] = json!(report["rows"].as_u64().unwrap_or(0) + n);
                             } else {
                                 report["errors"] =
                                     json!(report["errors"].as_u64().unwrap_or(0) + 1);
@@ -2031,11 +2020,7 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     let mut candidates_total = 0u64;
     // Evidence-cache simulation: ev_len mirrors s.evidence.len() (prior
     // cycles included); ev_deque holds the post-last-clear tail batch.
-    let evidence_len0 = ctx
-        .shared
-        .lock()
-        .map(|s| s.evidence.len())
-        .unwrap_or(0);
+    let evidence_len0 = ctx.shared.lock().map(|s| s.evidence.len()).unwrap_or(0);
     let mut ev_len = evidence_len0;
     let mut ev_cleared = false;
     let mut ev_deque: std::collections::VecDeque<(String, Value)> =
@@ -2119,8 +2104,9 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
         // lzw: build the open-file ancestor index ONCE per worktree root —
         // evaluate_vetoes then answers intersects in O(1) per candidate
         // instead of scanning every open file (was ~54% of scan CPU).
-        let open_files_index =
-            Arc::new(hmcm_scan::veto::OpenFilesIndex::from_refs(&decision_open_files));
+        let open_files_index = Arc::new(hmcm_scan::veto::OpenFilesIndex::from_refs(
+            &decision_open_files,
+        ));
         // Scoped ProcSweep for refs_touching: `refs_touching` linearly
         // scans `refs` for the path-prefix fallback, so feeding it the
         // system-wide index makes evidence assembly O(candidates ×
@@ -2325,7 +2311,6 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             let bundle_fp = bundle.fingerprint.clone();
             let bundle_bytes = bundle.allocated_bytes;
 
-
             // 54y step 2 consumption gate: a review-required candidate
             // enters a plan ONLY with a stored Approved outcome whose
             // binding matches a recomputation from THIS bundle+verdict,
@@ -2345,15 +2330,23 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 );
             // Plan item ONLY for safe_eligible candidates with a
             // constructible op (fingerprint required).
-            if verdict.tier == hmcm_core::Tier::Safe && verdict.safe_eligible && !review_gate_failed {
+            if verdict.tier == hmcm_core::Tier::Safe && verdict.safe_eligible && !review_gate_failed
+            {
                 // Bead 806 (P0): a ToolPrune-classified candidate must
                 // NEVER become a generic DeleteTree — tool-native caches
                 // (pnpm store, npm cacache, bun cache) are only safe to
                 // prune through the tool itself. If no typed
                 // PruneToolCache op can be constructed, skip honestly.
-                let tool_prune = matches!(classification.action, Some(classify::AdapterAction::ToolPrune));
+                let tool_prune = matches!(
+                    classification.action,
+                    Some(classify::AdapterAction::ToolPrune)
+                );
                 if tool_prune {
-                    match build_tool_prune_op(&classification) {
+                    match build_tool_prune_op(
+                        &classification,
+                        &bundle_canon,
+                        &bundle_fp.clone().expect("fp"),
+                    ) {
                         Ok(op) => plan_items.push(PlanItem {
                             candidate_id: cid.clone(),
                             op,
@@ -3000,17 +2993,43 @@ fn last_headroom_bytes(shared: &Arc<Mutex<DaemonShared>>) -> u64 {
 /// fails closed to a skip instead of reaching exec.
 fn build_tool_prune_op(
     c: &classify::Classification,
+    target: &Path,
+    fingerprint: &hmcm_core::fingerprint::PathFingerprint,
 ) -> Result<CleanOp, (hmcm_core::SkipReason, String)> {
     use hmcm_core::ToolKind;
     // (rule_id, ToolKind, argv) — argv[0] is the tool binary name.
     const TOOL_PRUNE_MAP: &[(&str, ToolKind, &[&str])] = &[
-        ("adapter:node/.npm/_cacache", ToolKind::Npm, &["npm", "cache", "clean", "--force"]),
-        ("adapter:node/.pnpm-store", ToolKind::Pnpm, &["pnpm", "store", "prune"]),
-        ("adapter:node/.yarn/cache", ToolKind::YarnV1, &["yarn", "cache", "clean"]),
-        ("adapter:node/.bun/install/cache", ToolKind::Bun, &["bun", "pm", "cache", "prune"]),
-        ("adapter:python/pip", ToolKind::Pip, &["pip", "cache", "purge"]),
+        (
+            "adapter:node/.npm/_cacache",
+            ToolKind::Npm,
+            &["npm", "cache", "clean", "--force"],
+        ),
+        (
+            "adapter:node/.pnpm-store",
+            ToolKind::Pnpm,
+            &["pnpm", "store", "prune"],
+        ),
+        (
+            "adapter:node/.yarn/cache",
+            ToolKind::YarnV1,
+            &["yarn", "cache", "clean"],
+        ),
+        (
+            "adapter:node/.bun/install/cache",
+            ToolKind::Bun,
+            &["bun", "pm", "cache", "prune"],
+        ),
+        (
+            "adapter:python/pip",
+            ToolKind::Pip,
+            &["pip", "cache", "purge"],
+        ),
         ("adapter:python/uv", ToolKind::Uv, &["uv", "cache", "prune"]),
-        ("adapter:php/composer", ToolKind::Composer, &["composer", "clear-cache", "--gc"]),
+        (
+            "adapter:php/composer",
+            ToolKind::Composer,
+            &["composer", "clear-cache", "--gc"],
+        ),
         // Bead 40s (Gate A): the following mappings were REMOVED because
         // their semantics/blast radius do not match the candidate they
         // prune — they now fall through to the no-mapping skip below
@@ -3073,8 +3092,11 @@ fn build_tool_prune_op(
     // skip honestly when undetectable or out of the adapter's range.
     let version = detect_tool_version(&argv[0]).unwrap_or_default();
     let executes = candidates.iter().any(|cand| {
-        version_gate(&version, cand.min_version.as_deref(), cand.max_version.as_deref())
-            == VersionGate::Execute
+        version_gate(
+            &version,
+            cand.min_version.as_deref(),
+            cand.max_version.as_deref(),
+        ) == VersionGate::Execute
     });
     if !executes {
         return Err((
@@ -3085,11 +3107,17 @@ fn build_tool_prune_op(
             ),
         ));
     }
+    // P0#1 execution contract: bind the prune to the candidate's
+    // canonical target + fingerprint + (planner-side) volume. Without a
+    // provable same-scope target, refuse — never run a tool command whose
+    // blast radius is unbound.
     Ok(CleanOp::PruneToolCache {
         tool: kind,
         argv,
         cwd: None,
         tool_version_detected: version,
+        target: Some(target.to_path_buf()),
+        fingerprint: Some(fingerprint.clone()),
     })
 }
 
@@ -3122,7 +3150,10 @@ fn detect_tool_version(tool: &str) -> Option<String> {
     } else {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    text.lines().next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+    text.lines()
+        .next()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
 }
 
 /// q90 dispatch fallback: resolve a live `VolumeKey` for a legacy
@@ -3161,7 +3192,10 @@ fn resolve_dispatch_volume(
             mount_point_display: Some(mount.path.clone()),
         }),
         Err(e) => {
-            tracing::warn!("dispatch volume resolve: attrs for {} failed: {e}", mount.path.display());
+            tracing::warn!(
+                "dispatch volume resolve: attrs for {} failed: {e}",
+                mount.path.display()
+            );
             None
         }
     }
@@ -3243,11 +3277,7 @@ fn review_tokens_today_store(store: &hmcm_store::Store, today: i64, n: u64) {
 /// and an empty prompt can only produce abstains downstream.
 fn review_prompts_for(cfg: &ReviewConfig) -> ReviewPrompts {
     ReviewPrompts {
-        forensic: cfg
-            .prompts
-            .get("forensic")
-            .cloned()
-            .unwrap_or_default(),
+        forensic: cfg.prompts.get("forensic").cloned().unwrap_or_default(),
         risk: cfg.prompts.get("risk").cloned().unwrap_or_default(),
     }
 }
@@ -3267,10 +3297,7 @@ fn review_prompts_for(cfg: &ReviewConfig) -> ReviewPrompts {
 /// `run_quorum_concurrent` dispatches concurrently up to
 /// `max_concurrency`. Changing `review.quorum` changes the binding →
 /// previously issued approvals stop matching the gate (intended).
-fn effective_reviewers(
-    cfg: &ReviewConfig,
-    level: ReviewLevel,
-) -> (Vec<String>, u32) {
+fn effective_reviewers(cfg: &ReviewConfig, level: ReviewLevel) -> (Vec<String>, u32) {
     if level == ReviewLevel::None {
         return (Vec::new(), 0);
     }
@@ -3388,8 +3415,7 @@ fn review_approved_for(
     if row.binding.as_deref() != Some(bind.as_str()) {
         return false;
     }
-    let approval_deadline =
-        approved_at.add(Duration::from_secs(cfg.approval_ttl_secs.max(1)));
+    let approval_deadline = approved_at.add(Duration::from_secs(cfg.approval_ttl_secs.max(1)));
     let deadline = row.expires_at.min(approval_deadline);
     if now >= deadline {
         return false;
@@ -3419,7 +3445,12 @@ fn fresh_decide_for_gate(
     let ctx = DecisionCtx {
         now: bundle.collected_at,
         mode: Mode::Enforce,
-        home: bundle.path.ancestors().last().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")),
+        home: bundle
+            .path
+            .ancestors()
+            .last()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/")),
         admitted_roots: vec![bundle
             .canonical
             .ancestors()
@@ -3486,10 +3517,10 @@ fn auto_dispatch_reviews(
         tracing::debug!("auto-review: cycle budget is 0 — deferred");
         return;
     }
-    let used_cycles = match ctx.store.review_requests_count_since(
-        day_start_ms,
-        day_start_ms + 86_400_000,
-    ) {
+    let used_cycles = match ctx
+        .store
+        .review_requests_count_since(day_start_ms, day_start_ms + 86_400_000)
+    {
         Ok(n) => n,
         Err(e) => {
             tracing::warn!("auto-review: budget check failed (deferred): {e}");
@@ -3620,17 +3651,14 @@ fn dispatch_review_batch(
                 ts: rreq.ts,
                 evidence_hash: rreq.evidence_hash.clone(),
                 candidate_ids: rreq.candidate_ids.clone(),
-                bundle_json: serde_json::to_string(&rreq.bundle)
-                    .unwrap_or_else(|_| "{}".into()),
+                bundle_json: serde_json::to_string(&rreq.bundle).unwrap_or_else(|_| "{}".into()),
                 status: "pending".into(),
                 quorum_needed: rreq.quorum,
                 expires_at: rreq.expires_at,
                 policy_version: Some(rreq.policy_version.clone()),
                 prompt_sha256: Some(rreq.prompt_sha256.clone()),
                 binding: Some(rreq.id.clone()),
-                reviewers_json: Some(
-                    serde_json::to_string(&rreq.reviewers).unwrap_or_default(),
-                ),
+                reviewers_json: Some(serde_json::to_string(&rreq.reviewers).unwrap_or_default()),
                 approved_at: None,
                 assurance: "same_host".into(),
             };
@@ -3689,11 +3717,7 @@ fn dispatch_review_batch(
             // Bead 0p2: record CLI-reported tokens (when the
             // envelope carried usage) against today's budget.
             // Dispatches without usage data add 0 — never estimated.
-            let spent: u64 = report
-                .responses
-                .iter()
-                .filter_map(|r| r.tokens_used)
-                .sum();
+            let spent: u64 = report.responses.iter().filter_map(|r| r.tokens_used).sum();
             if spent > 0 {
                 let mut s = shared.lock().unwrap();
                 if s.review_token_day != today {
@@ -4189,9 +4213,8 @@ impl DaemonDispatcher {
                 ),
             ));
         }
-        let used_tokens = review_tokens_today_load(&d.store, today).map_err(|e| {
-            IpcError::protocol(codes::E_CAP, e)
-        })?;
+        let used_tokens = review_tokens_today_load(&d.store, today)
+            .map_err(|e| IpcError::protocol(codes::E_CAP, e))?;
         if cfg.max_tokens_per_day > 0 && used_tokens >= cfg.max_tokens_per_day {
             return Err(IpcError::protocol(
                 codes::E_CAP,
@@ -4712,12 +4735,8 @@ impl DaemonDispatcher {
         let store = d.store.clone();
         let clock = d.clock.clone();
         let mut s = d.shared.lock().unwrap();
-        let rep = hmcm::verify_pass::run_verify_pass(
-            &fs,
-            &store,
-            clock.as_ref(),
-            &mut s.policy.regret,
-        );
+        let rep =
+            hmcm::verify_pass::run_verify_pass(&fs, &store, clock.as_ref(), &mut s.policy.regret);
         Ok(json!({
             "progressed": rep.progressed,
             "completed": rep.completed,
@@ -5095,6 +5114,22 @@ mod tests {
         }
     }
 
+    fn fp(path: &str, ino: u64) -> hmcm_core::fingerprint::PathFingerprint {
+        hmcm_core::fingerprint::PathFingerprint {
+            canonical_path: PathBuf::from(path),
+            identity: Some(hmcm_core::types::FsIdentity {
+                dev: 1,
+                ino,
+                kind: hmcm_core::types::EntryKind::Dir,
+            }),
+            size_bytes: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            link_id: None,
+            computed_at: Timestamp::from_millis(0),
+        }
+    }
+
     #[test]
     fn effective_quorum_is_threshold_with_level_floor() {
         // Bead 0ho: cfg.quorum is the approval THRESHOLD; the class
@@ -5154,8 +5189,7 @@ mod tests {
         assert_eq!(bind1.len(), 64);
         assert_eq!(psha1.len(), 64);
         let v_single = gated_verdict(ReviewLevel::Single);
-        let (bind3, _, _, _) =
-            recompute_binding(&b, &v_single, "cand-1", "pol-v1", &cfg).unwrap();
+        let (bind3, _, _, _) = recompute_binding(&b, &v_single, "cand-1", "pol-v1", &cfg).unwrap();
         assert_ne!(bind1, bind3, "review level is part of the binding");
     }
 
@@ -5231,15 +5265,35 @@ mod tests {
         let old_path = std::env::var("PATH").unwrap_or_default();
         std::env::set_var("PATH", format!("{}:{}", dir.path().display(), old_path));
 
-        let op = build_tool_prune_op(&tool_prune_classification("adapter:node/.pnpm-store"))
-            .expect("pnpm tool_prune must construct a typed op");
+        let cls = tool_prune_classification("adapter:node/.pnpm-store");
+        let op = build_tool_prune_op(
+            &cls,
+            Path::new("/tmp/hmcm-test-target"),
+            &fp("/tmp/hmcm-test-target", 1),
+        )
+        .expect("pnpm tool_prune must construct a typed op");
         std::env::set_var("PATH", &old_path);
 
         match &op {
-            CleanOp::PruneToolCache { tool, argv, tool_version_detected, .. } => {
+            CleanOp::PruneToolCache {
+                tool,
+                argv,
+                tool_version_detected,
+                target,
+                fingerprint,
+                ..
+            } => {
                 assert_eq!(*tool, hmcm_core::ToolKind::Pnpm);
-                assert_eq!(argv, &vec!["pnpm".to_string(), "store".to_string(), "prune".to_string()]);
+                assert_eq!(
+                    argv,
+                    &vec!["pnpm".to_string(), "store".to_string(), "prune".to_string()]
+                );
                 assert_eq!(tool_version_detected, "9.0.0");
+                assert_eq!(target.as_deref(), Some(Path::new("/tmp/hmcm-test-target")));
+                assert_eq!(
+                    fingerprint.as_ref().unwrap().canonical_path,
+                    PathBuf::from("/tmp/hmcm-test-target")
+                );
             }
             other => panic!("expected PruneToolCache, got {}", other.kind_name()),
         }
@@ -5258,7 +5312,12 @@ mod tests {
             "adapter:xcode/CoreSimulator/Caches",
             "adapter:playwright/ms-playwright",
         ] {
-            let r = build_tool_prune_op(&tool_prune_classification(rule));
+            let cls = tool_prune_classification(rule);
+            let r = build_tool_prune_op(
+                &cls,
+                Path::new("/tmp/hmcm-test-target"),
+                &fp("/tmp/hmcm-test-target", 1),
+            );
             assert!(r.is_err(), "{rule} must not construct a prune op");
             assert_eq!(r.unwrap_err().0, hmcm_core::SkipReason::ToolNeverAllowed);
         }
@@ -5266,8 +5325,13 @@ mod tests {
 
     #[test]
     fn tool_prune_unknown_rule_yields_skip_not_delete_tree() {
-        let (reason, detail) =
-            build_tool_prune_op(&tool_prune_classification("adapter:bogus/unknown")).unwrap_err();
+        let cls = tool_prune_classification("adapter:bogus/unknown");
+        let (reason, detail) = build_tool_prune_op(
+            &cls,
+            Path::new("/tmp/hmcm-test-target"),
+            &fp("/tmp/hmcm-test-target", 1),
+        )
+        .unwrap_err();
         assert_eq!(reason, hmcm_core::SkipReason::ToolNeverAllowed);
         assert!(detail.contains("adapter:bogus/unknown"), "{detail}");
     }
@@ -5280,8 +5344,13 @@ mod tests {
         // Empty PATH ⇒ no `pnpm` resolves, regardless of the host.
         let old_path = std::env::var("PATH").unwrap_or_default();
         std::env::set_var("PATH", "");
-        let err = build_tool_prune_op(&tool_prune_classification("adapter:node/.pnpm-store"))
-            .unwrap_err();
+        let cls = tool_prune_classification("adapter:node/.pnpm-store");
+        let err = build_tool_prune_op(
+            &cls,
+            Path::new("/tmp/hmcm-test-target"),
+            &fp("/tmp/hmcm-test-target", 1),
+        )
+        .unwrap_err();
         std::env::set_var("PATH", &old_path);
         assert_eq!(err.0, hmcm_core::SkipReason::ToolVersionUnknown);
     }
