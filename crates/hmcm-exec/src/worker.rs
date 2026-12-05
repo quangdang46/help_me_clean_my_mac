@@ -630,16 +630,36 @@ impl ExecEngine {
                 tool,
                 argv,
                 cwd,
+                target,
                 tool_version_detected,
                 ..
             } => {
+                // Bead tq8: the exact declared target, not a bare cwd, is
+                // what the concurrency proof binds to. Missing target ⇒
+                // fail closed before any subprocess spawn.
+                if let Err(skip) = self.hooks.tool_preflight_target(
+                    *tool,
+                    argv,
+                    target.as_deref(),
+                    tool_version_detected,
+                ) {
+                    return DispatchOutcome {
+                        terminal: TerminalState::Skipped,
+                        failure: None,
+                        detail: format!("tool prune preflight refused: {skip:?}"),
+                        quarantined_bytes: None,
+                    };
+                }
                 // NEVER-list + fixed-argv + version gate re-validation
                 // happen inside tool_preflight (L4Hooks) AND again inside
                 // run_tool_prune (wp8 toolprune.rs — defense in depth).
-                match self
-                    .hooks
-                    .run_tool_prune(*tool, argv, cwd.as_deref(), tool_version_detected)
-                {
+                match self.hooks.run_tool_prune_target(
+                    *tool,
+                    argv,
+                    cwd.as_deref(),
+                    target.as_deref(),
+                    tool_version_detected,
+                ) {
                     Ok(out) => {
                         // §11/§24.2 REPORT_ONLY: version gate or
                         // report_only cls — nothing was executed; record

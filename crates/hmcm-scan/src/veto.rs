@@ -142,8 +142,14 @@ pub struct ClassAssessment {
     /// Tree size within `descendant_audit_max_entries` budget.
     pub descendant_audit_within_budget: bool,
     /// Class is concurrent-use tolerant (caches/tmp, NOT databases or
-    /// agent state with absolute-path references).
+    /// agent state with absolute-path references). Ranking aid ONLY: a
+    /// clean process sweep behind this flag is not mutual exclusion.
     pub concurrent_use_tolerant: bool,
+    /// Concurrency exclusion for THIS exact target is proven by a source
+    /// that can prove locking/atomic semantics (identifier + evidence).
+    /// No such source exists in v1: default false keeps generic DeleteTree
+    /// out of SAFE. A clean sweep must NEVER set this.
+    pub concurrency_exclusive_proven: bool,
     /// Class tolerates degraded coverage (pids_denied>0 etc.) — rare;
     /// feeds H8's "OR class explicitly tolerant" clause.
     pub tolerates_degraded_coverage: bool,
@@ -162,6 +168,7 @@ impl Default for ClassAssessment {
             descendant_audit_clean: false,
             descendant_audit_within_budget: false,
             concurrent_use_tolerant: false,
+            concurrency_exclusive_proven: false,
             tolerates_degraded_coverage: false,
         }
     }

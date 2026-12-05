@@ -351,6 +351,7 @@ fn every_s11_executable_row_runs_with_exact_argv_and_scrubbed_env() {
     // scripted process table so the evaluable gate passes honestly.
     let h = builtin_hooks(&fake).with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     let runner = fake.runner();
+    let target = tempfile::tempdir().unwrap();
 
     // (kind, argv, version-that-passes-gate). Bead adj: only rows whose
     // `requires` preconditions pass fail-closed evaluation spawn here
@@ -381,7 +382,7 @@ fn every_s11_executable_row_runs_with_exact_argv_and_scrubbed_env() {
     let mut outputs = Vec::new();
     for (kind, argv, version) in cases {
         let out = h
-            .run_tool_prune(*kind, &s(argv), None, version)
+            .run_tool_prune(*kind, &s(argv), Some(target.path()), version)
             .unwrap_or_else(|e| panic!("dispatch {argv:?} failed: {e}"));
         assert_eq!(out.report_only_reason, None, "{argv:?} must execute");
         assert_eq!(out.exit_code, Some(0), "{argv:?} exit code");
@@ -899,12 +900,13 @@ fn preflight_binary_safety_and_cwd_process_gate() {
     let reg = ToolPruneRegistry::builtin();
     let argv = s(&["npm", "cache", "clean", "--force"]);
 
-    // happy path: fake binary + no cwd + no npm running → preflight Ok
-    // (bead adj: npm's `no_running_procs:npm` needs a process source)
+    // happy path: fake binary + clean target index + no npm running ⇒
+    // preflight Ok (bead adj: `no_running_procs:npm` needs a proc source).
+    let target = tempfile::tempdir().unwrap();
     let h = hooks(&fake, reg.clone(), Vec::new())
         .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert!(h
-        .tool_preflight(ToolKind::Npm, &argv, None, "10.0.0")
+        .tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0")
         .is_ok());
 
     // binary MISSING → CoverageDegraded (fail closed). Isolated PATH so a
@@ -919,7 +921,7 @@ fn preflight_binary_safety_and_cwd_process_gate() {
     )
     .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert_eq!(
-        h_missing.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0"),
+        h_missing.tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0"),
         Err(SkipReason::CoverageDegraded)
     );
 
@@ -937,13 +939,12 @@ fn preflight_binary_safety_and_cwd_process_gate() {
     let h_ww = hooks(&ww, reg.clone(), Vec::new())
         .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert_eq!(
-        h_ww.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0"),
+        h_ww.tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0"),
         Err(SkipReason::ToolNeverAllowed)
     );
 
     // no-active-process gate: a process Cwd'd inside the target root
     // blocks preflight; outside it does not.
-    let target = tempfile::tempdir().unwrap();
     let inside = proc_ref(&target.path().join("sub"), ProcRelation::Cwd);
     let h_busy = hooks(&fake, reg.clone(), vec![inside])
         .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
@@ -951,12 +952,11 @@ fn preflight_binary_safety_and_cwd_process_gate() {
         h_busy.tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0"),
         Err(SkipReason::ToolProcessActive)
     );
-    // same index, cwd=None → no cwd-scoped check applies (proc source
-    // wired so the bead-adj process precondition can pass)
-    let h_busy = h_busy.with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
-    assert!(h_busy
-        .tool_preflight(ToolKind::Npm, &argv, None, "10.0.0")
-        .is_ok());
+    // cwd=None ⇒ fail closed (no target to bind the sweep to).
+    assert_eq!(
+        h_busy.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0"),
+        Err(SkipReason::CoverageDegraded)
+    );
     // a NON-Cwd relation under the root does not trip the gate
     let h_fd = hooks(
         &fake,
@@ -977,7 +977,7 @@ fn preflight_binary_safety_and_cwd_process_gate() {
         .tool_preflight(
             ToolKind::Npm,
             &s(&["npm", "cache", "verify"]),
-            None,
+            Some(target.path()),
             "10.0.0"
         )
         .is_ok());
@@ -989,7 +989,12 @@ fn preflight_binary_safety_and_cwd_process_gate() {
     let docker_argv = s(&["docker", "builder", "prune", "-f"]);
     for v in ["22.0", "garbage", ""] {
         assert_eq!(
-            h3.tool_preflight(ToolKind::DockerBuilder, &docker_argv, None, v),
+            h3.tool_preflight(
+                ToolKind::DockerBuilder,
+                &docker_argv,
+                Some(target.path()),
+                v,
+            ),
             Err(SkipReason::ToolVersionUnknown),
             "docker version {v:?}"
         );
@@ -1023,11 +1028,12 @@ fn fake_tool_failure_and_timeout_surface_honestly() {
     // non-zero exit → recorded in ToolRunOutput, stderr tail captured
     let reg = ToolPruneRegistry::builtin();
     let h = hooks(&fake, reg, Vec::new()).with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
+    let target = tempfile::tempdir().unwrap();
     let out = h
         .run_tool_prune(
             ToolKind::Npm,
             &s(&["npm", "cache", "clean", "--force"]),
-            None,
+            Some(target.path()),
             "10.0.0",
         )
         .unwrap();
@@ -1114,6 +1120,7 @@ fn requires_fail_closed_rows_never_spawn() {
     let h = builtin_hooks(&fake)
         .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }))
         .with_explicit_policy_opt_in(true);
+    let target = tempfile::tempdir().unwrap();
     let cases: &[(ToolKind, &[&str], &str)] = &[
         (ToolKind::Uv, &["uv", "cache", "prune"], "0.5.11"),
         (
@@ -1126,7 +1133,7 @@ fn requires_fail_closed_rows_never_spawn() {
     ];
     for (kind, argv, version) in cases {
         assert_eq!(
-            h.tool_preflight(*kind, &s(argv), None, version),
+            h.tool_preflight(*kind, &s(argv), Some(target.path()), version),
             Err(SkipReason::CoverageDegraded),
             "{argv:?}"
         );
@@ -1143,12 +1150,135 @@ fn requires_fail_closed_rows_never_spawn() {
     // default (no opt-in source) fails closed.
     let brew_argv = &["brew", "cleanup", "--prune=all"];
     assert!(h
-        .tool_preflight(ToolKind::Brew, &s(brew_argv), None, "4.4.0")
+        .tool_preflight(ToolKind::Brew, &s(brew_argv), Some(target.path()), "4.4.0",)
         .is_ok());
     let no_optin = builtin_hooks(&fake).with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
     assert_eq!(
-        no_optin.tool_preflight(ToolKind::Brew, &s(brew_argv), None, "4.4.0"),
+        no_optin.tool_preflight(ToolKind::Brew, &s(brew_argv), Some(target.path()), "4.4.0",),
         Err(SkipReason::CoverageDegraded)
+    );
+}
+
+/// Bead tq8: a tool command carrying a concurrency-exclusion precondition
+/// must NOT execute until lock evidence bound to the exact target is
+/// proven. A clean process sweep is not that proof. A mutating dispatch
+/// also fails closed when the cwd target is absent or its index unreadable.
+#[test]
+fn concurrency_exclusion_gate_blocks_dispatch_without_target_lock_proof() {
+    plant_secret_env();
+    let fake = FakeToolDir::new();
+    fake.install("npm");
+    let target = tempfile::tempdir().unwrap();
+    let argv = s(&["npm", "cache", "clean", "--force"]);
+
+    let registry = ToolPruneRegistry::from_documents(&[hmcm_scan::adapter_toml::parse_strict(
+        r#"
+id = "concurrency-test"
+kind = "ecosystem"
+[[tool_prune]]
+tool = "npm"
+commands = [
+  { args = ["npm","cache","clean","--force"], cls = "auto_safe" },
+]
+requires = "concurrency_exclusive:/cache/target#fp1"
+"#,
+        "concurrency-test",
+    )
+    .unwrap()]);
+
+    let h = ToolPruneHooks::new(
+        Arc::new(ScriptedInner { files: Vec::new() }),
+        registry,
+        fake.runner(),
+        Arc::new(FakeFs::new()) as Arc<dyn FsOps>,
+    );
+
+    // A clean process table is available, but there is NO exact-target
+    // lock evidence: preflight refuses and dispatch never spawns.
+    let h = h.with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
+    assert_eq!(
+        h.tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0"),
+        Err(SkipReason::CoverageDegraded)
+    );
+    let before = fake.invocations().len();
+    assert!(h
+        .run_tool_prune(ToolKind::Npm, &argv, Some(target.path()), "10.0.0")
+        .is_err());
+    assert_eq!(fake.invocations().len(), before, "no lock proof ⇒ no spawn");
+
+    // An explicit sweep-only token always fails, even with a clean sweep.
+    let sweep_only = ToolPruneRegistry::from_documents(&[hmcm_scan::adapter_toml::parse_strict(
+        r#"
+id = "sweep-only-test"
+kind = "ecosystem"
+[[tool_prune]]
+tool = "npm"
+commands = [
+  { args = ["npm","cache","clean","--force"], cls = "auto_safe" },
+]
+requires = "process_sweep_only"
+"#,
+        "sweep-only-test",
+    )
+    .unwrap()]);
+    let h_sweep = ToolPruneHooks::new(
+        Arc::new(ScriptedInner { files: Vec::new() }),
+        sweep_only,
+        fake.runner(),
+        Arc::new(FakeFs::new()) as Arc<dyn FsOps>,
+    )
+    .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
+    assert_eq!(
+        h_sweep.tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0"),
+        Err(SkipReason::CoverageDegraded)
+    );
+
+    // A mutating command with no cwd target, or an unreadable process
+    // index, cannot prove absence of concurrent use either.
+    let plain = builtin_hooks(&fake).with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
+    assert_eq!(
+        plain.tool_preflight(ToolKind::Npm, &argv, None, "10.0.0"),
+        Err(SkipReason::CoverageDegraded)
+    );
+    struct BrokenIndex;
+    impl L4Hooks for BrokenIndex {
+        fn open_files(&self) -> Result<Vec<ProcPathRef>, hmcm_core::error::HmcmError> {
+            Err(hmcm_core::error::HmcmError::Internal(
+                "index unreadable".into(),
+            ))
+        }
+    }
+    let h_broken = ToolPruneHooks::new(
+        Arc::new(BrokenIndex),
+        ToolPruneRegistry::from_documents(&[hmcm_scan::adapter_toml::parse_strict(
+            r#"
+id = "no-requires-test"
+kind = "ecosystem"
+[[tool_prune]]
+tool = "npm"
+commands = [
+  { args = ["npm","cache","clean","--force"], cls = "auto_safe" },
+]
+"#,
+            "no-requires-test",
+        )
+        .unwrap()]),
+        fake.runner(),
+        Arc::new(FakeFs::new()) as Arc<dyn FsOps>,
+    )
+    .with_proc_ops(Arc::new(ScriptedProcs { comms: vec![] }));
+    assert_eq!(
+        h_broken.tool_preflight(ToolKind::Npm, &argv, Some(target.path()), "10.0.0"),
+        Err(SkipReason::CoverageDegraded)
+    );
+    let before = fake.invocations().len();
+    assert!(h_broken
+        .run_tool_prune(ToolKind::Npm, &argv, Some(target.path()), "10.0.0")
+        .is_err());
+    assert_eq!(
+        fake.invocations().len(),
+        before,
+        "unreadable index ⇒ no spawn"
     );
 }
 

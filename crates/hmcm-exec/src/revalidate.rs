@@ -136,6 +136,20 @@ pub trait L4Hooks: Send + Sync {
         Ok(())
     }
 
+    /// Preflight bound to the op's exact declared target (bead tq8).
+    /// Mutating dispatch must use THIS, not the legacy cwd-only seam:
+    /// without a declared target the concurrency proof cannot be bound
+    /// and the command fails closed.
+    fn tool_preflight_target(
+        &self,
+        _kind: ToolKind,
+        _argv: &[String],
+        _target: Option<&Path>,
+        _version: &str,
+    ) -> Result<(), SkipReason> {
+        Err(SkipReason::CoverageDegraded)
+    }
+
     // ---- dispatch-time seams (di3) --------------------------------------
     // These are NOT L4 checks — they are the ONLY mutation sites for op
     // kinds exec cannot perform through `FsOps` alone (subprocess tools,
@@ -155,6 +169,21 @@ pub trait L4Hooks: Send + Sync {
         _version: &str,
     ) -> Result<ToolRunOutput, HmcmError> {
         Err(HmcmError::Unsupported("tool runner not wired".into()))
+    }
+
+    /// Target-bound variant of [`L4Hooks::run_tool_prune`] (bead tq8).
+    /// `target` is the exact path the op declares; `cwd` is only the
+    /// subprocess working directory. Implementations must bind safety
+    /// gates to `target` and fail closed when it is absent.
+    fn run_tool_prune_target(
+        &self,
+        _kind: ToolKind,
+        _argv: &[String],
+        _cwd: Option<&Path>,
+        _target: Option<&Path>,
+        _version: &str,
+    ) -> Result<ToolRunOutput, HmcmError> {
+        self.run_tool_prune(_kind, _argv, _cwd, _version)
     }
 
     /// GitWorktreeRemove: `git worktree remove` PLAIN — NEVER `--force`,
@@ -283,7 +312,7 @@ pub fn revalidate_l4(op: &CleanOp, ctx: &L4Context) -> Result<(), SkipReason> {
         CleanOp::PruneToolCache {
             tool,
             argv,
-            cwd,
+            cwd: _,
             tool_version_detected,
             target,
             fingerprint,
@@ -300,8 +329,10 @@ pub fn revalidate_l4(op: &CleanOp, ctx: &L4Context) -> Result<(), SkipReason> {
                 return Err(SkipReason::FingerprintChanged);
             }
             revalidate_path_op(ctx, fp)?;
+            // Bead tq8: bind preflight to the op's exact declared target,
+            // not merely its (optional) cwd.
             ctx.hooks
-                .tool_preflight(*tool, argv, cwd.as_deref(), tool_version_detected)
+                .tool_preflight_target(*tool, argv, Some(t), tool_version_detected)
         }
     }
     .and_then(|()| {

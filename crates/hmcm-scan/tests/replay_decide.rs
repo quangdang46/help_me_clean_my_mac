@@ -105,6 +105,7 @@ fn safe_class() -> ClassAssessment {
         descendant_audit_clean: true,
         descendant_audit_within_budget: true,
         concurrent_use_tolerant: true,
+        concurrency_exclusive_proven: true,
         tolerates_degraded_coverage: false,
     }
 }

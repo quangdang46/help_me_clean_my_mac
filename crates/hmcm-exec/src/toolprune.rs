@@ -278,9 +278,20 @@ pub fn never_fragment_hit(argv: &[String], never: &[String]) -> Option<String> {
 /// is never a silent pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrunePrecondition {
+    /// Mutual exclusion for the EXACT prune target, proven by the tool's
+    /// own locking/atomic semantics: `concurrency_exclusive:<id>`.
+    /// `id` is an evidence identifier bound to one target (canonical path
+    /// plus fingerprint), never just a tool name. Only a source that can
+    /// actually prove exclusion may set the matching evidence field.
+    ConcurrencyExclusive(String),
+    /// A clean process sweep observes "no matching process at this
+    /// instant"; it does NOT exclude a new process opening the target.
+    /// Always fails evaluation, including when the sweep was clean.
+    ProcessSweepOnly,
     /// No process whose comm (basename of the image path) is in the list
     /// may be running — `no_running_procs:npm,uv`. Evaluable via
-    /// `ProcOps::list_processes`.
+    /// `ProcOps::list_processes`. This is a sweep observation, NOT a
+    /// concurrency proof: it may never satisfy `ConcurrencyExclusive`.
     NoRunningProcesses(Vec<String>),
     /// The tool cache path must not be a symlink (`link_mode_not_symlink`,
     /// uv): evaluated via `FsOps::stat_path` lstat kind where a path is
@@ -322,6 +333,7 @@ pub fn parse_preconditions(requires: Option<&str>) -> Vec<PrunePrecondition> {
             "explicit_policy_opt_in" => PrunePrecondition::ExplicitPolicyOptIn,
             "global_cache_path_only" => PrunePrecondition::GlobalCachePathOnly,
             "no_ide_sync" => PrunePrecondition::NoIdeSync,
+            "process_sweep_only" => PrunePrecondition::ProcessSweepOnly,
             _ if tok == "no_running_procs" => PrunePrecondition::NoRunningProcesses(Vec::new()),
             _ => match tok.split_once(':') {
                 Some(("no_running_procs", args)) => PrunePrecondition::NoRunningProcesses(
@@ -331,6 +343,9 @@ pub fn parse_preconditions(requires: Option<&str>) -> Vec<PrunePrecondition> {
                         .map(str::to_string)
                         .collect(),
                 ),
+                Some(("concurrency_exclusive", id)) if !id.trim().is_empty() => {
+                    PrunePrecondition::ConcurrencyExclusive(id.trim().to_string())
+                }
                 _ => PrunePrecondition::Unknown(tok.to_string()),
             },
         })
@@ -341,9 +356,18 @@ pub fn parse_preconditions(requires: Option<&str>) -> Vec<PrunePrecondition> {
 /// hooks cannot prove a fact — the evaluator fails closed on absence.
 #[derive(Clone, Debug, Default)]
 pub struct PreconditionEvidence {
+    /// The exact target this evidence was gathered for: canonical path plus
+    /// fingerprint id. A proof for any other target proves nothing here.
+    pub target_id: Option<String>,
+    /// Evidence that mutual exclusion is proven for ONE exact target.
+    /// `None` means unproven. MUST come from a source that can prove
+    /// locking/atomic semantics, never a process sweep. No such source
+    /// exists in v1, so production always leaves this `None`.
+    pub concurrency_exclusive: Option<String>,
     /// Process comms currently running (`ProcOps::list_processes` →
     /// `comm` basename). `None` = no process source wired ⇒ any
-    /// `NoRunningProcesses` precondition fails.
+    /// `NoRunningProcesses` precondition fails. This is only an instant
+    /// observation and can NEVER prove mutual exclusion.
     pub running_comms: Option<Vec<String>>,
     /// lstat kind of the tool cache path (`FsOps::stat_path`). `None` =
     /// unknown path or stat failed ⇒ `LinkModeNotSymlink` fails.
@@ -368,6 +392,16 @@ pub fn evaluate_preconditions(
 ) -> Result<(), SkipReason> {
     for p in preconds {
         match p {
+            PrunePrecondition::ConcurrencyExclusive(id) => {
+                // Exact-target binding: both sides must name the SAME
+                // target id, and that id must be present at all.
+                match (&evidence.target_id, &evidence.concurrency_exclusive) {
+                    (Some(target), Some(proof)) if target == id && proof == id => {}
+                    _ => return Err(SkipReason::CoverageDegraded),
+                }
+            }
+            // A sweep, however clean, cannot exclude a later opener.
+            PrunePrecondition::ProcessSweepOnly => return Err(SkipReason::CoverageDegraded),
             PrunePrecondition::NoRunningProcesses(want) => {
                 let Some(comms) = &evidence.running_comms else {
                     return Err(SkipReason::CoverageDegraded);
@@ -950,7 +984,10 @@ impl ToolPruneHooks {
 
     /// Gather evidence for [`evaluate_preconditions`] from the wired
     /// seams. Absence of a source ⇒ `None` fields ⇒ fail-closed.
-    fn precondition_evidence(&self) -> PreconditionEvidence {
+    ///
+    /// `target_id` binds the evidence to the op's exact canonical target:
+    /// canonical path plus fingerprint short id (never a bare tool name).
+    fn precondition_evidence(&self, target_id: Option<&str>) -> PreconditionEvidence {
         let running_comms = self.proc_ops.as_ref().and_then(|ops| {
             ops.list_processes().ok().map(|procs| {
                 procs
@@ -960,18 +997,32 @@ impl ToolPruneHooks {
             })
         });
         PreconditionEvidence {
+            target_id: target_id.map(str::to_string),
+            // No platform mechanism in v1 can prove locking against the
+            // exact target. Never derive this from `running_comms`: a clean
+            // sweep is not mutual exclusion (bead tq8). Upgrade: a source
+            // that holds/observes the tool's target lock must set the
+            // exact-target identifier here.
+            concurrency_exclusive: None,
             running_comms,
-            // GAP: no tool-cache path is carried on the op/spec today, so
-            // LinkModeNotSymlink cannot pass from hooks (fail-closed);
-            // the evaluator path is unit-tested with synthetic evidence.
+            // GAP: lstat evidence is not threaded from the op today, so
+            // LinkModeNotSymlink stays fail-closed here (unit-tested with
+            // synthetic evidence).
             cache_path_kind: None,
             explicit_policy_opt_in: self.explicit_policy_opt_in,
         }
     }
 
     /// Enforce the resolved spec's typed `requires` preconditions.
-    fn check_preconditions(&self, resolved: &ResolvedPrune) -> Result<(), SkipReason> {
-        evaluate_preconditions(&resolved.preconditions, &self.precondition_evidence())
+    fn check_preconditions(
+        &self,
+        resolved: &ResolvedPrune,
+        target_id: Option<&str>,
+    ) -> Result<(), SkipReason> {
+        evaluate_preconditions(
+            &resolved.preconditions,
+            &self.precondition_evidence(target_id),
+        )
     }
 
     /// Convenience: builtin adapter tables + default runner.
@@ -1066,17 +1117,21 @@ impl ToolPruneHooks {
         Ok(())
     }
 
-    /// "no active process cwd'd in target root" (§24.3): if `cwd` is set,
-    /// consult the inner hooks' open-file index for `ProcRelation::Cwd`
-    /// refs under it. Best-effort — an unavailable index does not block
-    /// (documented GAP: same honesty level as the rest of L4's
-    /// `no_process_observed` guarantee).
-    fn check_no_cwd_process(&self, cwd: Option<&Path>) -> Result<(), SkipReason> {
-        let Some(dir) = cwd else { return Ok(()) };
-        let files = match self.inner.open_files() {
-            Ok(f) => f,
-            Err(_) => return Ok(()), // index unavailable → can't prove; L4 honesty note applies
+    /// "no active process cwd'd in target root" (§24.3): consult the inner
+    /// hooks' open-file index for `ProcRelation::Cwd` refs under `dir`.
+    /// FAIL CLOSED: an absent cwd or unreadable index cannot prove the
+    /// absence of concurrent use, so a mutating dispatch must not proceed.
+    /// A clean index is still only an instantaneous sweep, never a
+    /// concurrency proof; the typed `ConcurrencyExclusive` precondition
+    /// is the only gate that can prove mutual exclusion.
+    fn check_no_cwd_process(&self, dir: Option<&Path>) -> Result<(), SkipReason> {
+        let Some(dir) = dir else {
+            return Err(SkipReason::CoverageDegraded);
         };
+        let files = self
+            .inner
+            .open_files()
+            .map_err(|_| SkipReason::CoverageDegraded)?;
         let hit = files.iter().any(|r| {
             r.relation == ProcRelation::Cwd
                 && (r.path.starts_with(dir)
@@ -1091,6 +1146,13 @@ impl ToolPruneHooks {
             Ok(())
         }
     }
+}
+
+/// Evidence identity for the exact target a tool command touches. `None`
+/// when the op carries no declared target ⇒ every exclusion precondition
+/// fails closed. Never derived from the tool name alone.
+fn target_id(target: Option<&Path>) -> Option<String> {
+    target.map(|p| p.display().to_string())
 }
 
 /// Resolve `argv0` to a filesystem path: absolute/relative used as-is;
@@ -1141,9 +1203,24 @@ impl L4Hooks for ToolPruneHooks {
         // nothing executes). Only genuinely unsafe argv/tools skip.
         // Adapter `requires` preconditions are a safety gate (bead adj),
         // not audit metadata: unmet/unprovable ⇒ skip, nothing spawned.
-        self.check_preconditions(&resolved)?;
+        self.check_preconditions(&resolved, target_id(cwd).as_deref())?;
         self.check_binary(&resolved.argv[0])?;
         self.check_no_cwd_process(cwd)
+    }
+
+    fn tool_preflight_target(
+        &self,
+        kind: ToolKind,
+        argv: &[String],
+        target: Option<&Path>,
+        version: &str,
+    ) -> Result<(), SkipReason> {
+        // Same gates as the cwd seam, but the target is the exact path
+        // the op declares: it must be present for the sweep and for any
+        // exact-target concurrency proof.
+        // The target-bound variant reuses the same gates; the target is
+        // checked for presence by check_no_cwd_process.
+        self.tool_preflight(kind, argv, target, version)
     }
 
     /// Dispatch (§24.2): resolve → gate → direct exec. Re-validates
@@ -1157,14 +1234,31 @@ impl L4Hooks for ToolPruneHooks {
         cwd: Option<&Path>,
         version: &str,
     ) -> Result<ToolRunOutput, HmcmError> {
+        self.run_tool_prune_target(kind, argv, cwd, cwd, version)
+    }
+
+    fn run_tool_prune_target(
+        &self,
+        kind: ToolKind,
+        argv: &[String],
+        cwd: Option<&Path>,
+        target: Option<&Path>,
+        version: &str,
+    ) -> Result<ToolRunOutput, HmcmError> {
         let (resolved, gate) = self
             .resolve_and_gate(kind, argv, version)
             .map_err(|s| HmcmError::InvalidInput(format!("tool prune refused: {s:?}")))?;
 
         // `requires` preconditions (bead adj) — re-checked at dispatch
-        // (defense in depth, same evaluator as preflight).
+        // (defense in depth, same evaluator as preflight). The proof must
+        // bind to the op's exact target, never to a bare tool name.
         if gate == VersionGate::Execute && resolved.cls != PruneClass::ReportOnly {
-            self.check_preconditions(&resolved)
+            self.check_preconditions(&resolved, target_id(target).as_deref())
+                .map_err(|s| HmcmError::InvalidInput(format!("tool prune refused: {s:?}")))?;
+            // Re-check the live sweep at dispatch. Without a target bound
+            // to the op, or with an unreadable index, no exclusion can be
+            // proven and the command MUST NOT spawn.
+            self.check_no_cwd_process(target)
                 .map_err(|s| HmcmError::InvalidInput(format!("tool prune refused: {s:?}")))?;
         }
 
@@ -1953,6 +2047,36 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
     }
 
     #[test]
+    fn concurrency_exclusive_requires_exact_target_proof() {
+        let id = "/cache/target#abc123";
+        let want = vec![PrunePrecondition::ConcurrencyExclusive(id.into())];
+        let mut ev = PreconditionEvidence {
+            running_comms: Some(vec![]), // clean sweep
+            ..Default::default()
+        };
+        // Clean sweep alone, or a proof for another target, cannot pass.
+        assert_eq!(
+            evaluate_preconditions(&want, &ev),
+            Err(SkipReason::CoverageDegraded)
+        );
+        ev.target_id = Some("/cache/other#abc123".into());
+        ev.concurrency_exclusive = Some("/cache/other#abc123".into());
+        assert_eq!(
+            evaluate_preconditions(&want, &ev),
+            Err(SkipReason::CoverageDegraded)
+        );
+        // Exact target + real exclusion proof passes.
+        ev.target_id = Some(id.into());
+        ev.concurrency_exclusive = Some(id.into());
+        assert_eq!(evaluate_preconditions(&want, &ev), Ok(()));
+        // Explicit sweep-only token always fails, even with a clean sweep.
+        assert_eq!(
+            evaluate_preconditions(&[PrunePrecondition::ProcessSweepOnly], &ev),
+            Err(SkipReason::CoverageDegraded)
+        );
+    }
+
+    #[test]
     fn evaluate_no_running_processes_hit_and_miss() {
         let want = vec![PrunePrecondition::NoRunningProcesses(vec![
             "npm".into(),
@@ -1988,8 +2112,10 @@ commands = [ { args = ["rustup","self","uninstall"], cls = "auto_safe" } ]
             running_comms: Some(vec![]),
             cache_path_kind: Some(EntryKind::Dir),
             explicit_policy_opt_in: true,
+            ..Default::default()
         };
         for p in [
+            PrunePrecondition::ProcessSweepOnly,
             PrunePrecondition::Unknown("no_uv_force_while_running".into()),
             PrunePrecondition::NoHermeticProjectInstalls,
             PrunePrecondition::GlobalCachePathOnly,

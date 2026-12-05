@@ -399,10 +399,14 @@ pub fn decide(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Verdict {
         && (a.tool_native_prune || (a.descendant_audit_clean && a.descendant_audit_within_budget));
     // 3. tree_integrity — descendant audit clean + within budget.
     let cond_tree = a.descendant_audit_clean && a.descendant_audit_within_budget;
-    // 4. execution_safety — concurrent_use excluded (native tool semantics
-    //    via tool_native_prune OR tolerant class) AND coverage clean.
-    let cond_exec =
-        (a.tool_native_prune || a.concurrent_use_tolerant) && ctx.coverage.clean_for_safe();
+    // 4. execution_safety: a clean process sweep proves only that no
+    //    process was OBSERVED at that instant, never mutual exclusion.
+    //    Tool-native prune qualifies only through the typed
+    //    `concurrency_exclusive` precondition enforced at exec L4.
+    //    Generic DeleteTree requires an explicit exact-target exclusion
+    //    proof (identifier + evidence); a clean sweep alone cannot do it.
+    let cond_exec = (op_kind == "prune_tool_cache" || a.concurrency_exclusive_proven)
+        && ctx.coverage.clean_for_safe();
     // 5. policy_permission — guardian.yaml enables class; floor respected.
     let cond_policy = key
         .as_deref()
@@ -633,6 +637,8 @@ mod tests {
             descendant_audit_clean: true,
             descendant_audit_within_budget: true,
             concurrent_use_tolerant: true,
+            // Test fixture: only a real exact-target proof can set this.
+            concurrency_exclusive_proven: true,
             tolerates_degraded_coverage: false,
         }
     }
@@ -677,6 +683,31 @@ mod tests {
         assert_eq!(v.requires_review, ReviewLevel::None);
         assert_eq!(v.policy_rule_id.as_deref(), Some("rust"));
         assert!(basis_ok(&v.basis));
+    }
+
+    #[test]
+    fn clean_process_sweep_cannot_make_generic_delete_safe() {
+        // A clean sweep (no processes, clean coverage, tolerant class) is
+        // still only an instantaneous observation. Without an exact-target
+        // concurrency-exclusion proof, generic DeleteTree must stay out of
+        // SAFE.
+        let mut c = safe_cand();
+        c.processes.clear();
+        let mut x = ctx();
+        x.open_files.clear();
+        x.class.tool_native_prune = false;
+        x.class.concurrent_use_tolerant = true;
+        x.class.concurrency_exclusive_proven = false;
+
+        let v = decide(&c, &x);
+        assert_ne!(v.tier, Tier::Safe, "basis={}", v.basis);
+        assert!(!v.safe_eligible);
+
+        // Once an exact-target lock proof is supplied, SAFE is reachable.
+        x.class.concurrency_exclusive_proven = true;
+        let v = decide(&c, &x);
+        assert_eq!(v.tier, Tier::Safe, "basis={}", v.basis);
+        assert!(v.safe_eligible);
     }
 
     #[test]
@@ -826,6 +857,7 @@ mod tests {
         let mut x = ctx();
         x.class.concurrent_use_tolerant = false;
         x.class.tool_native_prune = false;
+        x.class.concurrency_exclusive_proven = false;
         let v = decide(&safe_cand(), &x);
         assert_ne!(v.tier, Tier::Safe);
         // tolerant but coverage degraded

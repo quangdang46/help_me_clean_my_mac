@@ -3450,6 +3450,10 @@ fn class_assessment(c: &classify::Classification) -> ClassAssessment {
             Some(classify::AuditStatus::BudgetExceeded) | Some(classify::AuditStatus::NotAttempted)
         ),
         concurrent_use_tolerant: false, // GAP: per-class flag source
+        // Bead tq8: no source proves locking against the exact target, so
+        // generic DeleteTree cannot reach SAFE on a clean sweep alone.
+        // Upgrade: derive this from an exact-target lock/atomicity probe.
+        concurrency_exclusive_proven: false,
         tolerates_degraded_coverage: false,
     }
 }
