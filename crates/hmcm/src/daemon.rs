@@ -152,6 +152,83 @@ const LEDGER_ACTIVE_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// A gate-report worker is in-process. A `running` marker belongs to a live
 /// worker only while the owning daemon process is alive; an age ceiling would
 /// spawn duplicate workers on multi-GB ledgers and never let one finish.
+/// Chunk size for the backwards ledger-tail scan (bead 3qsb): memory stays
+/// bounded by one chunk plus the longest single line, instead of the whole
+/// 64MiB segment the old `read_to_string` path loaded before parsing a line.
+const LEDGER_TAIL_CHUNK: u64 = 256 * 1024;
+
+/// Newest-first scan of `segs` (ascending names) for up to `n` records whose
+/// `kind` is in `kinds` (`None` = any kind), returned oldest-first.
+/// Malformed and empty lines are skipped, exactly as the former whole-file
+/// scan did. Each segment is read backwards in `LEDGER_TAIL_CHUNK` chunks
+/// and scanning stops as soon as `n` matches are collected — with a kinds
+/// filter that may still walk all history, but never holds a whole segment
+/// in memory to do it.
+fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut out: Vec<Value> = Vec::new();
+    if n == 0 {
+        return out;
+    }
+    'outer: for seg in segs.iter().rev() {
+        let Ok(mut f) = std::fs::File::open(seg) else {
+            continue;
+        };
+        let Ok(size) = f.metadata().map(|m| m.len()) else {
+            continue;
+        };
+        // `carry` holds the not-yet-complete line prefix from the previous
+        // (later) chunk; its bytes precede everything already scanned.
+        let mut carry: Vec<u8> = Vec::new();
+        let mut end = size;
+        while end > 0 {
+            let start = end.saturating_sub(LEDGER_TAIL_CHUNK);
+            let len = (end - start) as usize;
+            if f.seek(SeekFrom::Start(start)).is_err() {
+                break;
+            }
+            let mut chunk = vec![0u8; len];
+            if f.read_exact(&mut chunk).is_err() {
+                break;
+            }
+            chunk.extend_from_slice(&carry);
+            // Lines newest-first. The first piece is the prefix of the line
+            // split across the chunk boundary (or, at the file start, the
+            // first line itself): when more data precedes this chunk it
+            // joins `carry` for the next iteration; at the file start it
+            // is processed as a complete line like the rest.
+            let mut pieces: Vec<&[u8]> = chunk.split(|b| *b == b'\n').collect();
+            let first = pieces.remove(0);
+            if start > 0 {
+                carry = first.to_vec();
+            } else {
+                pieces.insert(0, first);
+            }
+            for line in pieces.into_iter().rev() {
+                if line.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                    continue;
+                };
+                if let Some(kinds) = kinds {
+                    let k = v.get("kind").and_then(Value::as_str).unwrap_or("");
+                    if !kinds.iter().any(|x| x.as_str() == Some(k)) {
+                        continue;
+                    }
+                }
+                out.push(v);
+                if out.len() >= n {
+                    break 'outer;
+                }
+            }
+            end = start;
+        }
+    }
+    out.reverse();
+    out
+}
+
 fn gate_report_running_for_owner(v: &Value, pid: u32) -> bool {
     v.get("status").and_then(Value::as_str) == Some("running")
         && v.get("owner_pid").and_then(Value::as_u64) == Some(pid as u64)
@@ -173,6 +250,86 @@ mod gate_report_tests {
             &json!({"status":"ok","owner_pid":std::process::id()}),
             std::process::id()
         ));
+    }
+
+    /// Bead 3qsb: the chunked backwards scan must return the same records
+    /// as the former whole-file scan — kinds filter, malformed/empty
+    /// lines skipped, matches collected across segments, and a match
+    /// split across a chunk boundary still parsed whole.
+    #[test]
+    fn ledger_tail_scans_backwards_across_segments_and_chunks() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let kinds = vec![json!("notify")];
+        let filler = |i: u32| json!({"kind":"scan_cycle","seq":i}).to_string();
+        let hit = |seq: u32| json!({"kind":"notify","seq":seq}).to_string();
+
+        // Old segment: one hit at the top, a malformed line, an empty line.
+        // New segment: many non-matching lines so the hits at its top (and
+        // the long line spanning the 256KiB chunk boundary) are only
+        // reached by reading backwards chunk by chunk.
+        let old_seg = dir.path().join("ledger.0001.jsonl");
+        let new_seg = dir.path().join("ledger.0002.jsonl");
+        let old = [hit(1), "not json".to_string(), String::new(), hit(2)];
+        std::fs::write(&old_seg, old.join("\n") + "\n").unwrap();
+
+        let mut new = Vec::new();
+        new.push(hit(3));
+        // Long matching line: ~9000 filler records of ~33B put its start
+        // well past the first chunk boundary from the file end.
+        let long_hit = {
+            let digits = format!("{}", 4);
+            let pad = "x".repeat(1500);
+            format!(r#"{{"kind":"notify","seq":{digits},"pad":"{pad}"}}"#)
+        };
+        new.push(long_hit);
+        for i in 0..9000u32 {
+            new.push(filler(i));
+        }
+        new.push(hit(5));
+        let mut f = std::fs::File::create(&new_seg).unwrap();
+        writeln!(f, "{}", new.join("\n")).unwrap();
+        assert!(
+            new_seg.metadata().unwrap().len() > LEDGER_TAIL_CHUNK,
+            "test fixture must exceed one scan chunk"
+        );
+
+        let segs = vec![old_seg, new_seg];
+        let got: Vec<u64> = ledger_tail_segs(&segs, 20, Some(&kinds))
+            .iter()
+            .filter_map(|v| v.get("seq").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(got, vec![1, 2, 3, 4, 5]);
+
+        // n caps the collection newest-first, then reverses.
+        let got: Vec<u64> = ledger_tail_segs(&segs, 2, Some(&kinds))
+            .iter()
+            .filter_map(|v| v.get("seq").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(got, vec![4, 5]);
+
+        // No kinds filter: plain tail, malformed/empty lines skipped.
+        let all = ledger_tail_segs(&segs, 3, None);
+        let seqs: Vec<Option<u64>> = all
+            .iter()
+            .map(|v| v.get("seq").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(seqs, vec![Some(8998), Some(8999), Some(5)]);
+
+        // Single short segment with no trailing newline: the first line
+        // (a match at the very file start) must still be returned.
+        let solo = dir.path().join("ledger.0003.jsonl");
+        std::fs::write(&solo, format!("{}\n{}", hit(7), hit(8))).unwrap();
+        let got: Vec<u64> = ledger_tail_segs(&[solo], 20, Some(&kinds))
+            .iter()
+            .filter_map(|v| v.get("seq").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(got, vec![7, 8]);
+
+        // Empty segment contributes nothing and never panics.
+        let empty = dir.path().join("ledger.0004.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        assert!(ledger_tail_segs(&[empty], 5, None).is_empty());
     }
 }
 
@@ -625,9 +782,25 @@ impl QuarantineSvc {
     }
 
     fn get_entry(&self, id: &str) -> Result<hmcm_core::quarantine::QuarantineEntry, IpcError> {
-        let db = self.open_db()?;
-        hmcm_quarantine::index::get_entry(db.conn(), id)
-            .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine get: {e}")))?
+        // Bead zq1s: read-only existence check (same rationale as `list`
+        // above) — the checked `open_db` quick_check/schema writes stalled
+        // even missing-id restore/purge behind WAL writers. Mutating
+        // phases in `restore`/`purge` still re-open checked under op_lock.
+        let conn = hmcm_quarantine::index::open_readonly_index(&self.db_path).map_err(|e| {
+            if hmcm_quarantine::index::is_busy(&e) {
+                IpcError::protocol(codes::E_BUSY, format!("quarantine get busy: {e}"))
+            } else {
+                IpcError::protocol(codes::E_JOURNAL, format!("quarantine index: {e}"))
+            }
+        })?;
+        hmcm_quarantine::index::get_entry(&conn, id)
+            .map_err(|e| {
+                if hmcm_quarantine::index::is_busy(&e) {
+                    IpcError::protocol(codes::E_BUSY, format!("quarantine get busy: {e}"))
+                } else {
+                    IpcError::protocol(codes::E_JOURNAL, format!("quarantine get: {e}"))
+                }
+            })?
             .ok_or_else(|| {
                 IpcError::protocol(
                     codes::E_NOTFOUND,
@@ -5822,30 +5995,8 @@ impl DaemonDispatcher {
             })
             .unwrap_or_default();
         segs.sort();
-        let mut lines: Vec<Value> = Vec::new();
-        'outer: for seg in segs.iter().rev() {
-            if let Ok(text) = std::fs::read_to_string(seg) {
-                for line in text.lines().rev() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(line) {
-                        if let Some(kinds) = req.args.get("kinds").and_then(Value::as_array) {
-                            let k = v.get("kind").and_then(Value::as_str).unwrap_or("");
-                            if !kinds.iter().any(|x| x.as_str() == Some(k)) {
-                                continue;
-                            }
-                        }
-                        lines.push(v);
-                        if lines.len() >= n as usize {
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
-        lines.reverse();
-        Ok(json!(lines))
+        let kinds = req.args.get("kinds").and_then(Value::as_array);
+        Ok(json!(ledger_tail_segs(&segs, n as usize, kinds)))
     }
 
     fn ledger_stats(&self) -> Result<Value, IpcError> {
@@ -6231,6 +6382,37 @@ mod tests {
         );
         let t = 10_000_000 + LEDGER_MAINTENANCE_COOLDOWN_MS;
         assert!(ledger_maintenance_due(t, false, 10_000_000));
+    }
+
+    /// Bead zq1s: missing-id get must answer promptly (E_NOTFOUND) from
+    /// the read-only connection even while a writer holds EXCLUSIVE —
+    /// the old checked `Db::open` stalled restore/purge >120s here.
+    #[test]
+    fn quarantine_get_missing_id_prompt_under_writer_lock() {
+        let (d, _clock) = lease_dispatcher();
+        let db_path = d.daemon.qsvc.db_path.clone();
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        writer
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('probe', '1') \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = d.daemon.qsvc.get_entry("nope").unwrap_err();
+        let elapsed = started.elapsed();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "get_entry stalled behind the writer lock for {elapsed:?}"
+        );
+        let IpcError::Protocol { code, message, .. } = err else {
+            panic!("expected protocol error, got {err:?}");
+        };
+        assert_eq!(code, codes::E_NOTFOUND);
+        assert_eq!(message, "quarantine entry nope not found");
     }
 
     #[test]
