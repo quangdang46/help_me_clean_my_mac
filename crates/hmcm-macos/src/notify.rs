@@ -6,19 +6,16 @@
 //!   `ai.hmcm.daemon`, categories executor/quarantine/notify/forecast,
 //!   queryable via `log show --predicate 'subsystem=="ai.hmcm.daemon"'`.
 //!
-//!   **Implementation status (deviation, documented):** emitting real
-//!   unified-log records requires clang's `__builtin_os_log_format`
-//!   to pack the message buffer for `_os_log_impl`; that builtin
-//!   cannot be invoked from Rust, and the legacy variadic
-//!   `_os_log_internal`/`_os_log_error` symbols are stubbed on current
-//!   macOS (verified: they produce `<compose failure>` entries or
-//!   crash — wrong signatures). [`os_log_write`] therefore mirrors
-//!   every record to `tracing` (stderr/journald-style structured
-//!   output the binary layer can tee into os_log via a small C shim
-//!   or a `tracing` subscriber). **Binary-layer TODO:** route these
-//!   records into `os_log` (e.g. a `cc`-compiled shim calling the
-//!   public `os_log*()` macros, or the `oslog`/`tracing-oslog`
-//!   crate) so §13.5's `log show` predicate works end-to-end.
+//!   **Real emission (bead yrl):** `src/oslog_shim.c` calls the public
+//!   `os_log*()` macros (Rust cannot invoke clang's
+//!   `__builtin_os_log_format`, and the legacy variadic symbols are
+//!   stubbed on current macOS). `build.rs` compiles it with the system
+//!   clang — no extra dependency. If that build fails,
+//!   [`os_log_bridge_available`] is `false` and [`os_log_write`] falls
+//!   back to the `tracing` mirror only; the limitation is explicit,
+//!   never faked. Freeze/wedge forensics use the separate
+//!   [`diag`] event API (category `diagnostics`), which is NOT ledger:
+//!   no candidate paths, no evidence payloads, no product audit.
 //!
 //! 2. **osascript `display notification`** — best-effort user banner.
 //!   May require a one-time Script Editor / automation permission and
@@ -29,6 +26,7 @@
 //! UNUserNotificationCenter is NOT usable (no bundle) — terminal-
 //! notifier / HmcmNotifier.app are binary-layer concerns, not here.
 
+use std::ffi::CString;
 use std::io;
 use std::process::{Command, Output, Stdio};
 use std::thread::JoinHandle;
@@ -44,6 +42,9 @@ pub mod categories {
     pub const QUARANTINE: &str = "quarantine";
     pub const NOTIFY: &str = "notify";
     pub const FORECAST: &str = "forecast";
+    /// Lifecycle diagnostics (bead yrl) — freeze/wedge forensics only,
+    /// distinct from the §45 audit categories above.
+    pub const DIAGNOSTICS: &str = "diagnostics";
 }
 
 /// Severity for [`os_log_write`].
@@ -56,11 +57,43 @@ pub enum OsLogLevel {
     Fault,
 }
 
-/// Write one audit record. Mirrors to `tracing` at
-/// `hmcm.oslog` target with `subsystem`/`category` fields — this IS
-/// the baseline until the binary layer wires real `os_log` (see
-/// module docs). Never fails, never blocks.
+impl OsLogLevel {
+    /// Numeric level passed to the C shim; values match
+    /// `OS_LOG_TYPE_*` in <os/log.h> (Default 0x00, Info 0x01,
+    /// Debug 0x02, Error 0x10, Fault 0x11).
+    pub fn as_os_log_type(self) -> i32 {
+        match self {
+            OsLogLevel::Default => 0x00,
+            OsLogLevel::Info => 0x01,
+            OsLogLevel::Debug => 0x02,
+            OsLogLevel::Error => 0x10,
+            OsLogLevel::Fault => 0x11,
+        }
+    }
+}
+
+/// Whether the C shim linked in (build.rs). `false` means records go
+/// to the `tracing` mirror only — callers must not claim unified-log
+/// emission in that case.
+pub fn os_log_bridge_available() -> bool {
+    !cfg!(hmcm_oslog_unavailable)
+}
+
+#[cfg(not(hmcm_oslog_unavailable))]
+extern "C" {
+    fn hmcm_os_log_write(
+        ty: std::os::raw::c_int,
+        subsystem: *const std::os::raw::c_char,
+        category: *const std::os::raw::c_char,
+        message: *const std::os::raw::c_char,
+    );
+}
+
+/// Write one audit record to the unified log (when the bridge built)
+/// and mirror to `tracing` at `hmcm.oslog`. Best-effort: never fails,
+/// never blocks the caller on anything beyond the os_log write itself.
 pub fn os_log_write(level: OsLogLevel, subsystem: &str, category: &str, message: &str) {
+    os_log_write_best_effort(level, subsystem, category, message);
     match level {
         OsLogLevel::Debug | OsLogLevel::Info | OsLogLevel::Default => {
             tracing::debug!(target: "hmcm.oslog", subsystem, category, "{message}")
@@ -74,9 +107,284 @@ pub fn os_log_write(level: OsLogLevel, subsystem: &str, category: &str, message:
     }
 }
 
+/// The unified-log half of [`os_log_write`], split out so a bad
+/// subsystem/category/message encoding degrades silently instead of
+/// skipping the tracing mirror.
+fn os_log_write_best_effort(level: OsLogLevel, subsystem: &str, category: &str, message: &str) {
+    #[cfg(hmcm_oslog_unavailable)]
+    {
+        let _ = (level, subsystem, category, message);
+    }
+    #[cfg(not(hmcm_oslog_unavailable))]
+    {
+        let Ok(sub) = CString::new(subsystem) else {
+            return;
+        };
+        let Ok(cat) = CString::new(category) else {
+            return;
+        };
+        // os_log persists at most ~1KB of dynamic content; cap the
+        // message so a stray long string cannot crowd out the line.
+        // Truncation must land on a char boundary.
+        let capped: &str = if message.len() > 512 {
+            let mut end = 512;
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            &message[..end]
+        } else {
+            message
+        };
+        let Ok(msg) = CString::new(capped.replace('\0', " ")) else {
+            return;
+        };
+        // SAFETY: all pointers are NUL-terminated C strings owned by
+        // this scope; the shim only reads them synchronously during
+        // the call. `os_log_create` retains no caller pointers.
+        unsafe {
+            hmcm_os_log_write(
+                level.as_os_log_type(),
+                sub.as_ptr(),
+                cat.as_ptr(),
+                msg.as_ptr(),
+            )
+        };
+    }
+}
+
 /// Convenience: log to the HMCM subsystem with a §45 category.
 pub fn hmcm_log(level: OsLogLevel, category: &str, message: &str) {
     os_log_write(level, HMCM_SUBSYSTEM, category, message);
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle diagnostics (bead yrl) — freeze/wedge forensics, NOT audit
+// ---------------------------------------------------------------------------
+
+/// Structured diagnostic events for freeze/wedge forensics. Emitted to
+/// unified log category `diagnostics` under [`HMCM_SUBSYSTEM`] (and
+/// mirrored to tracing). Deliberately separate from the ledger: events
+/// carry only stable names/ids/counts/elapsed times — never paths,
+/// candidate data, or evidence payloads.
+///
+/// Query: `log show --predicate 'subsystem == "ai.hmcm.daemon" AND
+/// category == "diagnostics"' --info`
+pub mod diag {
+    use super::{hmcm_log, OsLogLevel, HMCM_SUBSYSTEM};
+    use std::time::{Duration, Instant};
+
+    /// Lifecycle area a diagnostic event belongs to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Area {
+        Boot,
+        Store,
+        Scan,
+        Shutdown,
+        Heartbeat,
+    }
+
+    impl Area {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Area::Boot => "boot",
+                Area::Store => "store",
+                Area::Scan => "scan",
+                Area::Shutdown => "shutdown",
+                Area::Heartbeat => "heartbeat",
+            }
+        }
+    }
+
+    /// Shrink a caller-supplied stage/kind/result token to a safe
+    /// single-line field value (no whitespace, no NUL, bounded).
+    /// Diagnostics must never leak free text into the unified log.
+    fn token(s: &str) -> String {
+        s.chars()
+            .take(64)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    /// Format one diagnostic line: `event=<area>.<name> k=v ...`.
+    /// Pure — unit-tested without touching os_log.
+    pub fn format_event(
+        area: Area,
+        name: &str,
+        cycle_id: Option<u64>,
+        fields: &[(&str, String)],
+    ) -> String {
+        let mut out = format!("event={}.{}", area.as_str(), token(name));
+        if let Some(id) = cycle_id {
+            out.push_str(&format!(" cycle_id={id}"));
+        }
+        for (k, v) in fields {
+            out.push_str(&format!(" {}={}", token(k), token(v)));
+        }
+        out
+    }
+
+    /// Emit one diagnostic event. Best-effort (see [`super::hmcm_log`]):
+    /// if the C bridge did not build, the event still reaches tracing,
+    /// and [`super::os_log_bridge_available`] reports the limitation.
+    pub fn event(
+        level: OsLogLevel,
+        area: Area,
+        name: &str,
+        cycle_id: Option<u64>,
+        fields: &[(&str, String)],
+    ) {
+        let line = format_event(area, name, cycle_id, fields);
+        hmcm_log(level, super::categories::DIAGNOSTICS, &line);
+    }
+
+    /// Daemon boot-stage marker (mirrors the stderr `hmcm boot:` lines).
+    pub fn boot_stage(stage: &str) {
+        event(OsLogLevel::Info, Area::Boot, stage, None, &[]);
+    }
+
+    /// Store open boundary with elapsed time (`phase` = start|end|error).
+    pub fn store_open(phase: &str, elapsed: Duration) {
+        event(
+            if phase == "error" {
+                OsLogLevel::Error
+            } else {
+                OsLogLevel::Info
+            },
+            Area::Store,
+            "store_open",
+            None,
+            &[
+                ("phase", phase.to_string()),
+                ("elapsed_ms", elapsed.as_millis().to_string()),
+            ],
+        );
+    }
+
+    fn scan_kind_str(kind: &str) -> String {
+        token(kind)
+    }
+
+    /// Scan cycle start. `kind` is the scheduler [`ScanKind`] name.
+    pub fn scan_start(cycle_id: u64, kind: &str) {
+        event(
+            OsLogLevel::Info,
+            Area::Scan,
+            "cycle_start",
+            Some(cycle_id),
+            &[("kind", scan_kind_str(kind))],
+        );
+    }
+
+    /// Scan cycle end. `result` = ok|error|join_error.
+    pub fn scan_end(cycle_id: u64, kind: &str, result: &str, elapsed: Duration) {
+        event(
+            if result == "ok" {
+                OsLogLevel::Info
+            } else {
+                OsLogLevel::Error
+            },
+            Area::Scan,
+            "cycle_end",
+            Some(cycle_id),
+            &[
+                ("kind", scan_kind_str(kind)),
+                ("result", result.to_string()),
+                ("elapsed_ms", elapsed.as_millis().to_string()),
+            ],
+        );
+    }
+
+    /// Shutdown sequence boundary (one per `SHUTDOWN_ORDER` phase,
+    /// plus `begin`/`complete`).
+    pub fn shutdown_phase(phase: &str) {
+        event(OsLogLevel::Info, Area::Shutdown, phase, None, &[]);
+    }
+
+    /// Periodic liveness marker, aligned with the scheduler tick.
+    /// `uptime_ms` is monotonic; counts are numbers only, no paths.
+    pub fn heartbeat(uptime_ms: u64, dirty_roots: usize, scan_in_flight: bool) {
+        event(
+            OsLogLevel::Info,
+            Area::Heartbeat,
+            "tick",
+            None,
+            &[
+                ("uptime_ms", uptime_ms.to_string()),
+                ("dirty_roots", dirty_roots.to_string()),
+                ("scan_in_flight", scan_in_flight.to_string()),
+            ],
+        );
+    }
+
+    /// RAII elapsed timer for a lifecycle operation. Dropping without
+    /// `finish` emits nothing — callers report end explicitly.
+    pub struct Timer {
+        started: Instant,
+    }
+
+    impl Timer {
+        pub fn start() -> Self {
+            Timer {
+                started: Instant::now(),
+            }
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            self.started.elapsed()
+        }
+    }
+
+    pub const SUBSYSTEM: &str = HMCM_SUBSYSTEM;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn format_event_is_stable_and_sanitized() {
+            let line = format_event(
+                Area::Scan,
+                "cycle_end",
+                Some(7),
+                &[("kind", "pressure".into()), ("elapsed_ms", "42".into())],
+            );
+            assert_eq!(
+                line,
+                "event=scan.cycle_end cycle_id=7 kind=pressure elapsed_ms=42"
+            );
+            // Paths / free text must be neutralized to token chars.
+            let leaked = format_event(
+                Area::Boot,
+                "stage",
+                None,
+                &[("root", "/Users/someone/secret dir".into())],
+            );
+            assert!(!leaked.contains("Users/someone"), "{leaked}");
+            assert!(leaked.contains("_Users_someone_secret_dir"), "{leaked}");
+        }
+
+        #[test]
+        fn area_names_are_stable() {
+            assert_eq!(Area::Boot.as_str(), "boot");
+            assert_eq!(Area::Store.as_str(), "store");
+            assert_eq!(Area::Heartbeat.as_str(), "heartbeat");
+            assert_eq!(super::super::categories::DIAGNOSTICS, "diagnostics");
+        }
+
+        #[test]
+        fn event_emission_never_panics() {
+            // Exercises the real bridge (or the honest fallback) — must
+            // simply not crash in CI; no log inspection required.
+            event(OsLogLevel::Info, Area::Heartbeat, "tick", None, &[]);
+            boot_stage("test_probe");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

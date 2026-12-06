@@ -127,6 +127,20 @@ pub enum ScanKind {
     ReconcileDriven,
 }
 
+impl ScanKind {
+    /// Stable lowercase name for diagnostics (bead yrl). The pressure
+    /// trigger value is folded in (`pressure_deep_scan`) so a wedged
+    /// cycle can be attributed without parsing Debug output.
+    pub fn as_diag_str(self) -> String {
+        match self {
+            ScanKind::Periodic => "periodic".into(),
+            ScanKind::Pressure(t) => format!("pressure_{t:?}").to_lowercase(),
+            ScanKind::Manual => "manual".into(),
+            ScanKind::ReconcileDriven => "reconcile_driven".into(),
+        }
+    }
+}
+
 /// One unit of scheduler work emitted by [`SchedulerState::plan_tick`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TickAction {

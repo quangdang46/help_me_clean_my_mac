@@ -351,6 +351,9 @@ pub struct DaemonShared {
     /// Background workers have their own fixed slot count and never
     /// touch this counter.
     pub review_in_flight: u32,
+    /// Mono-ms of the last heartbeat diagnostic (bead yrl) — the
+    /// heartbeat fires at most once per `HEARTBEAT_INTERVAL_MS`.
+    pub last_heartbeat_mono_ms: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -824,14 +827,20 @@ pub struct Daemon {
 impl Daemon {
     /// Full startup sequence. Returns the process exit code.
     pub async fn run(data_root_override: Option<PathBuf>) -> i32 {
-        eprintln!("hmcm boot: stage=dirs");
+        // Bead yrl: every boot stage goes to unified log category
+        // `diagnostics` as well as stderr (best-effort, never fatal).
+        let boot_stage = |stage: &str| {
+            eprintln!("hmcm boot: stage={stage}");
+            hmcm_macos::notify::diag::boot_stage(stage);
+        };
+        boot_stage("dirs");
         // 1. dirs + single-instance flock.
         let root = data_root_override.unwrap_or_else(crate::paths::data_root);
         if let Err(e) = crate::paths::ensure_private_dir(&root) {
             eprintln!("hmcm daemon: data root {e}");
             return 1;
         }
-        eprintln!("hmcm boot: stage=lock");
+        boot_stage("lock");
         let lock_path = root.join("daemon.lock");
         let instance = match crate::instance::InstanceLock::acquire(&lock_path) {
             Ok(l) => l,
@@ -840,7 +849,7 @@ impl Daemon {
                 return 1;
             }
         };
-        eprintln!("hmcm boot: stage=policy");
+        boot_stage("policy");
         let clock = hmcm_core::system_clock();
 
         // 2. Policy load-or-fallback (§27.1/SI-12) BEFORE store so config
@@ -860,15 +869,19 @@ impl Daemon {
 
         // 4. Store open — journal torn-tail + quick_check inside;
         //    records feed §12.4 reconciliation.
-        eprintln!("hmcm boot: stage=store_open");
+        boot_stage("store_open");
+        let store_timer = hmcm_macos::notify::diag::Timer::start();
+        hmcm_macos::notify::diag::store_open("start", Duration::ZERO);
         let (store, _records) = match hmcm_store::Store::open(&root, clock.clone()) {
             Ok(v) => v,
             Err(e) => {
+                hmcm_macos::notify::diag::store_open("error", store_timer.elapsed());
                 eprintln!("hmcm daemon: store open: {e}");
                 return 1;
             }
         };
-        eprintln!("hmcm boot: stage=journal_reconcile");
+        hmcm_macos::notify::diag::store_open("end", store_timer.elapsed());
+        boot_stage("journal_reconcile");
 
         // 5. Journal recovery on boot (§12.4): classify unresolved
         //    intents against live fs state; report into daemon_started.
@@ -899,7 +912,7 @@ impl Daemon {
             hmcm_scan::adapters::builtin_adapters()
         };
 
-        eprintln!("hmcm boot: stage=adapters");
+        boot_stage("adapters");
         let cfg = SchedulerConfig::from(&guardian);
         let forecasters = ForecasterPool::new(forecast_config(&guardian));
         // Bead a8i: one worker per configured concurrency slot, with a
@@ -950,11 +963,12 @@ impl Daemon {
         exclude_roots.dedup();
 
         eprintln!("hmcm boot: stage=roots n={}", admitted_roots.len());
+        boot_stage("roots");
         // 9. Boot-time quiet TCC probes on admitted roots (never prompts).
         //    Denied ⇒ fda=Some(false) + folders_denied; otherwise fda=None
         //    (untested — FDA can't be proven silently; see module GAPs).
         let (tcc_fda, tcc_folders_denied) = tcc_probe_roots(&admitted_roots);
-        eprintln!("hmcm boot: stage=tcc_probe_done");
+        boot_stage("tcc_probe_done");
 
         let shared = Arc::new(Mutex::new(DaemonShared {
             scheduler: SchedulerState::new(clock.mono_ms()),
@@ -988,6 +1002,7 @@ impl Daemon {
             tcc_folders_denied,
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
+            last_heartbeat_mono_ms: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -1131,7 +1146,7 @@ impl Daemon {
             }
             let _ = store.ledger_append("daemon_started", m, true);
         }
-        eprintln!("hmcm boot: stage=ledger_started");
+        boot_stage("ledger_started");
 
         // Alert on blocking recovery (§12.4 — ambiguous intents need eyes).
         if shared
@@ -1161,10 +1176,10 @@ impl Daemon {
             let d = daemon.clone();
             std::thread::spawn(move || d.start_fsevents());
         }
-        eprintln!("hmcm boot: stage=fsevents_spawned");
+        boot_stage("fsevents_spawned");
 
         // 14. IPC socket + dispatcher.
-        eprintln!("hmcm boot: stage=bind");
+        boot_stage("bind");
         let listener = match ipc::bind_socket(&daemon.sock) {
             Ok(l) => l,
             Err(e) => {
@@ -1478,6 +1493,23 @@ impl Daemon {
     /// Self-monitor sample → MonitorState::evaluate → apply actions
     /// (fallback_safe transition, pause flags, ledger record, notify).
     fn monitor_tick(&self, now_mono: u64) {
+        // Bead yrl heartbeat: one diagnostics line per 5 min of tick
+        // time. A gap in the unified log stream means the scheduler
+        // loop wedged (vs. merely idle). Best-effort, numbers only.
+        const HEARTBEAT_INTERVAL_MS: u64 = 5 * 60 * 1000;
+        {
+            let mut s = self.shared.lock().unwrap();
+            let due = now_mono.saturating_sub(s.last_heartbeat_mono_ms) >= HEARTBEAT_INTERVAL_MS;
+            if due {
+                s.last_heartbeat_mono_ms = now_mono;
+            }
+            if due {
+                let (dirty, in_flight) = (s.dirty.len(), s.scheduler.scan_in_flight);
+                let uptime = now_mono.saturating_sub(s.scheduler.boot_mono_ms);
+                drop(s);
+                hmcm_macos::notify::diag::heartbeat(uptime, dirty, in_flight);
+            }
+        }
         // Real CPU% needs a previous sample — keep (mono,cpu) pair.
         let cpu_ms = monitor::process_cpu_ms().unwrap_or(0);
         let cpu_pct = {
@@ -1849,8 +1881,19 @@ impl Daemon {
             roots: roots.unwrap_or_default(),
             full,
         };
+        // Bead yrl diagnostics: cycle boundaries only (kind/result/
+        // elapsed) — no roots, paths, or candidate data in os_log.
+        let kind_str = kind.as_diag_str();
+        hmcm_macos::notify::diag::scan_start(cycle_id, &kind_str);
+        let scan_timer = hmcm_macos::notify::diag::Timer::start();
         let result = tokio::task::spawn_blocking(move || scan_cycle(ctx)).await;
         let ok = matches!(result, Ok(Ok(_)));
+        let diag_result = match &result {
+            Ok(Ok(_)) => "ok",
+            Ok(Err(_)) => "error",
+            Err(_) => "join_error",
+        };
+        hmcm_macos::notify::diag::scan_end(cycle_id, &kind_str, diag_result, scan_timer.elapsed());
         {
             let mut s = self.shared.lock().unwrap();
             // Bead kyrd: failures arm the exponential emission backoff.
@@ -2226,6 +2269,10 @@ impl Daemon {
     /// SHUTDOWN_ORDER: stop_accept (serve returned) → drain reviews →
     /// drain_exec → flush_ledger → bootout → exit.
     async fn shutdown_sequence(&self) {
+        // Bead yrl: shutdown boundaries in unified log so a wedged
+        // drain is visible after the process is gone.
+        hmcm_macos::notify::diag::shutdown_phase("begin");
+        hmcm_macos::notify::diag::shutdown_phase("stop_accept");
         // Bead a8i: refuse new queue entries; workers drain accepted jobs
         // (each CLI call is bounded) before the store worker shuts down.
         self.reviews.stop();
@@ -2233,10 +2280,12 @@ impl Daemon {
         for w in workers {
             let _ = tokio::task::spawn_blocking(move || w.join()).await;
         }
+        hmcm_macos::notify::diag::shutdown_phase("drain_reviews");
         tracing::info!(
             "shutdown: draining exec worker (≤{}s)",
             self.cfg.shutdown_timeout.as_secs()
         );
+        hmcm_macos::notify::diag::shutdown_phase("drain_exec");
         for s in self.fsevents.lock().unwrap().drain(..) {
             s.stop();
         }
@@ -2250,6 +2299,7 @@ impl Daemon {
                 tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || w.shutdown()))
                     .await;
         }
+        hmcm_macos::notify::diag::shutdown_phase("flush_ledger");
         // Flush ledger + join store worker.
         self.store.shutdown();
         // Bootout self — KeepAlive=true would respawn a plain exit(0).
@@ -2261,6 +2311,8 @@ impl Daemon {
             }
             Err(e) => tracing::debug!("bootout: {e}"),
         }
+        hmcm_macos::notify::diag::shutdown_phase("bootout");
+        hmcm_macos::notify::diag::shutdown_phase("complete");
     }
 }
 
@@ -6001,6 +6053,7 @@ mod tests {
             tcc_folders_denied: Vec::new(),
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
+            last_heartbeat_mono_ms: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -6225,6 +6278,7 @@ mod tests {
             tcc_folders_denied: Vec::new(),
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
+            last_heartbeat_mono_ms: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -6664,6 +6718,7 @@ mod tests {
             tcc_folders_denied: Vec::new(),
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
+            last_heartbeat_mono_ms: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
