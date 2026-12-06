@@ -153,11 +153,53 @@ pub const SOAK_REQUIRED_DAYS: u64 = 7;
 /// real machine. `scan_cycle` is the coverage proxy (each cycle records
 /// per-root window coverage); heartbeat alone does NOT count — a daemon
 /// can heartbeat forever while scanning nothing.
+///
+/// Bead vmtk part 2: since bulk skips no longer get individual
+/// candidate/decision records, `candidates_recorded` counts legacy
+/// per-candidate records PLUS the `candidates` payload field summed over
+/// `scan_cycle` records, and `verdicts_recorded` counts legacy per-decision
+/// records PLUS the decision totals in each scan_cycle's
+/// `decision_histogram` (keys `"<tier>/<action>"` sum to the cycle's
+/// decision count; `"skip:<reason>"` keys are a breakdown of the skip
+/// side and are NOT added again — see [`scan_cycle_decisions`]). Counting
+/// both keeps old ledgers qualifying while a heartbeat-only ledger still
+/// fails closed at zero.
 const SOAK_REQUIRED_KINDS: &[(&str, &str)] = &[
     (kinds::CANDIDATE, "candidates_recorded"),
     (kinds::DECISION, "verdicts_recorded"),
     (kinds::SCAN_CYCLE, "scan_coverage_recorded"),
 ];
+
+/// Decisions proven by one `scan_cycle` payload: the summed
+/// `decision_histogram["<tier>/<action>"]` totals. `"skip:<reason>"` keys
+/// recount the skip side of that same histogram, so they are excluded.
+/// Missing/non-object/non-numeric values contribute 0 (fail closed —
+/// unparseable evidence never inflates the count); adds saturate.
+fn scan_cycle_decisions(payload: &serde_json::Map<String, Value>) -> u64 {
+    let Some(hist) = payload.get("decision_histogram").and_then(Value::as_object) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for (key, v) in hist {
+        if key.starts_with("skip:") {
+            continue;
+        }
+        if let Some(n) = v.as_u64() {
+            total = total.saturating_add(n);
+        }
+    }
+    total
+}
+
+/// Candidates proven by one `scan_cycle` payload: the `candidates`
+/// field it carries (every walked candidate, persisted or aggregated).
+/// Missing/non-numeric contributes 0.
+fn scan_cycle_candidates(payload: &serde_json::Map<String, Value>) -> u64 {
+    payload
+        .get("candidates")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SoakReport {
@@ -186,10 +228,18 @@ pub fn soak_report(ledger_dir: &Path, required_days: u64) -> Result<SoakReport, 
     let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_status: BTreeMap<String, u64> = BTreeMap::new();
     let mut mutating = 0u64;
+    // Aggregate evidence from scan_cycle payloads (bead vmtk part 2):
+    // candidates/verdicts proven without per-entry records.
+    let mut agg_candidates = 0u64;
+    let mut agg_decisions = 0u64;
     let mut first_ts: Option<i64> = None;
     let mut last_ts: Option<i64> = None;
     for_each_report_record(ledger_dir, |r| {
         *by_kind.entry(r.kind.clone()).or_insert(0) += 1;
+        if r.kind == kinds::SCAN_CYCLE {
+            agg_candidates = agg_candidates.saturating_add(scan_cycle_candidates(&r.payload));
+            agg_decisions = agg_decisions.saturating_add(scan_cycle_decisions(&r.payload));
+        }
         if r.kind == kinds::CLEAN_OP {
             let st = op_status(r);
             *by_status.entry(st.to_string()).or_insert(0) += 1;
@@ -218,7 +268,29 @@ pub fn soak_report(ledger_dir: &Path, required_days: u64) -> Result<SoakReport, 
     ));
     for (kind, name) in SOAK_REQUIRED_KINDS {
         let n = by_kind.get(*kind).copied().unwrap_or(0);
-        checks.push(check(name, n > 0, format!("{n} `{kind}` records")));
+        // candidates/verdicts count legacy per-entry records PLUS the
+        // scan_cycle aggregate evidence (bead vmtk part 2); coverage
+        // stays a pure record count.
+        let (total, detail) = match *kind {
+            kinds::CANDIDATE => (
+                n.saturating_add(agg_candidates),
+                format!(
+                    "{n} `{kind}` records + {agg_candidates} candidates from \
+                     `scan_cycle` payloads = {} candidates_recorded",
+                    n.saturating_add(agg_candidates)
+                ),
+            ),
+            kinds::DECISION => (
+                n.saturating_add(agg_decisions),
+                format!(
+                    "{n} `{kind}` records + {agg_decisions} decisions from \
+                     `scan_cycle` decision_histogram totals = {} verdicts_recorded",
+                    n.saturating_add(agg_decisions)
+                ),
+            ),
+            _ => (n, format!("{n} `{kind}` records")),
+        };
+        checks.push(check(name, total > 0, detail));
     }
     checks.push(check(
         "zero_mutations",
@@ -578,6 +650,107 @@ mod tests {
         assert!(r.pass, "checks: {:?}", r.checks);
         assert_eq!(r.mutating_clean_ops, 0);
         assert!(r.observed_days >= 7.0);
+    }
+
+    /// Daily scan_cycle records carrying aggregate evidence only
+    /// (bead vmtk part 2 shape: candidates + decision_histogram, no
+    /// per-entry candidate/decision records) across an 8-day span.
+    fn soak_aggregate_entries() -> Vec<(i64, &'static str, Map<String, Value>)> {
+        let mut v = vec![(BASE, kinds::DAEMON_STARTED, Map::new())];
+        for d in 1..=8 {
+            v.push((
+                BASE + d * DAY,
+                kinds::SCAN_CYCLE,
+                payload(&[
+                    ("candidates", json!(1200)),
+                    (
+                        "decision_histogram",
+                        json!({"uncertain/skip": 1100, "unknown/skip": 100, "skip:mode_observe": 1200}),
+                    ),
+                ]),
+            ));
+        }
+        v
+    }
+
+    #[test]
+    fn soak_passes_with_aggregate_only_scan_cycle_evidence() {
+        let td = hmcm_testkit::isolated_temp_root();
+        let dir = td.path().join("ledger");
+        write_ledger(&dir, &soak_aggregate_entries()).unwrap();
+        let r = soak_report(&dir, SOAK_REQUIRED_DAYS).unwrap();
+        assert!(r.pass, "checks: {:?}", r.checks);
+        // Zero legacy records; aggregates alone must satisfy both checks.
+        assert_eq!(
+            r.records_by_kind
+                .get(kinds::CANDIDATE)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            r.records_by_kind.get(kinds::DECISION).copied().unwrap_or(0),
+            0
+        );
+        let cand = r
+            .checks
+            .iter()
+            .find(|c| c.name == "candidates_recorded")
+            .unwrap();
+        assert!(cand.pass && cand.detail.contains("9600"), "{}", cand.detail);
+        let verd = r
+            .checks
+            .iter()
+            .find(|c| c.name == "verdicts_recorded")
+            .unwrap();
+        // Histogram tier/action keys sum to 1200/day (skip:* excluded — no double count).
+        assert!(verd.pass && verd.detail.contains("9600"), "{}", verd.detail);
+    }
+
+    #[test]
+    fn soak_fails_with_heartbeats_only() {
+        let td = hmcm_testkit::isolated_temp_root();
+        let dir = td.path().join("ledger");
+        // 8 days of heartbeats, never a scan: must fail closed.
+        let entries: Vec<_> = (0..=8)
+            .map(|d| (BASE + d * DAY, kinds::HEARTBEAT, Map::new()))
+            .collect();
+        write_ledger(&dir, &entries).unwrap();
+        let r = soak_report(&dir, SOAK_REQUIRED_DAYS).unwrap();
+        assert!(!r.pass);
+        assert!(r
+            .checks
+            .iter()
+            .any(|c| c.name == "candidates_recorded" && !c.pass));
+        assert!(r
+            .checks
+            .iter()
+            .any(|c| c.name == "verdicts_recorded" && !c.pass));
+        assert!(r
+            .checks
+            .iter()
+            .any(|c| c.name == "scan_coverage_recorded" && !c.pass));
+    }
+
+    #[test]
+    fn soak_legacy_records_still_count_without_aggregates() {
+        // soak_entries() scan_cycle payloads are empty maps (no aggregate
+        // fields): legacy per-entry records alone must pass.
+        let td = hmcm_testkit::isolated_temp_root();
+        let dir = td.path().join("ledger");
+        write_ledger(&dir, &soak_entries()).unwrap();
+        let r = soak_report(&dir, SOAK_REQUIRED_DAYS).unwrap();
+        assert!(r.pass, "checks: {:?}", r.checks);
+        let cand = r
+            .checks
+            .iter()
+            .find(|c| c.name == "candidates_recorded")
+            .unwrap();
+        assert!(
+            cand.detail.contains("1 `candidate` records + 0 candidates"),
+            "{}",
+            cand.detail
+        );
     }
 
     #[test]

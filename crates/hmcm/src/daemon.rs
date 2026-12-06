@@ -2566,6 +2566,15 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     };
     let mut veto_hist: BTreeMap<String, u64> = BTreeMap::new();
     let mut candidates_total = 0u64;
+    // Bead vmtk part 2: per-cycle aggregates over ALL candidates (written
+    // into the `scan_cycle` record) so bulk skips no longer need
+    // individual candidate/decision records. `decision_histogram` keys are
+    // `"<tier>/<action>"` where action mirrors the DecisionRow action
+    // ("plan" iff safe_eligible, else "skip") — the histogram total IS the
+    // cycle's decision count, which the Phase-1 soak gate sums.
+    let mut decision_hist: BTreeMap<String, u64> = BTreeMap::new();
+    let mut skip_reason_hist: BTreeMap<String, u64> = BTreeMap::new();
+    let mut skipped_bytes_total = 0u64;
     // Evidence-cache simulation: ev_len mirrors s.evidence.len() (prior
     // cycles included); ev_deque holds the post-last-clear tail batch.
     let evidence_len0 = ctx.shared.lock().map(|s| s.evidence.len()).unwrap_or(0);
@@ -3006,9 +3015,68 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 // buffer one chunk, flush staleness-checked. A superseded
                 // cycle can leave <=PERSIST_CHUNK orphaned rows tagged with
                 // its cycle_id (documented delta vs old all-or-nothing).
+                //
+                // Bead vmtk part 2: persist the full candidate+decision
+                // pair (ledger + SQLite row) ONLY for actionable
+                // candidates — plan items, review-required verdicts (a
+                // stored approval binds to cid+evidence hash and may be
+                // consumed by a later cycle, so history must exist), and
+                // SAFE-eligible op-build failures (IdentityUnavailable /
+                // ToolPrune) worth auditing individually. Every other
+                // candidate (bulk PROTECTED/UNKNOWN/REPORT_ONLY skips,
+                // review-gate failures that were never review-required)
+                // contributes ONLY to the per-cycle aggregates folded into
+                // the `scan_cycle` record below — individual forensic
+                // records for those skips were multi-GB/cycle bulk with
+                // no adjudication path.
+                //
+                // ponytail: the in-plan / op-build-failure checks push into
+                // plan_items/skipped strictly before this block, so the
+                // tails are the current candidate (Uphold: plan tails are
+                // appended in walk order, one per candidate at most).
                 candidates_total += 1;
                 for veto in &verdict.vetoes {
                     *veto_hist.entry(veto.as_str().to_string()).or_insert(0) += 1;
+                }
+                let entered_plan = plan_items
+                    .last()
+                    .map(|p| p.candidate_id == cid.as_str())
+                    .unwrap_or(false);
+                let op_build_failed = skipped
+                    .last()
+                    .map(|s| {
+                        s.candidate_id == cid.as_str()
+                            && verdict.tier == hmcm_core::Tier::Safe
+                            && verdict.safe_eligible
+                            && matches!(
+                                s.reason,
+                                hmcm_core::SkipReason::IdentityUnavailable
+                                    | hmcm_core::SkipReason::ToolNeverAllowed
+                                    | hmcm_core::SkipReason::ToolVersionUnknown
+                            )
+                    })
+                    .unwrap_or(false);
+                let actionable =
+                    entered_plan || verdict.requires_review != ReviewLevel::None || op_build_failed;
+                // Aggregates cover ALL candidates, persisted or not. The
+                // skip-reason key is the plan-skip reason when this
+                // candidate was skipped (first veto / ReviewPartial /
+                // op-build failure), else "none" for plan items.
+                let action = if verdict.safe_eligible {
+                    "plan"
+                } else {
+                    "skip"
+                };
+                *decision_hist
+                    .entry(format!("{}/{action}", verdict.tier.as_str()))
+                    .or_insert(0) += 1;
+                let skip_key: &str = match skipped.last() {
+                    Some(s) if s.candidate_id == cid.as_str() => s.reason.as_str(),
+                    _ => "none",
+                };
+                *skip_reason_hist.entry(skip_key.to_string()).or_insert(0) += 1;
+                if skip_key != "none" {
+                    skipped_bytes_total = skipped_bytes_total.saturating_add(bundle_bytes);
                 }
                 if ev_len >= 4096 {
                     ev_len = 0;
@@ -3026,6 +3094,12 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                     verdict.clone(),
                     assessment.clone(),
                 ));
+                // Non-actionable candidates stop here: their evidence is
+                // the aggregates above, not a candidate/decision pair.
+                // (Building the maps below is skipped too — pure win.)
+                if !actionable {
+                    return;
+                }
                 let mut cv = to_ledger_candidate(&bundle, &verdict, &cid, "");
                 if let Some(o) = cv.as_object_mut() {
                     o.insert("cycle_id".into(), json!(ctx.cycle_id));
@@ -3304,7 +3378,15 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // §22.3 `scan_cycle` record — cycle_id/trigger/roots/entries_seen/
     // candidates/veto_histogram/coverage/wall_ms. This is the coverage
     // evidence the S52.3 Phase-1 soak gate counts (a heartbeat alone
-    // proves nothing was scanned).
+    // proves nothing was scanned). Bead vmtk part 2 adds
+    // decision_histogram (counts by "<tier>/<action>") + skip-reason
+    // counts folded into that same map under "skip:<reason>" keys +
+    // skipped_bytes — the aggregate evidence covering bulk skips that
+    // no longer get individual candidate/decision records. The
+    // histogram sums to `candidates` exactly (one entry per candidate).
+    // Fail closed: even if a histogram ever failed to build, the record
+    // still lands with `candidates` intact rather than dropping the
+    // cycle's evidence entirely.
     let mut sc = Map::new();
     sc.insert("cycle_id".into(), json!(ctx.cycle_id));
     sc.insert("trigger".into(), json!(format!("{:?}", ctx.kind)));
@@ -3314,10 +3396,18 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     sc.insert("external_volumes_observed".into(), json!(vol_observed));
     sc.insert("candidates".into(), json!(candidates_total));
     sc.insert("skipped".into(), json!(skipped.len()));
+    sc.insert("skipped_bytes".into(), json!(skipped_bytes_total));
     sc.insert(
         "veto_histogram".into(),
         serde_json::to_value(&veto_hist).unwrap_or(Value::Null),
     );
+    let mut decision_histogram = serde_json::to_value(&decision_hist).unwrap_or(Value::Null);
+    if let Some(obj) = decision_histogram.as_object_mut() {
+        for (reason, n) in &skip_reason_hist {
+            obj.insert(format!("skip:{reason}"), json!(n));
+        }
+    }
+    sc.insert("decision_histogram".into(), decision_histogram);
     sc.insert(
         "coverage".into(),
         serde_json::to_value(&coverage).unwrap_or(Value::Null),
@@ -6214,8 +6304,10 @@ mod tests {
     //
     // Drives the REAL scan_cycle over a FakeFs tree larger than the
     // persist chunk (8192). Proves every walk entry is processed exactly
-    // once in walk order, the ledger carries candidate+decision records
-    // 1:1 in that order, and observe mode persists no plan.
+    // once, and — bead vmtk part 2 — only actionable candidates persist
+    // full candidate+decision records (see below), the scan_cycle
+    // aggregates account for every candidate, and observe mode persists
+    // no plan.
     #[test]
     fn scan_cycle_streams_candidates_in_bounded_chunks() {
         use hmcm_scan::adapters::builtin_adapters;
@@ -6234,17 +6326,30 @@ mod tests {
         fs.insert_dir("/scan/cache");
         fs.insert_file("/scan/cache/a--1.0.bottle.tar.gz", b"x");
         let total_entries = FILES + 5;
+        // Bead vmtk part 2: /scan/proj/target matches the builtin rust
+        // adapter. decide() keys review lookup on the adapter class name
+        // ("regenerable") before the rule id, so mark that class
+        // review-required (single) — its verdict then persists under the
+        // new rule (requires_review != None). Everything else in this
+        // tree is a bulk skip in observe mode (ModeObserve veto, no plan
+        // items) and must NOT produce candidate/decision records.
+        let mut review_classes = hmcm::policy::ClassesConfig::default();
+        review_classes
+            .review
+            .insert("regenerable".into(), "single".into());
 
         let dir = tempfile::tempdir().unwrap();
         let clock: SharedClock = Arc::new(ManualClock::new(1_000, 1_700_000_000_000));
         let (store, _) = hmcm_store::Store::open(dir.path(), clock.clone()).unwrap();
 
+        let mut boot_policy = Policy::observe_only();
+        boot_policy.classes = review_classes;
         let shared = Arc::new(Mutex::new(DaemonShared {
             scheduler: SchedulerState::new(0),
             cycles: CycleTracker::new(),
             dirty: DirtyRoots::new(8),
             pause: PauseSet::default(),
-            policy: Policy::observe_only(),
+            policy: boot_policy,
             forecasters: ForecasterPool::new(ForecastConfig::default()),
             last_trigger: Trigger::Clear,
             pressure_snapshot: None,
@@ -6349,10 +6454,22 @@ mod tests {
             recs.iter().filter(|r| r.kind == "candidate").collect();
         let dec_recs: Vec<&hmcm_store::ledger::LedgerRecord> =
             recs.iter().filter(|r| r.kind == "decision").collect();
-        assert_eq!(cand_recs.len(), total_entries, "candidate records");
-        assert_eq!(dec_recs.len(), total_entries, "decision records");
-        assert_eq!(recs.len(), 2 * total_entries);
-        // Per-kind order must match: decisions follow candidates 1:1.
+        // Bead vmtk part 2: in observe mode nothing enters a plan and no
+        // SAFE op-build happens, so the ONLY actionable candidate is the
+        // review-required /scan/proj/target (rust_target → single). All
+        // other walked entries are bulk skips: no records, aggregates only.
+        let persisted_paths: Vec<PathBuf> = cand_recs
+            .iter()
+            .map(|r| PathBuf::from(r.payload.get("path").and_then(Value::as_str).unwrap()))
+            .collect();
+        assert_eq!(
+            persisted_paths,
+            vec![PathBuf::from("/scan/proj/target")],
+            "only the review-required candidate persists a full record"
+        );
+        assert_eq!(dec_recs.len(), 1, "decision records");
+        assert_eq!(recs.len(), 2);
+        // Per-kind order must match: the persisted decision follows its candidate.
         let dec_ids: Vec<Option<&str>> = dec_recs
             .iter()
             .map(|r| r.payload.get("candidate_id").and_then(Value::as_str))
@@ -6369,16 +6486,9 @@ mod tests {
         // telemetry (candidates) then authoritative (decisions), so the
         // merged stream is NOT strictly pairwise — per-kind order is the
         // invariant (asserted above via dec_ids == cand_ids).
-        let ledger_paths: Vec<PathBuf> = cand_recs
-            .iter()
-            .map(|r| PathBuf::from(r.payload.get("path").and_then(Value::as_str).unwrap()))
-            .collect();
-        assert_eq!(
-            ledger_paths, reference,
-            "ledger order must equal walk order"
-        );
-        let uniq: std::collections::HashSet<&PathBuf> = ledger_paths.iter().collect();
-        assert_eq!(uniq.len(), total_entries);
+        // The persisted path is a subsequence of the walk order, and the
+        // reference walk still covers every entry exactly once.
+        assert!(reference.contains(&PathBuf::from("/scan/proj/target")));
         assert!(cand_recs
             .iter()
             .all(|r| r.payload.get("cycle_id").and_then(Value::as_u64) == Some(cycle_id)));
@@ -6388,6 +6498,62 @@ mod tests {
             .read_range(wall - 60_000, wall + 60_000, &["plan"])
             .expect("plan read");
         assert!(plans.is_empty(), "observe mode must not persist plans");
+
+        // Aggregates: the scan_cycle record accounts for EVERY candidate.
+        // scan_cycle/heartbeat are telemetry (buffered in the ledger
+        // writer), so shut the store down first — the worker flushes its
+        // buffered tail on exit (Ledger::drop) — then scan the segment
+        // files directly (read_range is ts-filtered and this test's fixed
+        // clock never advances past collected_at).
         store.shutdown();
+        let mut cycles: Vec<Map<String, Value>> = Vec::new();
+        for entry in std::fs::read_dir(dir.path().join("ledger"))
+            .unwrap()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().map(|e| e == "jsonl").unwrap_or(false) {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for line in text.lines() {
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        if v.get("kind").and_then(Value::as_str) == Some("scan_cycle") {
+                            // Flat JSONL row: payload fields sit at top level.
+                            cycles.push(v.as_object().cloned().unwrap_or_default());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cycles.len(), 1, "one scan_cycle record after flush");
+        let sc = &cycles[0];
+        assert_eq!(
+            sc.get("candidates").and_then(Value::as_u64),
+            Some(total_entries as u64)
+        );
+        assert_eq!(
+            sc.get("skipped").and_then(Value::as_u64),
+            Some(total_entries as u64)
+        );
+        assert!(sc.get("skipped_bytes").and_then(Value::as_u64).is_some());
+        let hist = sc
+            .get("decision_histogram")
+            .and_then(Value::as_object)
+            .expect("decision_histogram object");
+        let hist_total: u64 = hist
+            .iter()
+            .filter(|(k, _)| !k.starts_with("skip:"))
+            .map(|(_, v)| v.as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(hist_total, total_entries as u64, "decision histogram total");
+        let skip_total: u64 = hist
+            .iter()
+            .filter(|(k, _)| k.starts_with("skip:"))
+            .map(|(_, v)| v.as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            skip_total, total_entries as u64,
+            "every candidate was skipped (observe mode)"
+        );
+        assert!(hist.contains_key("skip:mode_observe"));
     }
 }

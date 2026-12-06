@@ -169,12 +169,12 @@ pub struct TickInput {
     /// applied HERE so paused/mode-denied work never reaches workers.
     pub mode: Mode,
     /// Store ledger is `Failed` (journal unhealthy — e.g. ENOSPC while
-    /// flushing). Every scan persists candidate+decision records, so
-    /// emitting a scan would only write into a dead store and deepen
-    /// the disk-full hole (bead kyrd: 27GB ledger, pressure-triggered
-    /// scan→fail→scan loop). Suppresses scan emission like a pause —
-    /// manual requests stay queued, periodic/pressure re-arm when the
-    /// store recovers.
+    /// flushing). Every scan persists actionable candidate+decision
+    /// records plus per-cycle aggregates (bead vmtk), so emitting a scan
+    /// would only write into a dead store and deepen the disk-full hole
+    /// (bead kyrd: 27GB ledger, pressure-triggered scan→fail→scan loop).
+    /// Suppresses scan emission like a pause — manual requests stay
+    /// queued, periodic/pressure re-arm when the store recovers.
     pub store_unhealthy: bool,
 }
 
@@ -369,9 +369,10 @@ impl SchedulerState {
             return None; // one scan at a time
         }
         // Bead kyrd: a dead store (ENOSPC on persist flush) suppresses
-        // ALL scan emission — every scan writes candidate+decision
-        // records into it. Manual requests stay QUEUED (pause
-        // semantics); periodic/pressure re-arm once the store recovers.
+        // ALL scan emission — every scan writes actionable
+        // candidate+decision records (bead vmtk) into it. Manual
+        // requests stay QUEUED (pause semantics); periodic/pressure
+        // re-arm once the store recovers.
         if input.store_unhealthy {
             return None;
         }
