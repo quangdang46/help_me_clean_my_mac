@@ -168,6 +168,14 @@ pub struct TickInput {
     /// Whether the current mode permits the action at all — the gate is
     /// applied HERE so paused/mode-denied work never reaches workers.
     pub mode: Mode,
+    /// Store ledger is `Failed` (journal unhealthy — e.g. ENOSPC while
+    /// flushing). Every scan persists candidate+decision records, so
+    /// emitting a scan would only write into a dead store and deepen
+    /// the disk-full hole (bead kyrd: 27GB ledger, pressure-triggered
+    /// scan→fail→scan loop). Suppresses scan emission like a pause —
+    /// manual requests stay queued, periodic/pressure re-arm when the
+    /// store recovers.
+    pub store_unhealthy: bool,
 }
 
 impl Default for TickInput {
@@ -180,6 +188,7 @@ impl Default for TickInput {
             scan_paused: false,
             exec_paused: false,
             mode: Mode::Observe,
+            store_unhealthy: false,
         }
     }
 }
@@ -219,7 +228,24 @@ pub struct SchedulerState {
     /// Set when the last scan finished (ok or error) — cleared when the
     /// next scan starts.
     pub last_scan_ok: Option<bool>,
+    /// Consecutive failed scan cycles (bead kyrd). Drives the
+    /// exponential emission backoff in `next_scan_kind`; reset by any
+    /// successful cycle. A failed cycle (e.g. ENOSPC mid-persist) must
+    /// NOT re-arm the next pressure scan on the plain 30m cadence —
+    /// that loop filled the disk faster than scans could finish.
+    pub scan_fail_streak: u32,
+    /// Mono-ms until which scan emission is suppressed after failures.
+    pub scan_backoff_until_mono_ms: u64,
 }
+
+/// First-failure backoff floor — emission stamps `last_scan_mono_ms`
+/// (0 until the first real emission), so the floor alone gates the
+/// first retry; afterwards the gap to the previous emission counts.
+const SCAN_FAIL_BACKOFF_BASE_MS: u64 = 30 * 60 * 1000;
+/// Backoff ceiling (6h) — a store that stays dead must not be probed
+/// more often than this, but must eventually re-probe once space is
+/// freed externally.
+const SCAN_FAIL_BACKOFF_CAP_MS: u64 = 6 * 3600 * 1000;
 
 impl SchedulerState {
     pub fn new(boot_mono_ms: u64) -> Self {
@@ -234,6 +260,8 @@ impl SchedulerState {
             pending_manual_scans: VecDeque::new(),
             scan_in_flight: false,
             last_scan_ok: None,
+            scan_fail_streak: 0,
+            scan_backoff_until_mono_ms: 0,
         }
     }
 
@@ -324,38 +352,77 @@ impl SchedulerState {
     /// Which scan (if any) this tick wants. Manual queue drains first —
     /// one per tick so a burst of `scan_now` calls can't starve cadence
     /// work or stack unbounded scan load.
+    /// Minimum ms between scan EMISSIONS after `streak` consecutive
+    /// failures — exponential from the 30m floor, capped at 6h
+    /// (bead kyrd). Streak 0 (healthy) → no extra gap.
+    fn fail_backoff_ms(streak: u32) -> u64 {
+        if streak == 0 {
+            return 0;
+        }
+        SCAN_FAIL_BACKOFF_BASE_MS
+            .saturating_mul(1u64.checked_shl(streak - 1).unwrap_or(u64::MAX))
+            .min(SCAN_FAIL_BACKOFF_CAP_MS)
+    }
+
     fn next_scan_kind(&mut self, cfg: &SchedulerConfig, input: &TickInput) -> Option<ScanKind> {
         if self.scan_in_flight {
             return None; // one scan at a time
         }
+        // Bead kyrd: a dead store (ENOSPC on persist flush) suppresses
+        // ALL scan emission — every scan writes candidate+decision
+        // records into it. Manual requests stay QUEUED (pause
+        // semantics); periodic/pressure re-arm once the store recovers.
+        if input.store_unhealthy {
+            return None;
+        }
         if let Some(kind) = self.pending_manual_scans.pop_front() {
             return Some(kind);
         }
+        // Failure backoff (bead kyrd): after failed cycles the required
+        // emission gap grows past the plain cadence. Manual scans above
+        // bypass it — an operator `scan_now` is explicit intent; a
+        // still-dead store is caught by the tail flush failing closed.
+        let backoff_ms = Self::fail_backoff_ms(self.scan_fail_streak);
+        let past_floor = input.now_mono_ms >= self.scan_backoff_until_mono_ms;
+        let gap_ok = |interval_ms: u64| {
+            past_floor
+                && (self.last_scan_mono_ms == 0
+                    || elapsed_ms(input.now_mono_ms, self.last_scan_mono_ms)
+                        >= interval_ms.max(backoff_ms))
+        };
         // Pressure/forecast triggers — the ONLY event-adjacent scan path,
         // and it is still scheduler-timed (the forecaster emits the
         // trigger on the sample tick; we react on the same tick).
         if trigger_wants_scan(input.trigger)
-            && (self.last_scan_mono_ms == 0
-                || elapsed_ms(input.now_mono_ms, self.last_scan_mono_ms)
-                    >= cfg.pressure_scan_interval.as_millis() as u64)
+            && gap_ok(cfg.pressure_scan_interval.as_millis() as u64)
         {
             return Some(ScanKind::Pressure(input.trigger));
         }
         // Periodic rescan.
-        if self.last_scan_mono_ms == 0
-            || elapsed_ms(input.now_mono_ms, self.last_scan_mono_ms)
-                >= cfg.rescan_interval.as_millis() as u64
-        {
+        if gap_ok(cfg.rescan_interval.as_millis() as u64) {
             return Some(ScanKind::Periodic);
         }
         None
     }
 
     /// Record scan completion (called by the daemon shell with the
-    /// cycle's success flag).
-    pub fn scan_finished(&mut self, ok: bool) {
+    /// cycle's success flag and the monotonic now). A failure arms the
+    /// exponential emission backoff (bead kyrd) —
+    /// `scan_backoff_until_mono_ms` is an absolute floor for the first
+    /// retry after a failure streak that followed a manual scan
+    /// (manual scans never stamp `last_scan_mono_ms`, so the gap check
+    /// alone would re-arm instantly). Success resets the streak.
+    pub fn scan_finished(&mut self, ok: bool, now_mono_ms: u64) {
         self.scan_in_flight = false;
         self.last_scan_ok = Some(ok);
+        if ok {
+            self.scan_fail_streak = 0;
+            self.scan_backoff_until_mono_ms = 0;
+        } else {
+            self.scan_fail_streak = self.scan_fail_streak.saturating_add(1);
+            self.scan_backoff_until_mono_ms =
+                now_mono_ms.saturating_add(Self::fail_backoff_ms(self.scan_fail_streak));
+        }
     }
 }
 
@@ -736,7 +803,7 @@ mod tests {
         // Clear → periodic cadence resumes on its own clock. Emission
         // stamped last_scan_mono_ms=1_805_001 and set scan_in_flight —
         // simulate the scan finishing, then jump past rescan_interval.
-        s.scan_finished(true);
+        s.scan_finished(true, 0);
         i.trigger = Trigger::Clear;
         i.now_mono_ms = 1_805_001 + 3_600_000;
         s.last_sweep_mono_ms = i.now_mono_ms; // avoid re-sweep noise
@@ -830,7 +897,7 @@ mod tests {
         assert!(!acts.iter().any(|a| matches!(a, TickAction::Scan(_))));
         assert_eq!(s.pending_manual_scans.len(), 2);
 
-        s.scan_finished(true);
+        s.scan_finished(true, 0);
         let acts = s.plan_tick(&c, &i);
         assert_eq!(
             acts.iter()
@@ -840,7 +907,7 @@ mod tests {
             "at most one scan per tick even after a long stall"
         );
         // next tick drains the second queued manual scan
-        s.scan_finished(true);
+        s.scan_finished(true, 0);
         i.now_mono_ms = 2_000;
         let acts = s.plan_tick(&c, &i);
         assert!(acts.contains(&TickAction::Scan(ScanKind::Manual)));
@@ -896,9 +963,105 @@ mod tests {
         // scan_in_flight blocks the second — one scan per tick.
         assert!(acts.contains(&TickAction::Scan(ScanKind::Manual)));
         assert!(!acts.contains(&TickAction::Scan(ScanKind::Periodic)));
-        s.scan_finished(true);
+        s.scan_finished(true, 0);
         // next tick: periodic still due (clock never stamped by manual)
         let acts = s.plan_tick(&c, &input(200));
+        assert!(acts.contains(&TickAction::Scan(ScanKind::Periodic)));
+    }
+
+    #[test]
+    fn store_unhealthy_suppresses_all_scan_emission() {
+        // Bead kyrd: ENOSPC loop — dead store must not receive new
+        // write-heavy scans; manual requests stay queued (pause
+        // semantics), periodic/pressure re-arm on recovery.
+        let mut s = SchedulerState::new(0);
+        s.last_scan_mono_ms = 1_000;
+        s.last_sweep_mono_ms = 1_000;
+        s.last_purge_mono_ms = u64::MAX;
+        assert!(s.request_manual_scan(4));
+        let c = cfg();
+        let mut i = input(10_000_000);
+        i.trigger = Trigger::EmergencyReclaim;
+        i.store_unhealthy = true;
+        let acts = s.plan_tick(&c, &i);
+        assert!(
+            !acts.iter().any(|a| matches!(a, TickAction::Scan(_))),
+            "unhealthy store suppresses every scan kind"
+        );
+        assert_eq!(s.pending_manual_scans.len(), 1, "manual waits, not dropped");
+        // recovery → queued manual drains first
+        i.store_unhealthy = false;
+        let acts = s.plan_tick(&c, &i);
+        assert!(acts.contains(&TickAction::Scan(ScanKind::Manual)));
+    }
+
+    #[test]
+    fn failed_scan_arms_exponential_backoff() {
+        // Bead kyrd: a failed cycle must not re-arm on the plain 30m
+        // pressure cadence; gap grows 30m → 60m → … capped at 6h, and
+        // a success resets it. Manual scans bypass the gap (explicit
+        // operator intent) but still fail closed on the dead store.
+        assert_eq!(SchedulerState::fail_backoff_ms(0), 0);
+        assert_eq!(SchedulerState::fail_backoff_ms(1), 30 * 60 * 1000);
+        assert_eq!(SchedulerState::fail_backoff_ms(2), 60 * 60 * 1000);
+        assert_eq!(SchedulerState::fail_backoff_ms(3), 120 * 60 * 1000);
+        assert_eq!(SchedulerState::fail_backoff_ms(99), 6 * 3600 * 1000);
+
+        let mut s = SchedulerState::new(0);
+        s.last_scan_mono_ms = 5_000;
+        s.last_sweep_mono_ms = 5_000;
+        s.last_purge_mono_ms = u64::MAX;
+        let c = cfg(); // pressure 1800s, rescan 3600s
+        let mut i = input(5_000 + 1_800_000 + 1);
+        i.trigger = Trigger::EmergencyReclaim;
+
+        // first failure at t0 → floor t0+30m gates even though the
+        // emission gap (30m+1ms) already exceeds the plain cadence.
+        s.scan_finished(false, i.now_mono_ms);
+        assert_eq!(s.scan_fail_streak, 1);
+        let acts = s.plan_tick(&c, &i);
+        assert!(!acts.iter().any(|a| matches!(a, TickAction::Scan(_))));
+        // manual bypasses the backoff gap
+        assert!(s.request_manual_scan(4));
+        let acts = s.plan_tick(&c, &i);
+        assert!(acts.contains(&TickAction::Scan(ScanKind::Manual)));
+        // second failure (manual never stamps last_scan=5_000) →
+        // floor now+60m; past the floor the 60m gap also applies.
+        let t1 = i.now_mono_ms + 30 * 60 * 1000;
+        s.scan_finished(false, t1);
+        assert_eq!(s.scan_fail_streak, 2);
+        i.now_mono_ms = t1 + 30 * 60 * 1000; // past old floor, inside new
+        let acts = s.plan_tick(&c, &i);
+        assert!(!acts.iter().any(|a| matches!(a, TickAction::Scan(_))));
+        i.now_mono_ms = t1 + 60 * 60 * 1000; // floor reached, gap from
+                                             // last emission (5_000) long exceeded → pressure scan re-arms
+        let acts = s.plan_tick(&c, &i);
+        assert!(acts.contains(&TickAction::Scan(ScanKind::Pressure(
+            Trigger::EmergencyReclaim
+        ))));
+        // success resets the streak
+        s.scan_finished(true, i.now_mono_ms);
+        assert_eq!(s.scan_fail_streak, 0);
+        assert_eq!(s.scan_backoff_until_mono_ms, 0);
+    }
+
+    #[test]
+    fn backoff_gap_extends_periodic_cadence_after_failures() {
+        // Emission-stamped path: after N failures the required gap is
+        // max(rescan_interval, backoff) — a 1h rescan with a 2-failure
+        // streak waits the full 60m backoff… covered above for
+        // pressure; here the floor alone (manual-fail path) with
+        // streak 1 = 30m, shorter than rescan 1h, so periodic still
+        // waits for rescan — backoff must never SPEED UP cadence.
+        let mut s = SchedulerState::new(0);
+        s.last_scan_mono_ms = 10_000;
+        s.last_sweep_mono_ms = 10_000;
+        s.last_purge_mono_ms = u64::MAX;
+        let c = cfg();
+        s.scan_finished(false, 10_000); // floor = 10_000+30m
+        let acts = s.plan_tick(&c, &input(10_000 + 3_599_999));
+        assert!(!acts.iter().any(|a| matches!(a, TickAction::Scan(_))));
+        let acts = s.plan_tick(&c, &input(10_000 + 3_600_000));
         assert!(acts.contains(&TickAction::Scan(ScanKind::Periodic)));
     }
 

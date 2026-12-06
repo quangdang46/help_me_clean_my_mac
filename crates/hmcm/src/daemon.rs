@@ -1305,6 +1305,9 @@ impl Daemon {
             scan_paused,
             exec_paused,
             mode,
+            // Bead kyrd: dead store (ENOSPC persist) suppresses scan
+            // emission — a scan cycle writes ~2 records/entry into it.
+            store_unhealthy: matches!(self.store.health(), hmcm_store::LedgerHealth::Failed),
         };
 
         let actions = {
@@ -1750,7 +1753,8 @@ impl Daemon {
         let ok = matches!(result, Ok(Ok(_)));
         {
             let mut s = self.shared.lock().unwrap();
-            s.scheduler.scan_finished(ok);
+            // Bead kyrd: failures arm the exponential emission backoff.
+            s.scheduler.scan_finished(ok, self.clock.mono_ms());
         }
         match result {
             Ok(Ok(_)) => {}
