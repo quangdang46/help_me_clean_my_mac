@@ -246,6 +246,24 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
     } else {
         LEDGER_TAIL_CHUNK
     };
+    // For kinds-filtered scans, search the chunk buffer for kind tokens
+    // and only parse the matching lines. This avoids per-line work over
+    // 2GB+ of non-matching records (the common advise case: n=20 recent
+    // notify/review_request records, or none at all).
+    let kind_needles: Vec<Vec<u8>> = kinds
+        .map(|ks| {
+            ks.iter()
+                .filter_map(|k| k.as_str())
+                .flat_map(|k| {
+                    [
+                        format!("kind\":\"{k}\"").into_bytes(),
+                        format!("kind\": \"{k}\"").into_bytes(),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     'outer: for seg in segs.iter().rev() {
         let Ok(mut f) = std::fs::File::open(seg) else {
             continue;
@@ -268,41 +286,92 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
                 break;
             }
             chunk.extend_from_slice(&carry);
-            // Lines newest-first. The first piece is the prefix of the line
-            // split across the chunk boundary (or, at the file start, the
-            // first line itself): when more data precedes this chunk it
-            // joins `carry` for the next iteration; at the file start it
-            // is processed as a complete line like the rest.
-            let mut pieces: Vec<&[u8]> = chunk.split(|b| *b == b'\n').collect();
-            let first = pieces.remove(0);
-            if start > 0 {
-                carry = first.to_vec();
+            // First piece is the line prefix split across the chunk boundary
+            // (or the first line itself at file start). When more data
+            // precedes this chunk, that prefix is carried to the next
+            // iteration and must not be processed now.
+            let first_nl = chunk.iter().position(|b| *b == b'\n');
+            let (processable_from, next_carry) = if start > 0 {
+                match first_nl {
+                    Some(p) => (p + 1, chunk[..p].to_vec()),
+                    None => {
+                        // Whole buffer is one incomplete line; keep carrying.
+                        carry = chunk;
+                        end = start;
+                        continue;
+                    }
+                }
             } else {
-                pieces.insert(0, first);
-            }
-            for line in pieces.into_iter().rev() {
-                if line.iter().all(|b| b.is_ascii_whitespace()) {
-                    continue;
-                }
-                if let Some(kinds) = kinds {
-                    if !line_may_match_kind(line, kinds) {
-                        continue;
+                (0usize, Vec::new())
+            };
+
+            if kinds.is_some() {
+                // Chunk-level: find token hits, then parse only those lines.
+                let mut hit_starts: Vec<usize> = Vec::new();
+                for needle in &kind_needles {
+                    let mut i = processable_from;
+                    while i + needle.len() <= chunk.len() {
+                        match bytes_find(&chunk[i..], needle) {
+                            None => break,
+                            Some(off) => {
+                                let pos = i + off;
+                                // Expand to containing line start.
+                                let line_start = chunk[processable_from..pos]
+                                    .iter()
+                                    .rposition(|b| *b == b'\n')
+                                    .map(|p| processable_from + p + 1)
+                                    .unwrap_or(processable_from);
+                                hit_starts.push(line_start);
+                                i = pos + 1;
+                            }
+                        }
                     }
                 }
-                let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                    continue;
-                };
-                if let Some(kinds) = kinds {
-                    let k = v.get("kind").and_then(Value::as_str).unwrap_or("");
-                    if !kinds.iter().any(|x| x.as_str() == Some(k)) {
+                hit_starts.sort_unstable();
+                hit_starts.dedup();
+                for &line_start in hit_starts.iter().rev() {
+                    let line_end_rel = chunk[line_start..]
+                        .iter()
+                        .position(|b| *b == b'\n')
+                        .map(|p| line_start + p)
+                        .unwrap_or(chunk.len());
+                    let line = &chunk[line_start..line_end_rel];
+                    if line.iter().all(|b| b.is_ascii_whitespace()) {
                         continue;
                     }
+                    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                        continue;
+                    };
+                    if let Some(kinds) = kinds {
+                        let k = v.get("kind").and_then(Value::as_str).unwrap_or("");
+                        if !kinds.iter().any(|x| x.as_str() == Some(k)) {
+                            continue;
+                        }
+                    }
+                    out.push(v);
+                    if out.len() >= n {
+                        break 'outer;
+                    }
                 }
-                out.push(v);
-                if out.len() >= n {
-                    break 'outer;
+            } else {
+                // No filter: preserve original line-by-line newest-first scan.
+                let pieces: Vec<&[u8]> = chunk[processable_from..].split(|b| *b == b'\n').collect();
+                // split() yields a trailing empty piece when buffer ends with \n;
+                // keep it — the whitespace check will skip it.
+                for line in pieces.into_iter().rev() {
+                    if line.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                        continue;
+                    };
+                    out.push(v);
+                    if out.len() >= n {
+                        break 'outer;
+                    }
                 }
             }
+            carry = next_carry;
             end = start;
         }
     }
