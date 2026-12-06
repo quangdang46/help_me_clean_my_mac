@@ -124,6 +124,31 @@ use hmcm::scheduler::{
 /// (live stall on 58617, bead ilj).
 const LEDGER_MAINTENANCE_COOLDOWN_MS: u64 = 60 * 60 * 1000;
 
+/// Size-cap archive cooldown (bead ww25) — archive is gzip-move of
+/// closed segments on the store worker's bulk class, much cheaper
+/// than VACUUM, and it is the only path that frees disk when the
+/// ledger blows past the cap during continuous pressure scans.
+const LEDGER_CAP_COOLDOWN_MS: u64 = 5 * 60 * 1000;
+
+/// Admission for the two ledger-maintenance tracks (bead ww25):
+/// VACUUM/age-archive (`due`) keeps the `!busy` gate + 1h cooldown —
+/// never steal the I/O budget from a running scan. The size-cap
+/// archive (`cap_due`) is NOT busy-gated (only its own 5m cooldown):
+/// pressure scans run near-continuously while the disk is red, so
+/// busy-gating the cap starved the only disk-rescue path (live-lock
+/// at 0.3% free, 29GB ledger). Returns `(due, cap_due)`.
+fn ledger_maintenance_due(
+    now_mono: u64,
+    scan_busy: bool,
+    last_maintenance_mono: u64,
+    last_cap_mono: u64,
+) -> (bool, bool) {
+    let due = !scan_busy
+        && now_mono.saturating_sub(last_maintenance_mono) >= LEDGER_MAINTENANCE_COOLDOWN_MS;
+    let cap_due = now_mono.saturating_sub(last_cap_mono) >= LEDGER_CAP_COOLDOWN_MS;
+    (due, cap_due)
+}
+
 /// Active-ledger size cap (bead vmtk): maintenance archives the oldest
 /// closed segments (gzip → `ledger.archive/`, never deleted, still
 /// readable via `for_each_range`) until active bytes fit. Age-based
@@ -320,6 +345,10 @@ pub struct DaemonShared {
     /// persistently-over-threshold ledger can't refire VACUUM every
     /// monitor tick (58617 stall: >400MB active dir → VACUUM loop).
     pub last_ledger_maintenance_mono: u64,
+    /// Mono-ms of last size-cap archive run (bead ww25) — separate,
+    /// shorter cooldown: cap archival is the disk-rescue path and
+    /// must run even while a scan is in flight.
+    pub last_ledger_cap_mono: u64,
     /// Mono-ms of last periodic WAL checkpoint attempt (fyo) — bounds
     /// the un-checkpointed tail so a crash can't leave a multi-GB WAL
     /// for the next boot's store_open replay.
@@ -992,6 +1021,7 @@ impl Daemon {
             tcc_folders_denied,
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
+            last_ledger_cap_mono: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -1536,21 +1566,28 @@ impl Daemon {
                     // blocks the single store worker on VACUUM — refiring
                     // every tick starves the scheduler (ilj). Run at most
                     // once per LEDGER_MAINTENANCE_COOLDOWN_MS.
-                    let (degrade, due) = {
+                    let (degrade, due, cap_due) = {
                         let mut s = self.shared.lock().unwrap();
                         let degrade =
                             matches!(a, monitor::MonitorAction::DegradeTelemetryRetention);
-                        // Never VACUUM while a scan owns the I/O budget —
-                        // the sweep/scan is the workload being protected.
                         let busy = s.scheduler.scan_in_flight;
-                        let due = !busy
-                            && now_mono.saturating_sub(s.last_ledger_maintenance_mono)
-                                >= LEDGER_MAINTENANCE_COOLDOWN_MS;
+                        let (due, cap_due) = ledger_maintenance_due(
+                            now_mono,
+                            busy,
+                            s.last_ledger_maintenance_mono,
+                            s.last_ledger_cap_mono,
+                        );
                         if due {
                             s.last_ledger_maintenance_mono = now_mono;
                         }
-                        (degrade, due)
+                        if cap_due {
+                            s.last_ledger_cap_mono = now_mono;
+                        }
+                        (degrade, due, cap_due)
                     };
+                    if cap_due {
+                        self.run_ledger_cap_archive();
+                    }
                     if due {
                         self.run_ledger_maintenance(degrade);
                     }
@@ -1684,18 +1721,17 @@ impl Daemon {
         };
         let db = self.store.db_gc();
         let arc = self.store.ledger_archive(before_ms);
-        // Bead vmtk: size cap bounds active plaintext even when every
-        // segment is younger than the age cutoff. No-op under cap.
-        let arc_cap = self.store.ledger_archive_to_cap(LEDGER_ACTIVE_CAP_BYTES);
-        let errors: Vec<String> = [
-            db.as_ref().err(),
-            arc.as_ref().err(),
-            arc_cap.as_ref().err(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|e| e.to_string())
-        .collect();
+        // Bead ww25: the size-cap archive is NOT run here — VACUUM is
+        // gated on !scan_in_flight, and pressure scans run near-
+        // continuously while the disk is red, so the cap (the actual
+        // disk-rescue path) must run on its own track:
+        // `run_ledger_cap_archive`, called from monitor_tick without
+        // the busy gate.
+        let errors: Vec<String> = [db.as_ref().err(), arc.as_ref().err()]
+            .into_iter()
+            .flatten()
+            .map(|e| e.to_string())
+            .collect();
         let payload = json!({
             "degrade_retention": degrade_retention,
             "retention_ms": before_ms.abs_diff(now_ms),
@@ -1705,11 +1741,6 @@ impl Daemon {
                 "bytes_reclaimed": r.bytes_reclaimed,
             })),
             "ledger_archive": arc.as_ref().ok().map(|r| json!({
-                "segments_scanned": r.segments_scanned,
-                "segments_archived": r.segments_archived,
-                "bytes_freed": r.bytes_freed,
-            })),
-            "ledger_archive_cap": arc_cap.as_ref().ok().map(|r| json!({
                 "segments_scanned": r.segments_scanned,
                 "segments_archived": r.segments_archived,
                 "bytes_freed": r.bytes_freed,
@@ -1725,6 +1756,37 @@ impl Daemon {
                 "hmcm self-monitor",
                 "telemetry retention degraded to 7d; ledger maintenance ran",
             );
+        }
+    }
+
+    /// Bead ww25: size-cap archive on its own track — runs even while
+    /// a scan is in flight (gzip-move of closed segments only; the
+    /// open segment and the scan's own appends are untouched because
+    /// the store worker serializes them). No-op under the cap.
+    fn run_ledger_cap_archive(&self) {
+        match self.store.ledger_archive_to_cap(LEDGER_ACTIVE_CAP_BYTES) {
+            Ok(r) if r.segments_archived > 0 => {
+                tracing::info!(
+                    segments_archived = r.segments_archived,
+                    bytes_freed = r.bytes_freed,
+                    "ledger cap archive: active ledger bounded to cap"
+                );
+                let _ = self.store.ledger_append(
+                    "db_gc",
+                    json!({
+                        "kind": "ledger_archive_cap",
+                        "segments_scanned": r.segments_scanned,
+                        "segments_archived": r.segments_archived,
+                        "bytes_freed": r.bytes_freed,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    false,
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("ledger cap archive failed: {e}"),
         }
     }
 
@@ -5686,6 +5748,23 @@ mod tests {
     }
 
     #[test]
+    fn ledger_cap_archive_is_not_busy_gated_but_vacuum_is() {
+        // Bead ww25 live-lock regression: with a scan in flight the
+        // VACUUM track stays gated, but the size-cap archive (disk
+        // rescue) must still be due once its cooldown elapses.
+        let (due, cap_due) = ledger_maintenance_due(10_000_000, true, 0, 0);
+        assert!(!due, "VACUUM waits for the scan to finish");
+        assert!(cap_due, "cap archive runs even while scan is busy");
+        // Cooldowns still honored on both tracks.
+        let (due2, cap2) = ledger_maintenance_due(10_000_000, false, 10_000_000, 10_000_000);
+        assert!(!due2 && !cap2, "both tracks respect their cooldowns");
+        // After cooldowns, idle daemon runs both.
+        let t = 10_000_000 + LEDGER_MAINTENANCE_COOLDOWN_MS;
+        let (due3, cap3) = ledger_maintenance_due(t, false, 10_000_000, 10_000_000);
+        assert!(due3 && cap3);
+    }
+
+    #[test]
     fn review_queue_stop_wakes_a_blocked_worker() {
         let q = Arc::new(ReviewQueue::new(1));
         let w = q.clone();
@@ -5730,6 +5809,7 @@ mod tests {
             tcc_folders_denied: Vec::new(),
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
+            last_ledger_cap_mono: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -6154,6 +6234,7 @@ mod tests {
             tcc_folders_denied: Vec::new(),
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
+            last_ledger_cap_mono: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
