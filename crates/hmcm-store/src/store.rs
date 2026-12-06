@@ -172,10 +172,14 @@ pub enum StoreCmd {
         reply: Sender<Result<crate::ledger::GcReport, HmcmError>>,
     },
     /// Archive oldest closed ledger segments until total active bytes
-    /// is at most `cap_bytes` — size cap for spec §22.1 retention when
-    /// age-based archival alone frees nothing (bead vmtk).
+    /// is at most `cap_bytes`, bounded to `max_segments` in this one
+    /// worker command — size cap for spec §22.1 retention when
+    /// age-based archival alone frees nothing (bead vmtk). Bounded so
+    /// a multi-GB backlog drains in batches that let normal store
+    /// commands interleave instead of timing out behind one archive.
     LedgerArchiveToCap {
         cap_bytes: u64,
+        max_segments: usize,
         reply: Sender<Result<crate::ledger::GcReport, HmcmError>>,
     },
     /// Ledger dir stats (active vs archived bytes) — status/soak reports.
@@ -562,11 +566,15 @@ impl Store {
                                 let r = ledger.archive_older_than(before_ms);
                                 let _ = reply.send(r);
                             }
-                            StoreCmd::LedgerArchiveToCap { cap_bytes, reply } => {
+                            StoreCmd::LedgerArchiveToCap {
+                                cap_bytes,
+                                max_segments,
+                                reply,
+                            } => {
                                 // Flush pending telemetry so buffered
                                 // bytes count toward active totals.
                                 let _ = ledger.flush_pending_telemetry();
-                                let r = ledger.archive_to_size_cap(cap_bytes);
+                                let r = ledger.archive_to_size_cap_limited(cap_bytes, max_segments);
                                 let _ = reply.send(r);
                             }
                             StoreCmd::LedgerStats { reply } => {
@@ -1084,16 +1092,22 @@ impl Store {
     }
 
     /// Archive oldest closed ledger segments until total active bytes
-    /// is at most `cap_bytes` — size-capped retention (bead vmtk).
+    /// is at most `cap_bytes`, at most `max_segments` of them in this
+    /// call — size-capped retention (bead vmtk). Callers draining a
+    /// large backlog loop over this bounded step so each store-worker
+    /// command stays well inside the reply budget and normal commands
+    /// interleave between batches.
     pub fn ledger_archive_to_cap(
         &self,
         cap_bytes: u64,
+        max_segments: usize,
     ) -> Result<crate::ledger::GcReport, HmcmError> {
         let (tx, rx) = channel();
         let t = Instant::now();
         self.tx
             .send(StoreCmd::LedgerArchiveToCap {
                 cap_bytes,
+                max_segments,
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;

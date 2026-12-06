@@ -1765,30 +1765,64 @@ impl Daemon {
     /// a scan is in flight (gzip-move of closed segments only; the
     /// open segment and the scan's own appends are untouched because
     /// the store worker serializes them). No-op under the cap.
+    ///
+    /// A live backlog can be hundreds of segments: drain it in
+    /// bounded store batches (4 segments per worker command) so no
+    /// single command outlives the store reply budget or starves
+    /// scan persistence queued behind the same worker. The loop stops
+    /// as soon as a batch archives nothing (under cap, or only the
+    /// open segment remains) or a batch fails.
     fn run_ledger_cap_archive(&self) {
-        match self.store.ledger_archive_to_cap(LEDGER_ACTIVE_CAP_BYTES) {
-            Ok(r) if r.segments_archived > 0 => {
-                tracing::info!(
-                    segments_archived = r.segments_archived,
-                    bytes_freed = r.bytes_freed,
-                    "ledger cap archive: active ledger bounded to cap"
-                );
-                let _ = self.store.ledger_append(
-                    "db_gc",
-                    json!({
-                        "kind": "ledger_archive_cap",
-                        "segments_scanned": r.segments_scanned,
-                        "segments_archived": r.segments_archived,
-                        "bytes_freed": r.bytes_freed,
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                    false,
-                );
+        // 4 × ~64MiB gzip per batch stays comfortably inside the
+        // store reply budget on a contended disk; the loop bound is
+        // a fail-safe, not the expected path (399 segments ≈ 100
+        // batches live).
+        const CAP_BATCH_SEGMENTS: usize = 4;
+        const CAP_MAX_BATCHES: usize = 200;
+        let mut total_archived: u32 = 0;
+        let mut total_freed: u64 = 0;
+        let mut last_scanned: u32 = 0;
+        for _ in 0..CAP_MAX_BATCHES {
+            match self
+                .store
+                .ledger_archive_to_cap(LEDGER_ACTIVE_CAP_BYTES, CAP_BATCH_SEGMENTS)
+            {
+                Ok(r) => {
+                    last_scanned = r.segments_scanned;
+                    total_archived += r.segments_archived;
+                    total_freed += r.bytes_freed;
+                    if r.segments_archived == 0 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "ledger cap archive failed after {total_archived} segments: {e}"
+                    );
+                    return;
+                }
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!("ledger cap archive failed: {e}"),
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if total_archived > 0 {
+            tracing::info!(
+                segments_archived = total_archived,
+                bytes_freed = total_freed,
+                "ledger cap archive: active ledger bounded to cap"
+            );
+            let _ = self.store.ledger_append(
+                "db_gc",
+                json!({
+                    "kind": "ledger_archive_cap",
+                    "segments_scanned": last_scanned,
+                    "segments_archived": total_archived,
+                    "bytes_freed": total_freed,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                false,
+            );
         }
     }
 

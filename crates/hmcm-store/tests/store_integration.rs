@@ -856,7 +856,7 @@ fn store_ledger_archive_to_cap_roundtrip() {
 
     // Cap 0 with only the open segment present: archives nothing,
     // never touches the open segment.
-    let rep = store.ledger_archive_to_cap(0).unwrap();
+    let rep = store.ledger_archive_to_cap(0, 4).unwrap();
     assert_eq!(rep.segments_archived, 0, "open segment never archives");
     let st = store.ledger_stats().unwrap();
     assert!(st.active_bytes > 0);

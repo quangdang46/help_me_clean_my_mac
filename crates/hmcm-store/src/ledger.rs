@@ -547,6 +547,22 @@ impl Ledger {
     /// so if it alone exceeds the cap the report honestly shows only
     /// the closed bytes freed (remaining active total still over cap).
     pub fn archive_to_size_cap(&self, cap_bytes: u64) -> Result<GcReport, HmcmError> {
+        self.archive_to_size_cap_limited(cap_bytes, usize::MAX)
+    }
+
+    /// Bounded variant of [`Self::archive_to_size_cap`]: archive at
+    /// most `max_segments` closed segments in this call. The store
+    /// worker is the single writer thread, so a live multi-GB backlog
+    /// must be drained in bounded batches — one unbounded archive
+    /// command can occupy the worker past the caller's reply timeout
+    /// while scan persistence queues behind it. Re-calling resumes
+    /// with the next oldest closed segment; the open segment is still
+    /// never touched.
+    pub fn archive_to_size_cap_limited(
+        &self,
+        cap_bytes: u64,
+        max_segments: usize,
+    ) -> Result<GcReport, HmcmError> {
         let archive_dir = self.dir.join("ledger.archive");
         let segs = segment_files(&self.dir)?;
         let mut report = GcReport {
@@ -559,9 +575,10 @@ impl Ledger {
             .map(|(_, p, _)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
             .sum();
         // segment_files is index-sorted (gz before jsonl at a shared
-        // index) — iterate oldest-first, stop as soon as under cap.
+        // index) — iterate oldest-first, stop as soon as under cap or
+        // this bounded batch has done its segment budget.
         for (idx, path, gz) in &segs {
-            if active_bytes <= cap_bytes {
+            if active_bytes <= cap_bytes || report.segments_archived >= max_segments as u32 {
                 break;
             }
             if *idx >= self.current_index {
@@ -1046,6 +1063,42 @@ mod streaming_tests {
             "open never archives"
         );
         assert!(!dir.path().join("ledger.archive").exists());
+    }
+
+    #[test]
+    fn archive_to_cap_limited_archives_at_most_budget_then_resumes() {
+        // Store-worker batches must stay bounded: one call archives at
+        // most `max_segments`, the next call resumes with the next
+        // oldest closed segment (live ww25 timeout fix).
+        let dir = tempfile::tempdir().unwrap();
+        ledger_with_one_record_per_segment(dir.path(), 5); // 0004 open
+        let sizes: Vec<u64> = (0..5).map(|idx| seg_len(dir.path(), idx)).collect();
+        let cap = sizes[4]; // only the open segment may remain active
+
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let first = ledger.archive_to_size_cap_limited(cap, 2).unwrap();
+        assert_eq!(first.segments_archived, 2, "batch budget honored");
+        assert_eq!(first.bytes_freed, sizes[0] + sizes[1]);
+        assert!(
+            dir.path().join("ledger.0002.jsonl").exists(),
+            "third-oldest waits for the next batch"
+        );
+
+        let second = ledger.archive_to_size_cap_limited(cap, 2).unwrap();
+        assert_eq!(second.segments_archived, 2, "resume archives the rest");
+        assert_eq!(
+            ledger.stats().unwrap().active_bytes,
+            sizes[4],
+            "only the open segment remains"
+        );
+        assert_eq!(
+            ledger
+                .archive_to_size_cap_limited(cap, 2)
+                .unwrap()
+                .segments_archived,
+            0,
+            "under cap is a no-op"
+        );
     }
 
     #[test]
