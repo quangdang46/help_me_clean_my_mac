@@ -3,6 +3,12 @@
 
 use hmcm_core::error::HmcmError;
 use rusqlite::Connection;
+
+/// Map a storage-engine error into the core error at this boundary,
+/// preserving its message (hmcm-core stays storage-agnostic).
+fn sqlite_err(e: rusqlite::Error) -> HmcmError {
+    HmcmError::Storage(e.to_string())
+}
 use std::path::Path;
 
 pub struct Db {
@@ -29,19 +35,28 @@ impl Db {
         if let Some(parent) = path.parent() {
             crate::journal::ensure_private_dir(parent)?;
         }
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
-        conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
-        conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "fullfsync", "ON")?;
+        let conn = Connection::open(path).map_err(sqlite_err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(sqlite_err)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(sqlite_err)?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(sqlite_err)?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(sqlite_err)?;
+        conn.pragma_update(None, "wal_autocheckpoint", 1000)
+            .map_err(sqlite_err)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(sqlite_err)?;
+        conn.pragma_update(None, "fullfsync", "ON")
+            .map_err(sqlite_err)?;
 
         // quick_check — index is rebuildable; failure ⇒ drop+recreate
         let mut rebuilt = false;
         if quick_check {
-            let qc: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            let qc: String = conn
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .map_err(sqlite_err)?;
             if qc != "ok" {
                 // drop all user tables; JSONL remains authority
                 for t in [
@@ -65,7 +80,8 @@ impl Db {
                 rebuilt = true;
             }
         }
-        conn.execute_batch(include_str!("schema.sql"))?;
+        conn.execute_batch(include_str!("schema.sql"))
+            .map_err(sqlite_err)?;
         Self::migrate_review_columns(&conn)?;
         Ok((Db { conn }, rebuilt))
     }
@@ -94,7 +110,7 @@ impl Db {
             if let Err(e) = conn.execute(&sql, []) {
                 let msg = e.to_string();
                 if !(msg.contains("duplicate column") || msg.contains("already exists")) {
-                    return Err(HmcmError::Sqlite(e));
+                    return Err(HmcmError::Storage(e.to_string()));
                 }
             }
         }

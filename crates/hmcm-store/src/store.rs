@@ -14,6 +14,12 @@ use std::time::{Duration, Instant};
 
 use rusqlite::OptionalExtension;
 
+/// Map a storage-engine error into the core error at this boundary,
+/// preserving its message (hmcm-core stays storage-agnostic).
+fn sqlite_err(e: rusqlite::Error) -> HmcmError {
+    HmcmError::Storage(e.to_string())
+}
+
 use crate::db::Db;
 use crate::journal::{Journal, JournalSeq};
 use crate::ledger::{Ledger, LedgerHealth};
@@ -437,7 +443,7 @@ impl Store {
                                     r = scan_persist_ledger(&mut ledger, &*clock_w, &ledger_cmd);
                                 }
                                 if r.is_ok() && !decisions.is_empty() {
-                                    r = db.conn_mut().execute_batch("COMMIT").map_err(Into::into);
+                                    r = db.conn_mut().execute_batch("COMMIT").map_err(sqlite_err);
                                 } else if r.is_err() {
                                     let _ = db.conn_mut().execute_batch("ROLLBACK");
                                 }
@@ -1166,9 +1172,9 @@ impl Drop for Store {
 }
 
 fn upsert_decision(conn: &mut rusqlite::Connection, r: &DecisionRow) -> Result<(), HmcmError> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction().map_err(sqlite_err)?;
     insert_decision(&tx, r)?;
-    tx.commit()?;
+    tx.commit().map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -1188,14 +1194,15 @@ fn insert_decision(conn: &rusqlite::Connection, r: &DecisionRow) -> Result<(), H
             r.mode,
             serde_json::to_string(&r.reason_codes)?,
         ],
-    )?;
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
 /// Stage all rows in input order in one txn. The caller commits only
 /// after the matching ledger records are durable; an error rolls back.
 fn stage_decisions(conn: &mut rusqlite::Connection, rows: &[DecisionRow]) -> Result<(), HmcmError> {
-    conn.execute_batch("BEGIN")?;
+    conn.execute_batch("BEGIN").map_err(sqlite_err)?;
     for r in rows {
         insert_decision(conn, r)?;
     }
@@ -1320,7 +1327,8 @@ fn sweep_delete(conn: &mut rusqlite::Connection, root: &std::path::Path) -> Resu
     conn.execute(
         "DELETE FROM sweep_index WHERE root=?1",
         [root.to_string_lossy().as_ref()],
-    )?;
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -1334,13 +1342,15 @@ fn sweep_insert_chunk(
     }
     let root_s = root.to_string_lossy().into_owned();
     for chunk in rows.chunks(SWEEP_INSERT_CHUNK) {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
         {
-            let mut st = tx.prepare(
-                "INSERT INTO sweep_index (root, dev, ino, file_id, path, kind,
+            let mut st = tx
+                .prepare(
+                    "INSERT INTO sweep_index (root, dev, ino, file_id, path, kind,
                                           size_bytes, mtime_ns, nlink, fs_flags)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            )?;
+                )
+                .map_err(sqlite_err)?;
             for r in chunk {
                 st.execute(rusqlite::params![
                     root_s.as_str(),
@@ -1353,10 +1363,11 @@ fn sweep_insert_chunk(
                     r.mtime_ns,
                     r.nlink as i64,
                     r.fs_flags as i64,
-                ])?;
+                ])
+                .map_err(sqlite_err)?;
             }
         }
-        tx.commit()?;
+        tx.commit().map_err(sqlite_err)?;
     }
     Ok(())
 }
@@ -1374,10 +1385,12 @@ fn sweep_snapshot(
     conn: &rusqlite::Connection,
     root: &std::path::Path,
 ) -> Result<Vec<SweepIndexRow>, HmcmError> {
-    let mut st = conn.prepare(
-        "SELECT root, dev, ino, file_id, path, kind, size_bytes, mtime_ns, nlink, fs_flags
+    let mut st = conn
+        .prepare(
+            "SELECT root, dev, ino, file_id, path, kind, size_bytes, mtime_ns, nlink, fs_flags
          FROM sweep_index WHERE root=?1",
-    )?;
+        )
+        .map_err(sqlite_err)?;
     let rows = st
         .query_map([root.to_string_lossy().as_ref()], |r| {
             Ok(SweepIndexRow {
@@ -1392,8 +1405,10 @@ fn sweep_snapshot(
                 nlink: r.get::<_, i64>(8)? as u32,
                 fs_flags: r.get::<_, i64>(9)? as u32,
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })
+        .map_err(sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
     Ok(rows)
 }
 
@@ -1402,7 +1417,8 @@ fn lease_upsert(conn: &mut rusqlite::Connection, r: &LeaseRecordRow) -> Result<(
         "INSERT INTO lease_records (lease_id, payload, expires_at) VALUES (?1,?2,?3)
          ON CONFLICT(lease_id) DO UPDATE SET payload=excluded.payload, expires_at=excluded.expires_at",
         rusqlite::params![r.lease_id, r.payload, { r.expires_at.as_millis() }],
-    )?;
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -1420,7 +1436,7 @@ fn lease_query(
             vec![],
         ),
     };
-    let mut st = conn.prepare(sql)?;
+    let mut st = conn.prepare(sql).map_err(sqlite_err)?;
     let rows = st
         .query_map(rusqlite::params_from_iter(params), |r| {
             Ok(LeaseRecordRow {
@@ -1428,8 +1444,10 @@ fn lease_query(
                 payload: r.get(1)?,
                 expires_at: hmcm_core::clock::Timestamp(r.get::<_, i64>(2)?),
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })
+        .map_err(sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
     Ok(rows)
 }
 
@@ -1468,7 +1486,8 @@ fn review_request_upsert(
             r.approved_at.map(|t| t.as_millis()),
             r.assurance,
         ],
-    )?;
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -1512,7 +1531,8 @@ fn review_request_get(
             [id],
             review_request_row,
         )
-        .optional()?;
+        .optional()
+        .map_err(sqlite_err)?;
     Ok(row)
 }
 
@@ -1520,13 +1540,17 @@ fn review_requests_expiring(
     conn: &rusqlite::Connection,
     before_ms: i64,
 ) -> Result<Vec<ReviewRequestRow>, HmcmError> {
-    let mut st = conn.prepare(&format!(
-        "SELECT {REVIEW_REQUEST_COLS} FROM review_requests
+    let mut st = conn
+        .prepare(&format!(
+            "SELECT {REVIEW_REQUEST_COLS} FROM review_requests
          WHERE expires_at <= ?1 ORDER BY expires_at"
-    ))?;
+        ))
+        .map_err(sqlite_err)?;
     let rows = st
-        .query_map([before_ms], review_request_row)?
-        .collect::<Result<Vec<_>, _>>()?;
+        .query_map([before_ms], review_request_row)
+        .map_err(sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
     Ok(rows)
 }
 
@@ -1535,11 +1559,13 @@ fn review_requests_count_since(
     since_ms: i64,
     until_ms: i64,
 ) -> Result<u64, HmcmError> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM review_requests WHERE ts >= ?1 AND ts < ?2",
-        rusqlite::params![since_ms, until_ms],
-        |r| r.get(0),
-    )?;
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM review_requests WHERE ts >= ?1 AND ts < ?2",
+            rusqlite::params![since_ms, until_ms],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
     Ok(n.max(0) as u64)
 }
 
@@ -1569,7 +1595,8 @@ fn review_verdict_upsert(
             { r.ts.as_millis() },
             r.binding,
         ],
-    )?;
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -1577,11 +1604,13 @@ fn review_verdicts_for_request(
     conn: &rusqlite::Connection,
     request_id: &str,
 ) -> Result<Vec<ReviewVerdictRow>, HmcmError> {
-    let mut st = conn.prepare(
-        "SELECT request_id, reviewer, session_id, model_label, decision,
+    let mut st = conn
+        .prepare(
+            "SELECT request_id, reviewer, session_id, model_label, decision,
                 confidence, reasons, missing_evidence, latency_ms, ts, binding
          FROM review_verdicts WHERE request_id=?1 ORDER BY ts",
-    )?;
+        )
+        .map_err(sqlite_err)?;
     let rows = st
         .query_map([request_id], |r| {
             Ok(ReviewVerdictRow {
@@ -1597,8 +1626,10 @@ fn review_verdicts_for_request(
                 ts: hmcm_core::clock::Timestamp(r.get(9)?),
                 binding: r.get(10)?,
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })
+        .map_err(sqlite_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_err)?;
     Ok(rows)
 }
 

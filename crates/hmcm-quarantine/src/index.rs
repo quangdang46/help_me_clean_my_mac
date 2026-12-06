@@ -19,6 +19,12 @@ use hmcm_core::quarantine::{QState, QuarantineEntry};
 use hmcm_store::db::Db;
 use rusqlite::params;
 
+/// Map a storage-engine error into the core error at this boundary,
+/// preserving its message (hmcm-core stays storage-agnostic).
+fn sqlite_err(e: rusqlite::Error) -> HmcmError {
+    HmcmError::Storage(e.to_string())
+}
+
 /// Ensure the v2 columns exist (idempotent — index is rebuildable).
 pub fn ensure_v2_columns(conn: &mut rusqlite::Connection) -> Result<(), HmcmError> {
     for (col, ty) in [
@@ -33,7 +39,7 @@ pub fn ensure_v2_columns(conn: &mut rusqlite::Connection) -> Result<(), HmcmErro
         if let Err(e) = conn.execute(&sql, []) {
             let msg = e.to_string();
             if !(msg.contains("duplicate column") || msg.contains("already exists")) {
-                return Err(HmcmError::Sqlite(e));
+                return Err(HmcmError::Storage(e.to_string()));
             }
         }
     }
@@ -110,7 +116,8 @@ pub fn upsert_entry(conn: &mut rusqlite::Connection, e: &QuarantineEntry) -> Res
             volume_id,
             ej,
         ],
-    )?;
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -120,11 +127,13 @@ pub fn get_entry(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<Option<QuarantineEntry>, HmcmError> {
-    let mut stmt = conn.prepare("SELECT entry_json FROM quarantine_entries WHERE id = ?1")?;
-    let mut rows = stmt.query(params![id])?;
-    match rows.next()? {
+    let mut stmt = conn
+        .prepare("SELECT entry_json FROM quarantine_entries WHERE id = ?1")
+        .map_err(sqlite_err)?;
+    let mut rows = stmt.query(params![id]).map_err(sqlite_err)?;
+    match rows.next().map_err(sqlite_err)? {
         Some(r) => {
-            let j: String = r.get(0)?;
+            let j: String = r.get(0).map_err(sqlite_err)?;
             Ok(Some(serde_json::from_str(&j)?))
         }
         None => Ok(None),
@@ -133,10 +142,12 @@ pub fn get_entry(
 
 /// Current indexed state string for an entry (e.g. "quarantined").
 pub fn get_state(conn: &rusqlite::Connection, id: &str) -> Result<Option<String>, HmcmError> {
-    let mut stmt = conn.prepare("SELECT state FROM quarantine_entries WHERE id = ?1")?;
-    let mut rows = stmt.query(params![id])?;
-    match rows.next()? {
-        Some(r) => Ok(Some(r.get(0)?)),
+    let mut stmt = conn
+        .prepare("SELECT state FROM quarantine_entries WHERE id = ?1")
+        .map_err(sqlite_err)?;
+    let mut rows = stmt.query(params![id]).map_err(sqlite_err)?;
+    match rows.next().map_err(sqlite_err)? {
+        Some(r) => Ok(Some(r.get(0).map_err(sqlite_err)?)),
         None => Ok(None),
     }
 }
@@ -166,7 +177,8 @@ pub fn set_state(
     conn.execute(
         "UPDATE quarantine_entries SET state = ?1 WHERE id = ?2",
         params![state.as_str(), id],
-    )?;
+    )
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -183,11 +195,13 @@ pub fn volume_bytes(
         "SELECT COALESCE(SUM(bytes),0) FROM quarantine_entries
          WHERE volume_key = ?1 AND state IN ({placeholders})"
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
     let mut v: Vec<&str> = Vec::with_capacity(states.len() + 1);
     v.push(volume_key_json);
     v.extend_from_slice(states);
-    let total: i64 = stmt.query_row(rusqlite::params_from_iter(v), |r| r.get(0))?;
+    let total: i64 = stmt
+        .query_row(rusqlite::params_from_iter(v), |r| r.get(0))
+        .map_err(sqlite_err)?;
     Ok(total.max(0) as u64)
 }
 
@@ -196,11 +210,13 @@ pub fn volume_entry_count(
     conn: &rusqlite::Connection,
     volume_key_json: &str,
 ) -> Result<u64, HmcmError> {
-    let v: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM quarantine_entries
-         WHERE volume_key = ?1 AND state IN ('quarantined','move_in_progress','intent')",
-        params![volume_key_json],
-        |r| r.get(0),
-    )?;
+    let v: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM quarantine_entries
+             WHERE volume_key = ?1 AND state IN ('quarantined','move_in_progress','intent')",
+            params![volume_key_json],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
     Ok(v.max(0) as u64)
 }

@@ -13,8 +13,11 @@ pub enum HmcmError {
     #[error("yaml: {0}")]
     Yaml(#[from] serde_yaml::Error),
 
+    // Storage-engine errors, carried as text so hmcm-core stays
+    // storage-agnostic (mapping sites in hmcm-store/hmcm-quarantine
+    // preserve the underlying error message verbatim).
     #[error("sqlite: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Storage(String),
 
     #[error("utf8 path: {0}")]
     Utf8Path(String),
@@ -54,7 +57,7 @@ impl HmcmError {
             HmcmError::Io(_) => "HMCMM-5001",
             HmcmError::Json(_) => "HMCMM-5002",
             HmcmError::Yaml(_) => "HMCMM-5003",
-            HmcmError::Sqlite(_) => "HMCMM-5004",
+            HmcmError::Storage(_) => "HMCMM-5004",
             HmcmError::Utf8Path(_) => "HMCMM-4002",
             HmcmError::InvalidInput(_) => "HMCMM-4001",
             HmcmError::NotFound(_) => "HMCMM-4004",

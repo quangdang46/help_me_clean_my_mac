@@ -590,10 +590,7 @@ fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // Negative pid targets the whole process group we created.
-        let pid = child.id() as i32;
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
+        hmcm_macos::sys::kill_process_group(child.id() as i32);
     }
     let _ = child.kill();
 }

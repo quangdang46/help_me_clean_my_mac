@@ -43,6 +43,31 @@ pub fn kill_pid(pid: i32, sig: i32) -> i32 {
     unsafe { libc::kill(pid, sig) }
 }
 
+/// `kill(-pid, SIGKILL)` — signal the whole process group of `pid`.
+/// Used for reviewer-CLI children spawned with `process_group(0)`.
+/// Return value ignored, matching the previous call site.
+pub fn kill_process_group(pid: i32) {
+    // SAFETY: thin syscall wrapper; pid is a plain integer.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+}
+
+/// Return freed libmalloc pages to the OS (macOS
+/// `malloc_zone_pressure_relief` on the default zone; no-op elsewhere).
+/// Called periodically by the scanner while consuming the entry
+/// forest so resident memory tracks live allocations.
+pub fn malloc_pressure_relief() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // Not exposed by the libc crate; exported by libsystem_malloc.
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::malloc_zone_t, goal: usize) -> usize;
+        }
+        malloc_zone_pressure_relief(libc::malloc_default_zone(), 0);
+    }
+}
+
 /// Effective uid of the current process (`geteuid(2)`).
 pub fn euid() -> u32 {
     // SAFETY: geteuid has no preconditions.

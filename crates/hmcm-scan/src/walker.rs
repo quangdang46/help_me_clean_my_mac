@@ -741,22 +741,12 @@ pub fn scan_root_streaming(
     })
 }
 
-/// Return freed libmalloc pages to the OS (macOS `malloc_zone_pressure_
-/// relief`; no-op elsewhere). Called periodically while consuming the
-/// entry forest so resident memory tracks live allocations.
+/// Return freed libmalloc pages to the OS (delegates to the hmcm-macos
+/// safe wrapper; no-op off macOS). Called periodically while consuming
+/// the entry forest so resident memory tracks live allocations.
 #[inline]
 fn trim_malloc_pressure() {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        // Not exposed by the libc crate; exported by libsystem_malloc.
-        // Releases freed magazine/region pages back to the OS.
-        extern "C" {
-            fn malloc_zone_pressure_relief(zone: *mut libc::malloc_zone_t, goal: usize) -> usize;
-        }
-        malloc_zone_pressure_relief(libc::malloc_default_zone(), 0);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {}
+    hmcm_macos::sys::malloc_pressure_relief();
 }
 
 // ---------------------------------------------------------------------------
