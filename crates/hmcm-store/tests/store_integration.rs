@@ -847,6 +847,24 @@ fn ledger_archive_moves_only_old_closed_segments() {
 }
 
 #[test]
+fn store_ledger_archive_to_cap_roundtrip() {
+    let d = tmpdir();
+    let (store, _) = Store::open(d.path(), clock()).unwrap();
+    store
+        .ledger_append("candidate", payload(&[("p", json!("/x"))]), false)
+        .unwrap();
+
+    // Cap 0 with only the open segment present: archives nothing,
+    // never touches the open segment.
+    let rep = store.ledger_archive_to_cap(0).unwrap();
+    assert_eq!(rep.segments_archived, 0, "open segment never archives");
+    let st = store.ledger_stats().unwrap();
+    assert!(st.active_bytes > 0);
+    assert_eq!(st.archived_bytes, 0);
+    store.shutdown();
+}
+
+#[test]
 fn store_db_gc_and_ledger_stats_roundtrip() {
     let d = tmpdir();
     let (store, _) = Store::open(d.path(), clock()).unwrap();

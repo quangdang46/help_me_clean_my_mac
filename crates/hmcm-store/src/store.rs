@@ -171,6 +171,13 @@ pub enum StoreCmd {
         before_ms: i64,
         reply: Sender<Result<crate::ledger::GcReport, HmcmError>>,
     },
+    /// Archive oldest closed ledger segments until total active bytes
+    /// is at most `cap_bytes` — size cap for spec §22.1 retention when
+    /// age-based archival alone frees nothing (bead vmtk).
+    LedgerArchiveToCap {
+        cap_bytes: u64,
+        reply: Sender<Result<crate::ledger::GcReport, HmcmError>>,
+    },
     /// Ledger dir stats (active vs archived bytes) — status/soak reports.
     LedgerStats {
         reply: Sender<Result<crate::ledger::LedgerStats, HmcmError>>,
@@ -360,6 +367,7 @@ impl Store {
                                     // demote behind normal cmds the same
                                     // way bulk sweep chunks are.
                                     | StoreCmd::LedgerArchive { .. }
+                                    | StoreCmd::LedgerArchiveToCap { .. }
                             )
                         });
                     for cmd in normal.into_iter().chain(bulk.drain(..)) {
@@ -552,6 +560,13 @@ impl Store {
                                 // reflects the true tail before archiving.
                                 let _ = ledger.flush_pending_telemetry();
                                 let r = ledger.archive_older_than(before_ms);
+                                let _ = reply.send(r);
+                            }
+                            StoreCmd::LedgerArchiveToCap { cap_bytes, reply } => {
+                                // Flush pending telemetry so buffered
+                                // bytes count toward active totals.
+                                let _ = ledger.flush_pending_telemetry();
+                                let r = ledger.archive_to_size_cap(cap_bytes);
                                 let _ = reply.send(r);
                             }
                             StoreCmd::LedgerStats { reply } => {
@@ -1066,6 +1081,23 @@ impl Store {
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
         recv_store_reply(rx, "ledger_archive", t)
+    }
+
+    /// Archive oldest closed ledger segments until total active bytes
+    /// is at most `cap_bytes` — size-capped retention (bead vmtk).
+    pub fn ledger_archive_to_cap(
+        &self,
+        cap_bytes: u64,
+    ) -> Result<crate::ledger::GcReport, HmcmError> {
+        let (tx, rx) = channel();
+        let t = Instant::now();
+        self.tx
+            .send(StoreCmd::LedgerArchiveToCap {
+                cap_bytes,
+                reply: tx,
+            })
+            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
+        recv_store_reply(rx, "ledger_archive_to_cap", t)
     }
 
     /// Ledger dir stats — active vs archived bytes (soak/status reports).

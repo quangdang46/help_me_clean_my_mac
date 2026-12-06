@@ -124,6 +124,16 @@ use hmcm::scheduler::{
 /// (live stall on 58617, bead ilj).
 const LEDGER_MAINTENANCE_COOLDOWN_MS: u64 = 60 * 60 * 1000;
 
+/// Active-ledger size cap (bead vmtk): maintenance archives the oldest
+/// closed segments (gzip → `ledger.archive/`, never deleted, still
+/// readable via `for_each_range`) until active bytes fit. Age-based
+/// retention alone freed nothing when a few days of scan cycles
+/// produced 27GB — the disk filled before segments aged past 7d.
+/// 2GiB keeps a multi-cycle hot window readable without decompression
+/// while bounding plaintext growth; archived bytes remain on disk per
+/// spec §22.1 (a purge policy for archives is a separate bead).
+const LEDGER_ACTIVE_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// A gate-report worker is in-process. A `running` marker belongs to a live
 /// worker only while the owning daemon process is alive; an age ceiling would
 /// spawn duplicate workers on multi-GB ledgers and never let one finish.
@@ -1674,11 +1684,18 @@ impl Daemon {
         };
         let db = self.store.db_gc();
         let arc = self.store.ledger_archive(before_ms);
-        let errors: Vec<String> = [db.as_ref().err(), arc.as_ref().err()]
-            .into_iter()
-            .flatten()
-            .map(|e| e.to_string())
-            .collect();
+        // Bead vmtk: size cap bounds active plaintext even when every
+        // segment is younger than the age cutoff. No-op under cap.
+        let arc_cap = self.store.ledger_archive_to_cap(LEDGER_ACTIVE_CAP_BYTES);
+        let errors: Vec<String> = [
+            db.as_ref().err(),
+            arc.as_ref().err(),
+            arc_cap.as_ref().err(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|e| e.to_string())
+        .collect();
         let payload = json!({
             "degrade_retention": degrade_retention,
             "retention_ms": before_ms.abs_diff(now_ms),
@@ -1688,6 +1705,11 @@ impl Daemon {
                 "bytes_reclaimed": r.bytes_reclaimed,
             })),
             "ledger_archive": arc.as_ref().ok().map(|r| json!({
+                "segments_scanned": r.segments_scanned,
+                "segments_archived": r.segments_archived,
+                "bytes_freed": r.bytes_freed,
+            })),
+            "ledger_archive_cap": arc_cap.as_ref().ok().map(|r| json!({
                 "segments_scanned": r.segments_scanned,
                 "segments_archived": r.segments_archived,
                 "bytes_freed": r.bytes_freed,

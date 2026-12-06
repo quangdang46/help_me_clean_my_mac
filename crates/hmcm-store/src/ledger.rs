@@ -533,18 +533,42 @@ impl Ledger {
             if last_ts >= before_ms {
                 continue;
             }
-            std::fs::create_dir_all(&archive_dir)?;
-            let dst = archive_dir.join(format!("ledger.{idx:04}.jsonl.gz"));
-            let src_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if gz {
-                // Already compressed — plain same-volume rename.
-                std::fs::rename(&path, &dst)?;
-            } else {
-                // Spec §22.1 "compressed-archived": gzip into the
-                // archive dir, fsync, then drop the plaintext segment.
-                gzip_segment_to(&path, &dst)?;
-                std::fs::remove_file(&path)?;
+            report.bytes_freed += archive_segment(&archive_dir, idx, &path, gz)?;
+            report.segments_archived += 1;
+        }
+        Ok(report)
+    }
+
+    /// Archive closed segments oldest-first until total active bytes
+    /// is at most `cap_bytes` — size cap for spec §22.1 retention when
+    /// every segment is younger than the age cutoff and age-based
+    /// archival frees nothing. Same gzip-move semantics as
+    /// [`Self::archive_older_than`]; the open segment is never touched,
+    /// so if it alone exceeds the cap the report honestly shows only
+    /// the closed bytes freed (remaining active total still over cap).
+    pub fn archive_to_size_cap(&self, cap_bytes: u64) -> Result<GcReport, HmcmError> {
+        let archive_dir = self.dir.join("ledger.archive");
+        let segs = segment_files(&self.dir)?;
+        let mut report = GcReport {
+            archive_dir: archive_dir.clone(),
+            segments_scanned: segs.len() as u32,
+            ..GcReport::default()
+        };
+        let mut active_bytes: u64 = segs
+            .iter()
+            .map(|(_, p, _)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        // segment_files is index-sorted (gz before jsonl at a shared
+        // index) — iterate oldest-first, stop as soon as under cap.
+        for (idx, path, gz) in &segs {
+            if active_bytes <= cap_bytes {
+                break;
             }
+            if *idx >= self.current_index {
+                continue; // never archive the open segment
+            }
+            let src_bytes = archive_segment(&archive_dir, *idx, path, *gz)?;
+            active_bytes = active_bytes.saturating_sub(src_bytes);
             report.segments_archived += 1;
             report.bytes_freed += src_bytes;
         }
@@ -585,7 +609,8 @@ impl Drop for Ledger {
     }
 }
 
-/// Result of [`Ledger::archive_older_than`].
+/// Result of [`Ledger::archive_older_than`] /
+/// [`Ledger::archive_to_size_cap`].
 #[derive(Clone, Debug, Default)]
 pub struct GcReport {
     pub segments_scanned: u32,
@@ -639,6 +664,26 @@ fn segment_last_ts(path: &Path, gz: bool) -> Result<(Option<u64>, i64), HmcmErro
         }
     }
     Ok((last_seq.map(|s| s + 1), last_ts))
+}
+
+/// Move one segment into the archive dir as `.jsonl.gz`, returning its
+/// pre-move byte length (the active-dir bytes it frees). Plaintext is
+/// gzipped + fsynced, then removed; an already-compressed segment is a
+/// plain rename. Shared by age- and size-based archival.
+fn archive_segment(archive_dir: &Path, idx: u32, path: &Path, gz: bool) -> Result<u64, HmcmError> {
+    std::fs::create_dir_all(archive_dir)?;
+    let dst = archive_dir.join(format!("ledger.{idx:04}.jsonl.gz"));
+    let src_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if gz {
+        // Already compressed — plain same-volume rename.
+        std::fs::rename(path, &dst)?;
+    } else {
+        // Spec §22.1 "compressed-archived": gzip into the archive dir,
+        // fsync, then drop the plaintext segment.
+        gzip_segment_to(path, &dst)?;
+        std::fs::remove_file(path)?;
+    }
+    Ok(src_bytes)
 }
 
 /// Bytes read from the tail when scanning for the last record. Ledger
@@ -881,5 +926,140 @@ mod streaming_tests {
         assert_eq!(streamed.len(), 2);
         assert_eq!(streamed[0].payload["name"], "a");
         assert_eq!(streamed[1].payload["name"], "b");
+    }
+
+    // Size-capped retention (vmtk): archive_to_size_cap archives oldest
+    // closed segments first until active bytes fit the cap, never
+    // touching the open segment. Real records (valid hashes) so
+    // read_range is a faithful check. Lives here because tests need the
+    // private rotate() to shape segments deterministically.
+    fn seg_len(dir: &Path, idx: u32) -> u64 {
+        std::fs::metadata(dir.join(format!("ledger.{idx:04}.jsonl")))
+            .unwrap()
+            .len()
+    }
+
+    fn ledger_with_one_record_per_segment(dir: &Path, n: u64) -> ManualClock {
+        let clock = ManualClock::new(0, 1_000_000);
+        let mut ledger = Ledger::open(dir).unwrap();
+        for i in 0..n {
+            clock.advance(1_000);
+            ledger
+                .append(
+                    kinds::CANDIDATE,
+                    serde_json::json!({"i": i}).as_object().unwrap().clone(),
+                    &clock,
+                    true,
+                )
+                .unwrap();
+            if i + 1 < n {
+                ledger.rotate().unwrap();
+            }
+        }
+        clock
+    }
+
+    #[test]
+    fn archive_to_cap_oldest_first_open_untouched_and_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        ledger_with_one_record_per_segment(dir.path(), 4); // 0003 open
+        let sizes: Vec<u64> = (0..4).map(|idx| seg_len(dir.path(), idx)).collect();
+        let total: u64 = sizes.iter().sum();
+        // Cap fits exactly the two newest segments: 0000+0001 archive.
+        let cap = sizes[2] + sizes[3];
+        assert!(total > cap, "setup must exceed cap");
+
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let report = ledger.archive_to_size_cap(cap).unwrap();
+        assert_eq!(report.segments_scanned, 4);
+        assert_eq!(report.segments_archived, 2, "oldest two archive first");
+        assert_eq!(report.bytes_freed, sizes[0] + sizes[1]);
+
+        let archive_dir = dir.path().join("ledger.archive");
+        assert!(archive_dir.join("ledger.0000.jsonl.gz").exists());
+        assert!(archive_dir.join("ledger.0001.jsonl.gz").exists());
+        assert!(!archive_dir.join("ledger.0002.jsonl.gz").exists());
+        assert!(
+            dir.path().join("ledger.0002.jsonl").exists(),
+            "newest closed stays"
+        );
+        assert!(dir.path().join("ledger.0003.jsonl").exists(), "open stays");
+
+        let st = ledger.stats().unwrap();
+        assert!(
+            st.active_bytes <= cap,
+            "under cap: {} <= {cap}",
+            st.active_bytes
+        );
+        assert!(st.archived_bytes > 0);
+
+        // Retained window plus archived history stay readable through
+        // the normal read API, in ledger order.
+        let recs = ledger
+            .read_range(i64::MIN, i64::MAX, &[kinds::CANDIDATE])
+            .unwrap();
+        let got: Vec<u64> = recs
+            .iter()
+            .map(|r| r.payload["i"].as_u64().unwrap())
+            .collect();
+        assert_eq!(got, vec![0, 1, 2, 3]);
+
+        // Idempotent: active total already at cap.
+        let report2 = ledger.archive_to_size_cap(cap).unwrap();
+        assert_eq!(report2.segments_archived, 0);
+    }
+
+    #[test]
+    fn archive_to_cap_open_segment_alone_over_cap_archives_only_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        ledger_with_one_record_per_segment(dir.path(), 2); // 0001 open
+        let closed = seg_len(dir.path(), 0);
+        let open = seg_len(dir.path(), 1);
+        let cap = open - 1; // open alone exceeds cap
+
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let report = ledger.archive_to_size_cap(cap).unwrap();
+        assert_eq!(
+            report.segments_archived, 1,
+            "closed archives, open does not"
+        );
+        assert_eq!(report.bytes_freed, closed);
+        assert!(
+            dir.path().join("ledger.0001.jsonl").exists(),
+            "open never archives"
+        );
+        let st = ledger.stats().unwrap();
+        assert_eq!(st.active_bytes, open);
+        assert!(st.active_bytes > cap, "still honestly over cap");
+    }
+
+    #[test]
+    fn archive_to_cap_no_closed_segment_archives_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        ledger_with_one_record_per_segment(dir.path(), 1); // only open
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let report = ledger.archive_to_size_cap(0).unwrap();
+        assert_eq!(report.segments_archived, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(
+            dir.path().join("ledger.0000.jsonl").exists(),
+            "open never archives"
+        );
+        assert!(!dir.path().join("ledger.archive").exists());
+    }
+
+    #[test]
+    fn archive_to_cap_already_under_cap_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        ledger_with_one_record_per_segment(dir.path(), 2);
+        let total: u64 = (0..2).map(|idx| seg_len(dir.path(), idx)).sum();
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let report = ledger.archive_to_size_cap(total).unwrap();
+        assert_eq!(report.segments_archived, 0);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(
+            !dir.path().join("ledger.archive").exists(),
+            "no archive dir on no-op"
+        );
     }
 }
