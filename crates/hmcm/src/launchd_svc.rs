@@ -196,14 +196,94 @@ pub fn write_plist(ctx: &PlistContext, dest: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Stable install path for the daemon binary: `~/.local/bin/hmcm`.
+/// The plist must point here (or at an explicit caller override), never
+/// into a `target/` build dir: `cargo clean` would unlink the binary
+/// while launchd keeps the old process alive from the unlinked inode,
+/// so later installs from `target/release` silently never restart
+/// onto the new binary (bead mi99).
+fn stable_program_path(home: &Path) -> PathBuf {
+    home.join(".local").join("bin").join("hmcm")
+}
+
+/// True when any path component is exactly `target` (a cargo build dir).
+fn is_build_dir_path(p: &Path) -> bool {
+    p.components().any(|c| c.as_os_str() == "target")
+}
+
+/// Where install should place/run the binary from. Pure — unit-tested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProgramPlan {
+    /// `exe` already is the stable path; sign in place.
+    InPlace(PathBuf),
+    /// Copy `src` to the stable `dst`, then sign/run the copy. Any
+    /// non-stable exe takes this branch (build dirs included): one
+    /// invariant — the plist only ever points at the stable path.
+    Copy { src: PathBuf, dst: PathBuf },
+}
+
+fn plan_program(exe: &Path, home: &Path) -> ProgramPlan {
+    let stable = stable_program_path(home);
+    if exe == stable {
+        ProgramPlan::InPlace(exe.to_path_buf())
+    } else {
+        ProgramPlan::Copy {
+            src: exe.to_path_buf(),
+            dst: stable,
+        }
+    }
+}
+
+/// Copy `src` to `dst` atomically-ish: write a temp sibling in the same
+/// dir, then rename, so a crash mid-copy cannot leave a truncated
+/// binary at `dst`. `fs::copy` carries the source permissions over.
+fn copy_binary_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let dir = dst
+        .parent()
+        .ok_or_else(|| format!("install path {} has no parent dir", dst.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let tmp = dst.with_extension("tmp");
+    let copied = std::fs::copy(src, &tmp)
+        .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), dst.display())
+    })
+}
+
+/// Ad-hoc codesign (bead 541): launchd refuses unsigned binaries.
+fn codesign(path: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(path)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "codesign failed for {} (exit {}): {}",
+            path.display(),
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Err(format!("codesign spawn failed for {}: {e}", path.display())),
+    }
+}
+
 /// `hmcm service install` / `hmcm daemon install`:
-/// write plist → `launchctl bootstrap gui/<uid> plist` → verify via
-/// `launchctl print` (§40). Returns the verification output.
+/// place binary at the stable path (copy unless already there) →
+/// codesign it → write plist → `launchctl bootstrap gui/<uid> plist` →
+/// verify via `launchctl print` (§40). Returns the verification output.
+///
+/// Fail closed: a copy or codesign failure aborts BEFORE touching
+/// launchd state, so we never bootstrap a job pointing at a missing
+/// path or one inside a `target/` build dir (bead mi99).
 ///
 /// GAP(e4h/baz.2): the daemon itself is NOT started here beyond
-/// RunAtLoad — bootstrap loads+starts it. If the binary isn't yet the
-/// installed service path, callers should pass the real install path in
-/// `ctx.program`.
+/// RunAtLoad — bootstrap loads+starts it.
 pub fn install(ctx: &PlistContext) -> Result<LaunchctlOutput, String> {
     // ubk: a previous daemon holds daemon.lock through its ENTIRE §40
     // shutdown — exec drain, store flush, and its own final
@@ -221,33 +301,48 @@ pub fn install(ctx: &PlistContext) -> Result<LaunchctlOutput, String> {
                 .to_string());
         }
     }
-    // Bead 541: launchd refuses unsigned binaries (OS_REASON_CODESIGNING
-    // on respawn). Ad-hoc sign the running binary first; a codesign
-    // failure aborts the install instead of registering a job that
-    // launchd will kill on sight. Already-signed binaries are re-signed
-    // harmlessly (same ad-hoc identity).
-    if let Ok(exe) = std::env::current_exe() {
-        let out = std::process::Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&exe)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                return Err(format!(
-                    "codesign failed for {} (exit {}): {}",
-                    exe.display(),
-                    o.status,
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ));
-            }
-            Err(e) => {
-                return Err(format!("codesign spawn failed for {}: {e}", exe.display()));
+    // Bead mi99: never let the plist point into a `target/` build dir —
+    // a routine `cargo clean` unlinks that binary while launchd keeps
+    // the old process alive from the unlinked inode, silently pinning
+    // the daemon to stale code. Resolve the effective program path
+    // first: copy the running binary to the stable path unless the
+    // caller pinned `ctx.program` explicitly (already stable, or a
+    // deliberate non-target override), and fail closed before touching
+    // launchd state if the copy or codesign fails.
+    let exe = std::env::current_exe().map_err(|e| format!("resolve current exe: {e}"))?;
+    let home = crate::paths::home_dir();
+    let explicit = ctx.program != exe;
+    let program = match plan_program(&exe, &home) {
+        ProgramPlan::InPlace(p) => p,
+        ProgramPlan::Copy { src, dst } => {
+            if explicit {
+                ctx.program.clone()
+            } else {
+                copy_binary_atomic(&src, &dst)?;
+                dst
             }
         }
+    };
+    if is_build_dir_path(&program) {
+        return Err(format!(
+            "refusing to install service pointing at build-dir binary {} \
+             (a `cargo clean` would unlink it under launchd); \
+             run install from the stable path {}",
+            program.display(),
+            stable_program_path(&home).display()
+        ));
     }
+    // Bead 541: launchd refuses unsigned binaries (OS_REASON_CODESIGNING
+    // on respawn). Ad-hoc sign the effective binary — the stable copy
+    // when we copied, the running exe when already in place, or an
+    // explicit override. A codesign failure aborts the install instead
+    // of registering a job that launchd will kill on sight.
+    // Already-signed binaries are re-signed harmlessly (same identity).
+    codesign(&program)?;
+    let mut effective = ctx.clone();
+    effective.program = program;
     let dest = crate::paths::plist_path();
-    write_plist(ctx, &dest).map_err(|e| format!("write plist: {e}"))?;
+    write_plist(&effective, &dest).map_err(|e| format!("write plist: {e}"))?;
     launchd::bootstrap(&dest).map_err(|e| format!("launchctl bootstrap: {e}"))?;
     verify_installed()
 }
@@ -509,6 +604,81 @@ mod tests {
         let v = parse_print_status("garbage\nno equals signs");
         assert_eq!(v["loaded"], true);
         assert!(v["pid"].is_null());
+    }
+
+    #[test]
+    fn plan_copies_build_dir_exe_to_stable_path() {
+        let home = Path::new("/Users/test");
+        let exe = Path::new("/Users/test/Projects/hmcm/target/release/hmcm");
+        assert_eq!(
+            plan_program(exe, home),
+            ProgramPlan::Copy {
+                src: exe.to_path_buf(),
+                dst: PathBuf::from("/Users/test/.local/bin/hmcm"),
+            }
+        );
+        assert!(is_build_dir_path(exe));
+    }
+
+    #[test]
+    fn plan_in_place_when_already_stable() {
+        let home = Path::new("/Users/test");
+        let exe = Path::new("/Users/test/.local/bin/hmcm");
+        assert_eq!(
+            plan_program(exe, home),
+            ProgramPlan::InPlace(exe.to_path_buf())
+        );
+        assert!(!is_build_dir_path(exe));
+    }
+
+    #[test]
+    fn plan_copies_unusual_exe_to_stable_path() {
+        // Reasoned choice: any non-stable exe (not just target/ builds)
+        // copies to ~/.local/bin/hmcm, keeping one invariant — the
+        // plist only ever points at the stable path.
+        let home = Path::new("/Users/test");
+        let exe = Path::new("/opt/custom/hmcm-1.2.3");
+        assert_eq!(
+            plan_program(exe, home),
+            ProgramPlan::Copy {
+                src: exe.to_path_buf(),
+                dst: PathBuf::from("/Users/test/.local/bin/hmcm"),
+            }
+        );
+        assert!(!is_build_dir_path(exe));
+    }
+
+    #[test]
+    fn build_dir_detection_matches_whole_components_only() {
+        assert!(is_build_dir_path(Path::new("/x/target/debug/hmcm")));
+        assert!(!is_build_dir_path(Path::new("/x/targets/hmcm")));
+        assert!(!is_build_dir_path(Path::new("/x/mytarget/hmcm")));
+    }
+
+    #[test]
+    fn copy_binary_atomic_preserves_permissions_and_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("hmcm");
+        std::fs::write(&src, b"fake-binary").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dst = dir.path().join(".local/bin/hmcm");
+        copy_binary_atomic(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"fake-binary");
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // No temp sibling left behind.
+        assert!(!dir.path().join(".local/bin/hmcm.tmp").exists());
+    }
+
+    #[test]
+    fn copy_binary_atomic_missing_src_leaves_no_partial_dst() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("bin/hmcm");
+        assert!(copy_binary_atomic(&dir.path().join("nope"), &dst).is_err());
+        assert!(!dst.exists());
     }
 
     #[tokio::test]
