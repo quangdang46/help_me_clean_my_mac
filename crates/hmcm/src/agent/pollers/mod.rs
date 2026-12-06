@@ -279,6 +279,7 @@ pub fn session_to_acquire(session: &AgentSession) -> Option<AcquireRequest> {
             Some(session.session_id.clone())
         },
         kind: LeaseKind::AgentSession,
+        ttl: None,
         agent_meta: Some(AgentMeta {
             pid: session.pid,
             status: Some(session.state.clone()),

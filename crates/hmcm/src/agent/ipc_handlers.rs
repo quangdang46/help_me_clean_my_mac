@@ -457,6 +457,7 @@ mod tests {
             owner: owner.into(),
             session_id: Some(session.into()),
             kind: LeaseKind::AgentSession,
+            ttl: None,
             agent_meta: None,
         })
         .unwrap();

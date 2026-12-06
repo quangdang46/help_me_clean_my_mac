@@ -48,8 +48,6 @@
 //!   approval never mutates a Verdict (SI-8 ratchet); the plan
 //!   consumption gate revalidates binding + TTL + fresh decide() before
 //!   a review-required candidate may enter a plan.
-//! - `lease_acquire ttl_secs` accepted but ignored — `LeaseManager`
-//!   derives TTL from `LeaseConfig`.
 //! - `--config` is not plumbed into `run_daemon` (pre-existing run.rs
 //!   signature); policy loads via `load_or_fallback` default search.
 //! - Exec `QuarantineTxn` port is `NoQuarantine` — QuarantineMove ops
@@ -101,7 +99,8 @@ use crate::monitor::{self, DegradationLevel, MonitorSample, MonitorState};
 use crate::notify_dispatch::{Category, NotifyDispatcher};
 use hmcm::agent::store::StoreLeaseStore;
 use hmcm::agent::{
-    LeaseConfig as AgentLeaseConfig, LeaseIpcHandlers, LeaseManager, ScanHint, ScanHintSink,
+    LeaseConfig as AgentLeaseConfig, LeaseError, LeaseIpcHandlers, LeaseManager, ScanHint,
+    ScanHintSink,
 };
 use hmcm::policy::regret_events::{self, RegretSignal};
 use hmcm::policy::schema::{GuardianConfig, ReviewConfig};
@@ -5483,6 +5482,39 @@ impl DaemonDispatcher {
 
     // -- leases -----------------------------------------------------------------
 
+    /// Parse + validate the optional wire `ttl_secs` against the lease
+    /// manager's bounds (`[MIN_REQUESTED_TTL, LeaseConfig.max_ttl]`).
+    /// Absent/null ⇒ `None` (manager grants `default_ttl`). Present but
+    /// malformed or out of range ⇒ `E_ARG` — fail closed, never clamped
+    /// (bead elx: a clamped TTL silently hides operator error).
+    fn ttl_arg(&self, req: &Request) -> Result<Option<Duration>, IpcError> {
+        let Some(raw) = req.args.get("ttl_secs") else {
+            return Ok(None);
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let secs = raw.as_u64().ok_or_else(|| {
+            IpcError::protocol(
+                codes::E_ARG,
+                "ttl_secs must be an unsigned integer (seconds)",
+            )
+        })?;
+        let mgr = self.daemon.leases.lock().unwrap();
+        match mgr.validate_requested_ttl(Some(Duration::from_secs(secs))) {
+            Ok(_) => Ok(Some(Duration::from_secs(secs))),
+            Err(LeaseError::InvalidTtl {
+                requested_secs,
+                min_secs,
+                max_secs,
+            }) => Err(IpcError::protocol(
+                codes::E_ARG,
+                format!("ttl_secs {requested_secs} out of range [{min_secs}, {max_secs}]"),
+            )),
+            Err(e) => Err(IpcError::protocol("HMCMM-L001", e.to_string())),
+        }
+    }
+
     fn lease_acquire(&self, req: &Request) -> Result<Value, IpcError> {
         let d = &self.daemon;
         let path = req
@@ -5502,12 +5534,16 @@ impl DaemonDispatcher {
             .get("session_id")
             .and_then(Value::as_str)
             .map(str::to_string);
+        // Validate ttl_secs BEFORE locking for the acquire (fail closed
+        // even if the path is locked / the lease would deduplicate).
+        let ttl = self.ttl_arg(req)?;
         let mut mgr = d.leases.lock().unwrap();
         let areq = hmcm::agent::AcquireRequest {
             path,
             owner: owner.clone(),
             session_id: session_id.clone(),
             kind: LeaseKind::Manual,
+            ttl,
             agent_meta: None,
         };
         match mgr.acquire(areq) {
@@ -5517,9 +5553,17 @@ impl DaemonDispatcher {
                 "owner": res.entry.lease.owner,
                 "session_id": res.entry.lease.session_id,
                 "expires_at": res.entry.lease.expires_at.as_millis(),
+                "ttl_secs": res.ttl.as_secs(),
                 "deduplicated": res.deduplicated,
-                "note": "ttl_secs arg ignored — LeaseConfig.default_ttl applies (GAP)",
             })),
+            Err(LeaseError::InvalidTtl {
+                requested_secs,
+                min_secs,
+                max_secs,
+            }) => Err(IpcError::protocol(
+                codes::E_ARG,
+                format!("ttl_secs {requested_secs} out of range [{min_secs}, {max_secs}]"),
+            )),
             Err(e) => Err(IpcError::protocol("HMCMM-L001", e.to_string())),
         }
     }
@@ -5553,8 +5597,11 @@ impl DaemonDispatcher {
             .and_then(Value::as_str)
             .unwrap_or("cli");
         let session_id = req.args.get("session_id").and_then(Value::as_str);
+        // Same validated ttl_secs contract as lease_acquire (bead elx):
+        // absent ⇒ default_ttl grant; out of range ⇒ E_ARG, fail closed.
+        let ttl = self.ttl_arg(req)?;
         let mut mgr = self.daemon.leases.lock().unwrap();
-        let outcomes = mgr.heartbeat(owner, session_id, path.as_deref());
+        let outcomes = mgr.heartbeat(owner, session_id, path.as_deref(), ttl);
         Ok(json!({
             "outcomes": outcomes.iter().map(|o| format!("{o:?}")).collect::<Vec<_>>()
         }))
@@ -5924,6 +5971,213 @@ mod tests {
         q.stop();
         assert_eq!(q.push(mk(5)), ReviewPush::Stopping);
         assert!(q.pop().is_none()); // no jobs left, stopping wakes blocked pop
+    }
+
+    /// DaemonDispatcher over a full test Daemon (tempdir store, in-memory
+    /// leases on a ManualClock; AgentLeaseConfig defaults: default_ttl
+    /// 900s, max_ttl 24h, debounce 60s). The tempdir is leaked into the
+    /// returned Arc<Daemon> via its store handle — tests never touch the
+    /// real data root.
+    fn lease_dispatcher() -> (DaemonDispatcher, Arc<hmcm_testkit::ManualClock>) {
+        use hmcm_scan::adapters::builtin_adapters;
+        let dir = tempfile::tempdir().unwrap();
+        // Leak the tempdir handle: Daemon owns paths under it and the
+        // store keeps it open; the OS reclaims on process exit (test only).
+        let root = dir.path().to_path_buf();
+        std::mem::forget(dir);
+        let clock = Arc::new(hmcm_testkit::ManualClock::new(1_000_000, 1_700_000_000_000));
+        let shared_clock: SharedClock = clock.clone();
+        let (store, _) = hmcm_store::Store::open(&root, shared_clock.clone()).unwrap();
+        let shared = Arc::new(Mutex::new(DaemonShared {
+            scheduler: SchedulerState::new(0),
+            cycles: CycleTracker::new(),
+            dirty: DirtyRoots::new(8),
+            pause: PauseSet::default(),
+            policy: Policy::load_or_fallback(None, None).policy,
+            forecasters: ForecasterPool::new(ForecastConfig::default()),
+            last_trigger: Trigger::Clear,
+            pressure_snapshot: None,
+            last_pressure_level: None,
+            degraded: DegradationLevel::Normal,
+            monitor: MonitorState::new(),
+            plans: VecDeque::new(),
+            rejected_plans: HashSet::new(),
+            evidence: HashMap::new(),
+            review_bundles: HashMap::new(),
+            plan_referenced: HashSet::new(),
+            cancels: HashMap::new(),
+            scan_history: VecDeque::new(),
+            last_scan: None,
+            open_files: Vec::new(),
+            open_files_mono_ms: 0,
+            open_files_complete: false,
+            backpressure_events: 0,
+            recovery: None,
+            admitted_roots: Vec::new(),
+            exclude_roots: Vec::new(),
+            manual_scan_roots: VecDeque::new(),
+            tcc_fda: None,
+            tcc_folders_denied: Vec::new(),
+            telemetry_retention_ms: 30 * 24 * 3600 * 1000,
+            last_ledger_maintenance_mono: 0,
+            last_wal_checkpoint_mono: 0,
+            review_token_day: -1,
+            review_tokens_today: 0,
+            review_in_flight: 0,
+        }));
+        let leases = Arc::new(Mutex::new(LeaseManager::in_memory(
+            AgentLeaseConfig::default(),
+            shared_clock.clone(),
+        )));
+        let lease_ipc = LeaseIpcHandlers::with_noop_sink(leases.clone(), shared_clock.clone());
+        let daemon = Arc::new(Daemon {
+            data_root: root.clone(),
+            sock: root.join("hmcm.sock"),
+            store: store.clone(),
+            clock: shared_clock.clone(),
+            pal: hmcm_macos::pal::MacOsPal::new(),
+            notify: Arc::new(NotifyDispatcher::new(
+                Box::new(crate::notify_dispatch::MemThrottleStore::default()),
+                Box::new(crate::notify_dispatch::NullLedger),
+            )),
+            shared,
+            cfg: SchedulerConfig::defaults(),
+            guardian: GuardianConfig::default(),
+            adapters: builtin_adapters(),
+            leases,
+            lease_ipc,
+            exec: Mutex::new(None),
+            qsvc: Arc::new(QuarantineSvc::new(
+                store.clone(),
+                Arc::new(hmcm_testkit::FakeFs::new()),
+                Arc::new(hmcm_testkit::MockVolumeOps::new()),
+                shared_clock.clone(),
+            )),
+            events: EventBus::new(),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+            reviews: Arc::new(ReviewQueue::new(4)),
+            review_workers: Mutex::new(Vec::new()),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            fsevents: Mutex::new(Vec::new()),
+            instance: crate::instance::InstanceLock::acquire(&root.join("daemon.lock")).unwrap(),
+            started: std::time::Instant::now(),
+            cpu_prev: Mutex::new(None),
+            deny_cache: Arc::new(hmcm_macos::timeout_fs::DenialCache::new(
+                Duration::from_secs(3600),
+            )),
+        });
+        (DaemonDispatcher { daemon }, clock)
+    }
+
+    fn lease_req(cmd: &str, args: Value) -> Request {
+        Request {
+            v: 2,
+            id: "t1".into(),
+            cmd: cmd.into(),
+            args,
+        }
+    }
+
+    #[test]
+    fn lease_acquire_ttl_secs_applied_and_reported() {
+        let (d, clock) = lease_dispatcher();
+        let wall0 = clock.wall_ms();
+        let r = d
+            .lease_acquire(&lease_req(
+                "lease_acquire",
+                json!({"path": "/tmp/hmcm-elx-a", "owner": "cli", "session_id": "s1", "ttl_secs": 3600}),
+            ))
+            .unwrap();
+        assert_eq!(r["ttl_secs"], 3600);
+        assert_eq!(r["expires_at"].as_i64().unwrap() - wall0, 3_600_000);
+        assert_eq!(r["deduplicated"], false);
+        assert!(r.get("note").is_none(), "stale GAP note must be gone: {r}");
+
+        // Absent ttl_secs => default_ttl grant, reported as such.
+        let r = d
+            .lease_acquire(&lease_req(
+                "lease_acquire",
+                json!({"path": "/tmp/hmcm-elx-b", "owner": "cli", "session_id": "s2"}),
+            ))
+            .unwrap();
+        assert_eq!(r["ttl_secs"], 900);
+        assert_eq!(r["expires_at"].as_i64().unwrap() - wall0, 900_000);
+
+        // Explicit null (CLI sends ttl_secs: null when flag omitted) => default.
+        let r = d
+            .lease_acquire(&lease_req(
+                "lease_acquire",
+                json!({"path": "/tmp/hmcm-elx-c", "owner": "cli", "session_id": "s3", "ttl_secs": null}),
+            ))
+            .unwrap();
+        assert_eq!(r["ttl_secs"], 900);
+    }
+
+    #[test]
+    fn lease_acquire_ttl_out_of_range_fails_closed() {
+        let (d, _clock) = lease_dispatcher();
+        for bad in [json!(0), json!(59), json!(86_401), json!("3600"), json!(-5)] {
+            let err = d
+                .lease_acquire(&lease_req(
+                    "lease_acquire",
+                    json!({"path": "/tmp/hmcm-elx-x", "owner": "cli", "session_id": "s1", "ttl_secs": bad}),
+                ))
+                .unwrap_err();
+            let IpcError::Protocol { code, message, .. } = err else {
+                panic!("expected protocol error, got {err:?}");
+            };
+            assert_eq!(code, codes::E_ARG, "bad={bad}");
+            assert!(message.contains("ttl_secs"), "bad={bad}: {message}");
+        }
+        // Nothing was granted by any rejected call.
+        let mgr = d.daemon.leases.lock().unwrap();
+        assert!(mgr.all_entries().is_empty());
+    }
+
+    #[test]
+    fn lease_heartbeat_ttl_secs_applied_and_validated() {
+        let (d, clock) = lease_dispatcher();
+        d.lease_acquire(&lease_req(
+            "lease_acquire",
+            json!({"path": "/tmp/hmcm-elx-hb", "owner": "cli", "session_id": "s1"}),
+        ))
+        .unwrap();
+        clock.advance(61_000); // past the 60s debounce
+        let r = d
+            .lease_heartbeat(&lease_req(
+                "lease_heartbeat",
+                json!({"path": "/tmp/hmcm-elx-hb", "owner": "cli", "session_id": "s1", "ttl_secs": 3600}),
+            ))
+            .unwrap();
+        let out = r["outcomes"][0].as_str().unwrap();
+        assert!(
+            out.contains("ttl_secs: 3600"),
+            "effective TTL reported: {out}"
+        );
+        {
+            let mgr = d.daemon.leases.lock().unwrap();
+            assert_eq!(
+                mgr.all_entries()[0].expires_mono_ms,
+                clock.mono() + 3_600_000
+            );
+        }
+
+        // Out-of-range heartbeat ttl fails closed (E_ARG), lease untouched.
+        let err = d
+            .lease_heartbeat(&lease_req(
+                "lease_heartbeat",
+                json!({"path": "/tmp/hmcm-elx-hb", "owner": "cli", "session_id": "s1", "ttl_secs": 30}),
+            ))
+            .unwrap_err();
+        let IpcError::Protocol { code, .. } = err else {
+            panic!("expected protocol error");
+        };
+        assert_eq!(code, codes::E_ARG);
+        let mgr = d.daemon.leases.lock().unwrap();
+        assert_eq!(
+            mgr.all_entries()[0].expires_mono_ms,
+            clock.mono() + 3_600_000
+        );
     }
 
     #[test]

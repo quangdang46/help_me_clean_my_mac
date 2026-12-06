@@ -207,6 +207,9 @@ pub enum LeaseCmd {
         owner: String,
         #[arg(long)]
         session_id: Option<String>,
+        /// Lease TTL in seconds (60..=leases.max_ttl_secs, default 86400).
+        /// Omit for the daemon's leases.default_ttl_secs (900). Out of
+        /// range is rejected by the daemon (E_ARG), never clamped.
         #[arg(long)]
         ttl_secs: Option<u64>,
     },
@@ -221,6 +224,10 @@ pub enum LeaseCmd {
         path: Option<PathBuf>,
         #[arg(long)]
         session_id: Option<String>,
+        /// Extension TTL in seconds (60..=leases.max_ttl_secs).
+        /// Omit for the daemon's leases.default_ttl_secs (900).
+        #[arg(long)]
+        ttl_secs: Option<u64>,
     },
     List,
 }
@@ -850,11 +857,16 @@ async fn run_lease(cli: &Cli, cmd: &LeaseCmd) -> i32 {
                 "session_id": session_id,
             }),
         ),
-        LeaseCmd::Heartbeat { path, session_id } => (
+        LeaseCmd::Heartbeat {
+            path,
+            session_id,
+            ttl_secs,
+        } => (
             "lease_heartbeat",
             json!({
                 "path": path.clone().or(cwd.clone()).unwrap_or_default(),
                 "session_id": session_id,
+                "ttl_secs": ttl_secs,
             }),
         ),
         LeaseCmd::List => ("lease_list", json!({})),

@@ -34,7 +34,8 @@ pub use ipc_handlers::{
     HandlerError, LeaseIpcHandlers, NoopScanSink, ScanHint, ScanHintSink, ScanScope,
 };
 pub use manager::{
-    AcquireRequest, AcquireResult, HeartbeatOutcome, LeaseEntry, LeaseManager, SweepReport,
+    AcquireRequest, AcquireResult, HeartbeatOutcome, LeaseEntry, LeaseError, LeaseManager,
+    SweepReport, MIN_REQUESTED_TTL,
 };
 pub use probe::{NoopProbe, ProbeResult, RegistryProbe};
 pub use store::{LeaseKey, LeaseStore, MemoryLeaseStore, PersistedLease};

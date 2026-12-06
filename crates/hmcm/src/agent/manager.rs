@@ -12,12 +12,14 @@
 //! ## Protocol summary
 //!
 //! - acquire: canonicalize path → deny if `lock:<canon>` held by a
-//!   CleanOp → else create entry with `expires = now + default_ttl`.
+//!   CleanOp → else create entry with `expires = now + ttl` where ttl is
+//!   the caller's validated request or `default_ttl` when none given.
 //! - heartbeat: per-session debounce ≥ `heartbeat_debounce`; extends
-//!   `expires` (capped at `acquired + max_ttl`); if `now > acquired +
-//!   max_ttl` → LEASE ROTATION instead: old entry → Released, new
-//!   lease_id, SAME session_id, `LeaseRotation` continuity record.
-//!   Rotation is atomic — the sweeper can never observe a coverage gap.
+//!   `expires` to `now + ttl` (capped at `acquired + max_ttl`, so one
+//!   lease_id's total lifetime still rotates at `max_ttl`); if
+//!   `now > acquired + max_ttl` → LEASE ROTATION instead: old entry →
+//!   Released, new lease_id, SAME session_id, `LeaseRotation` continuity
+//!   record. Rotation is atomic — the sweeper can never observe a gap.
 //! - sweep (every `sweep_interval`, driven by [`crate::agent::sweeper`]):
 //!   Active + past `expires_mono` → SuspectedIdle; SuspectedIdle older
 //!   than `grace_after_expiry` → StaleCandidate. NEVER Released/expired-
@@ -36,6 +38,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use hmcm_core::clock::{SharedClock, Timestamp};
 use hmcm_core::error::HmcmError;
@@ -90,6 +93,13 @@ impl LeaseEntry {
     }
 }
 
+/// Minimum caller-requested TTL. Matches the daemon's `.max(60)` floor on
+/// `leases.default_ttl_secs` (daemon.rs `agent_lease_config`): a sub-60s
+/// lease would be shorter than one heartbeat debounce window and is
+/// almost certainly an operator error, so it fails closed (see
+/// [`LeaseError::InvalidTtl`]) instead of silently clamping.
+pub const MIN_REQUESTED_TTL: Duration = Duration::from_secs(60);
+
 /// What an acquire call asks for.
 #[derive(Clone, Debug)]
 pub struct AcquireRequest {
@@ -101,6 +111,11 @@ pub struct AcquireRequest {
     pub session_id: Option<String>,
     pub kind: LeaseKind,
     pub agent_meta: Option<AgentMeta>,
+    /// Caller-requested TTL (`ttl_secs` on the wire). `None` grants
+    /// `LeaseConfig.default_ttl`; `Some` must satisfy
+    /// `MIN_REQUESTED_TTL <= ttl <= LeaseConfig.max_ttl` or the call
+    /// fails with [`LeaseError::InvalidTtl`] (fail-closed, never clamped).
+    pub ttl: Option<Duration>,
 }
 
 /// Result of [`LeaseManager::acquire`].
@@ -110,19 +125,33 @@ pub struct AcquireResult {
     /// True when an existing live lease for the same key was heartbeat-
     /// refreshed instead of creating a new record (idempotent acquire).
     pub deduplicated: bool,
+    /// Effective TTL granted for this acquire (requested or default),
+    /// before the `acquired + max_ttl` rotation cap is applied. For a
+    /// deduplicated acquire this is the TTL the refresh attempted.
+    pub ttl: Duration,
 }
 
 /// Per-lease heartbeat verdict.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeartbeatOutcome {
     /// TTL extended (or lease revived from SuspectedIdle/StaleCandidate).
-    Extended { lease_id: String },
+    /// `ttl_secs` is the effective extension grant (already capped at
+    /// `acquired + max_ttl` — so it can be shorter than requested near
+    /// the cap); `expires_at_ms` is the resulting wall-clock deadline.
+    Extended {
+        lease_id: String,
+        ttl_secs: u64,
+        expires_at_ms: i64,
+    },
     /// Within the per-session debounce window — no write performed.
     Debounced { lease_id: String },
     /// 24h cap hit: old lease Released, new lease_id issued, same session.
+    /// `ttl_secs`/`expires_at_ms` describe the NEW lease's grant.
     Rotated {
         old_lease_id: String,
         new_lease_id: String,
+        ttl_secs: u64,
+        expires_at_ms: i64,
     },
     /// No live lease matched (unknown session/path, or already Released).
     Unknown,
@@ -144,6 +173,14 @@ pub enum LeaseError {
     /// (spec §14.2 cleanup lock; prevents leasing a mid-deletion dir).
     #[error("path {path} is under an active CleanOp lock")]
     Locked { path: PathBuf },
+    /// Caller-requested TTL outside `[MIN_REQUESTED_TTL, max_ttl]` —
+    /// fail-closed (bead elx): never silently clamp an operator's TTL.
+    #[error("ttl_secs {requested_secs} out of range [{min_secs}, {max_secs}]")]
+    InvalidTtl {
+        requested_secs: u64,
+        min_secs: u64,
+        max_secs: u64,
+    },
     #[error("lease store: {0}")]
     Store(String),
     #[error("internal: {0}")]
@@ -347,9 +384,6 @@ impl LeaseManager {
     fn wall(&self) -> Timestamp {
         self.clock.wall()
     }
-    fn ttl_ms(&self) -> u64 {
-        self.config.default_ttl.as_millis() as u64
-    }
     fn max_ttl_ms(&self) -> u64 {
         self.config.max_ttl.as_millis() as u64
     }
@@ -358,6 +392,41 @@ impl LeaseManager {
     }
     fn grace_ms(&self) -> u64 {
         self.config.grace_after_expiry.as_millis() as u64
+    }
+
+    /// Inclusive `[min, max]` bounds for a caller-requested TTL
+    /// (`MIN_REQUESTED_TTL`, `LeaseConfig.max_ttl`). The daemon validates
+    /// wire input against these before calling acquire/heartbeat.
+    pub fn requested_ttl_bounds(&self) -> (Duration, Duration) {
+        (MIN_REQUESTED_TTL, self.config.max_ttl)
+    }
+
+    /// Validate + resolve a caller-requested TTL: `None` grants
+    /// `default_ttl` (always trusted — it comes from guardian.yaml,
+    /// floored at daemon boot); `Some` must lie in
+    /// `[MIN_REQUESTED_TTL, max_ttl]` or [`LeaseError::InvalidTtl`] —
+    /// never clamped, since silently granting a different TTL hides
+    /// operator error. Public so the daemon fails closed at the IPC
+    /// boundary with the manager's own bounds.
+    pub fn validate_requested_ttl(
+        &self,
+        requested: Option<Duration>,
+    ) -> Result<Duration, LeaseError> {
+        self.resolve_ttl(requested)
+    }
+
+    fn resolve_ttl(&self, requested: Option<Duration>) -> Result<Duration, LeaseError> {
+        let Some(ttl) = requested else {
+            return Ok(self.config.default_ttl);
+        };
+        if ttl < MIN_REQUESTED_TTL || ttl > self.config.max_ttl {
+            return Err(LeaseError::InvalidTtl {
+                requested_secs: ttl.as_secs(),
+                min_secs: MIN_REQUESTED_TTL.as_secs(),
+                max_secs: self.config.max_ttl.as_secs(),
+            });
+        }
+        Ok(ttl)
     }
 
     // ---------- cleanup locks (spec §14.2) ----------
@@ -385,8 +454,13 @@ impl LeaseManager {
     // ---------- acquire / heartbeat / release ----------
 
     /// Acquire (or idempotently refresh) a lease on `req.path`.
-    /// Denied with [`LeaseError::Locked`] while a CleanOp holds the path.
+    /// Denied with [`LeaseError::Locked`] while a CleanOp holds the path,
+    /// or [`LeaseError::InvalidTtl`] for an out-of-range `req.ttl`.
+    /// Validation runs FIRST (before the lock/idempotency checks) so a
+    /// malformed TTL fails closed even when no lease would be created.
     pub fn acquire(&mut self, req: AcquireRequest) -> Result<AcquireResult, LeaseError> {
+        let ttl = self.resolve_ttl(req.ttl)?;
+        let ttl_ms = ttl.as_millis() as u64;
         let canon = canon_path(&req.path);
         if self.is_locked(&canon) {
             return Err(LeaseError::Locked { path: canon });
@@ -397,14 +471,16 @@ impl LeaseManager {
             session_id: session_norm(&req.session_id).to_string(),
         };
 
-        // Idempotent acquire: a live lease on the same slot is a heartbeat.
+        // Idempotent acquire: a live lease on the same slot is a heartbeat
+        // granting the same effective TTL.
         if let Some(existing) = self.entries.get(&key) {
             if !existing.is_released() {
-                let _ = self.heartbeat_entry(&key);
+                let _ = self.heartbeat_entry(&key, ttl);
                 let entry = self.entries.get(&key).unwrap().clone();
                 return Ok(AcquireResult {
                     entry,
                     deduplicated: true,
+                    ttl,
                 });
             }
         }
@@ -431,7 +507,7 @@ impl LeaseManager {
             agent_meta: req.agent_meta.clone(),
             acquired_at: wall,
             heartbeat_at: wall,
-            expires_at: wall.add(self.config.default_ttl),
+            expires_at: wall.add(ttl),
         };
         let entry = LeaseEntry {
             lease_id: lease_id_for(&req.owner, session_norm(&req.session_id), gen),
@@ -441,7 +517,7 @@ impl LeaseManager {
             state_since_mono_ms: now,
             acquired_mono_ms: now,
             heartbeat_mono_ms: now,
-            expires_mono_ms: now.saturating_add(self.ttl_ms()),
+            expires_mono_ms: now.saturating_add(ttl_ms),
             last_probe: None,
         };
         self.entries.insert(key.clone(), entry.clone());
@@ -449,6 +525,7 @@ impl LeaseManager {
         Ok(AcquireResult {
             entry,
             deduplicated: false,
+            ttl,
         })
     }
 
@@ -456,12 +533,18 @@ impl LeaseManager {
     /// Debounced per session; extends TTL; rotates past the 24h cap.
     /// Returns one outcome per matched lease ([] → caller sees `Unknown`
     /// only when nothing matched at all — see return contract below).
+    ///
+    /// `ttl` is the caller's validated grant (`None` → `default_ttl`).
+    /// Validation is the caller's job (`resolve_ttl` is private); the
+    /// daemon IPC layer rejects out-of-range values before calling.
     pub fn heartbeat(
         &mut self,
         owner: &str,
         session_id: Option<&str>,
         path: Option<&Path>,
+        ttl: Option<Duration>,
     ) -> Vec<HeartbeatOutcome> {
+        let grant = ttl.unwrap_or(self.config.default_ttl);
         let sess = session_id.unwrap_or("");
         let canon_filter = path.map(canon_path);
         let keys: Vec<LeaseKey> = self
@@ -478,11 +561,13 @@ impl LeaseManager {
         if keys.is_empty() {
             return vec![HeartbeatOutcome::Unknown];
         }
-        keys.iter().map(|k| self.heartbeat_entry(k)).collect()
+        keys.iter()
+            .map(|k| self.heartbeat_entry(k, grant))
+            .collect()
     }
 
     /// Heartbeat one lease slot. Applies debounce → rotation-or-extend.
-    fn heartbeat_entry(&mut self, key: &LeaseKey) -> HeartbeatOutcome {
+    fn heartbeat_entry(&mut self, key: &LeaseKey, grant: Duration) -> HeartbeatOutcome {
         let Some(entry) = self.entries.get(key).cloned() else {
             return HeartbeatOutcome::Unknown;
         };
@@ -508,21 +593,27 @@ impl LeaseManager {
         // 24h cap per lease_id → rotation (new lease_id, same session_id,
         // continuity via LeaseRotation — never a coverage gap).
         if now > entry.acquired_mono_ms.saturating_add(self.max_ttl_ms()) {
-            let new_entry = self.rotate(key, &entry);
+            let new_entry = self.rotate(key, &entry, grant);
             return HeartbeatOutcome::Rotated {
                 old_lease_id: entry.lease_id,
                 new_lease_id: new_entry.lease_id,
+                ttl_secs: new_entry.expires_mono_ms.saturating_sub(now) / 1000,
+                expires_at_ms: new_entry.lease.expires_at.as_millis(),
             };
         }
 
-        // Extend: expires = min(now + ttl, acquired + max_ttl).
+        // Extend: expires = min(now + grant, acquired + max_ttl). The cap
+        // bounds one lease_id's total lifetime: a large grant near the cap
+        // shortens to the cap (reported in `ttl_secs`), and the NEXT
+        // heartbeat past the cap rotates to a fresh lease_id.
         let cap = entry.acquired_mono_ms.saturating_add(self.max_ttl_ms());
-        let new_expiry = now.saturating_add(self.ttl_ms()).min(cap);
+        let new_expiry = now.saturating_add(grant.as_millis() as u64).min(cap);
         let wall = self.wall();
         let mut updated = entry.clone();
         updated.heartbeat_mono_ms = now;
         updated.expires_mono_ms = new_expiry;
         updated.lease.heartbeat_at = wall;
+        updated.lease.expires_at = wall.add(Duration::from_millis(new_expiry.saturating_sub(now)));
         if updated.state != LeaseState::Active {
             // Fresh heartbeat is evidence of life: revive from
             // SuspectedIdle/StaleCandidate (grace exists precisely for
@@ -536,14 +627,18 @@ impl LeaseManager {
             s.last_heartbeat_mono_ms = now;
         }
         HeartbeatOutcome::Extended {
-            lease_id: updated.lease_id,
+            lease_id: updated.lease_id.clone(),
+            ttl_secs: new_expiry.saturating_sub(now) / 1000,
+            expires_at_ms: updated.lease.expires_at.as_millis(),
         }
     }
 
     /// Lease rotation: old generation Released, new lease_id issued for the
     /// SAME (path, owner, session_id) slot, continuity recorded. Atomic —
-    /// sweeper never sees a gap.
-    fn rotate(&mut self, key: &LeaseKey, old: &LeaseEntry) -> LeaseEntry {
+    /// sweeper never sees a gap. The new generation is granted `grant`
+    /// (the heartbeat's effective TTL) so a caller-requested TTL survives
+    /// rotation instead of silently reverting to the default.
+    fn rotate(&mut self, key: &LeaseKey, old: &LeaseEntry, grant: Duration) -> LeaseEntry {
         let now = self.mono();
         let wall = self.wall();
         let skey = (key.owner.clone(), key.session_id.clone());
@@ -576,7 +671,7 @@ impl LeaseManager {
             agent_meta: old.lease.agent_meta.clone(),
             acquired_at: wall,
             heartbeat_at: wall,
-            expires_at: wall.add(self.config.default_ttl),
+            expires_at: wall.add(grant),
         };
         let new_entry = LeaseEntry {
             lease_id: lease_id_for(&key.owner, &key.session_id, gen),
@@ -586,7 +681,7 @@ impl LeaseManager {
             state_since_mono_ms: now,
             acquired_mono_ms: now,
             heartbeat_mono_ms: now,
-            expires_mono_ms: now.saturating_add(self.ttl_ms()),
+            expires_mono_ms: now.saturating_add(grant.as_millis() as u64),
             last_probe: None,
         };
 
@@ -798,6 +893,7 @@ mod tests {
             session_id: Some(session.into()),
             kind: LeaseKind::AgentSession,
             agent_meta: None,
+            ttl: None,
         })
         .unwrap()
         .entry
@@ -851,7 +947,7 @@ mod tests {
         assert_eq!(m.all_entries()[0].state, LeaseState::SuspectedIdle);
 
         // Heartbeat during grace: debounce long past → Extended + Active.
-        let out = m.heartbeat("devin", Some("s1"), None);
+        let out = m.heartbeat("devin", Some("s1"), None, None);
         assert!(matches!(out[0], HeartbeatOutcome::Extended { .. }));
         let e = &m.all_entries()[0];
         assert_eq!(e.state, LeaseState::Active);
@@ -867,7 +963,7 @@ mod tests {
         let exp0 = e0.expires_mono_ms;
 
         mc.advance(30_000); // < 60s debounce
-        let out = m.heartbeat("devin", Some("s1"), None);
+        let out = m.heartbeat("devin", Some("s1"), None, None);
         assert!(matches!(out[0], HeartbeatOutcome::Debounced { .. }));
         assert_eq!(
             m.all_entries()[0].expires_mono_ms,
@@ -876,7 +972,7 @@ mod tests {
         );
 
         mc.advance(31_000); // 61s since acquire
-        let out = m.heartbeat("devin", Some("s1"), None);
+        let out = m.heartbeat("devin", Some("s1"), None, None);
         assert!(matches!(out[0], HeartbeatOutcome::Extended { .. }));
         let e = &m.all_entries()[0];
         assert_eq!(e.expires_mono_ms, mc.mono() + 900_000);
@@ -893,16 +989,29 @@ mod tests {
 
         // Heartbeat just past the 24h cap → rotation, not expiry.
         mc.advance(24 * 3_600_000 + 1_000);
-        let out = m.heartbeat("devin", Some("long-session"), None);
+        let out = m.heartbeat("devin", Some("long-session"), None, None);
         let HeartbeatOutcome::Rotated {
             old_lease_id,
             new_lease_id,
+            ttl_secs,
+            expires_at_ms,
         } = &out[0]
         else {
             panic!("expected rotation, got {out:?}");
         };
         assert_eq!(old_lease_id, &old_id);
         assert_ne!(new_lease_id, &old_id);
+        assert_eq!(*ttl_secs, 900, "rotation grants default_ttl by default");
+        assert_eq!(
+            *expires_at_ms,
+            m.all_entries()
+                .iter()
+                .find(|e| e.lease_id == *new_lease_id)
+                .unwrap()
+                .lease
+                .expires_at
+                .as_millis()
+        );
 
         // Same session_id retained; continuity recorded.
         let entries = m.all_entries();
@@ -931,7 +1040,7 @@ mod tests {
         let e0 = acquire(&mut m, "/a/b", "s1");
         // 23h59m in: now+ttl would exceed acquired+24h → expiry capped at max.
         mc.advance(24 * 3_600_000 - 800_000);
-        let out = m.heartbeat("devin", Some("s1"), None);
+        let out = m.heartbeat("devin", Some("s1"), None, None);
         assert!(matches!(out[0], HeartbeatOutcome::Extended { .. }));
         let e = &m.all_entries()[0];
         assert_eq!(e.expires_mono_ms, e0.acquired_mono_ms + 24 * 3_600_000);
@@ -951,6 +1060,7 @@ mod tests {
                 owner: "claude".into(),
                 session_id: Some("s9".into()),
                 kind: LeaseKind::AgentSession,
+                ttl: None,
                 agent_meta: None,
             })
             .unwrap_err();
@@ -1074,7 +1184,7 @@ mod tests {
     /// The reloaded lease must still be live: a heartbeat extends it rather
     /// than reporting Unknown.
     fn mc_advance_check(m: &mut LeaseManager) {
-        let out = m.heartbeat("devin", Some("s1"), None);
+        let out = m.heartbeat("devin", Some("s1"), None, None);
         assert!(
             matches!(
                 out[0],
@@ -1095,6 +1205,7 @@ mod tests {
                 owner: "devin".into(),
                 session_id: Some("s1".into()),
                 kind: LeaseKind::AgentSession,
+                ttl: None,
                 agent_meta: None,
             })
             .unwrap();
@@ -1104,6 +1215,7 @@ mod tests {
                 owner: "devin".into(),
                 session_id: Some("s1".into()),
                 kind: LeaseKind::AgentSession,
+                ttl: None,
                 agent_meta: None,
             })
             .unwrap();
@@ -1115,7 +1227,7 @@ mod tests {
         assert!(m.leases_for_path(Path::new("/a/b")).is_empty());
         // Heartbeat after release → Unknown.
         assert_eq!(
-            m.heartbeat("devin", Some("s1"), None),
+            m.heartbeat("devin", Some("s1"), None, None),
             vec![HeartbeatOutcome::Unknown]
         );
     }
@@ -1141,6 +1253,150 @@ mod tests {
     fn canon_path_normalizes_nonexistent() {
         let p = canon_path(Path::new("/a/./b/../c"));
         assert_eq!(p, PathBuf::from("/a/c"));
+    }
+
+    // ---------- caller-requested TTL (bead elx) ----------
+
+    fn acquire_with_ttl(
+        m: &mut LeaseManager,
+        path: &str,
+        session: &str,
+        ttl: Option<Duration>,
+    ) -> Result<AcquireResult, LeaseError> {
+        m.acquire(AcquireRequest {
+            path: PathBuf::from(path),
+            owner: "devin".into(),
+            session_id: Some(session.into()),
+            kind: LeaseKind::AgentSession,
+            ttl,
+            agent_meta: None,
+        })
+    }
+
+    #[test]
+    fn requested_ttl_sets_expiry() {
+        let (mut m, mc) = mgr();
+        let res = acquire_with_ttl(&mut m, "/a/b", "s1", Some(Duration::from_secs(3600))).unwrap();
+        assert!(!res.deduplicated);
+        assert_eq!(res.ttl, Duration::from_secs(3600));
+        assert_eq!(res.entry.expires_mono_ms, mc.mono() + 3_600_000);
+        assert_eq!(
+            res.entry.lease.expires_at.as_millis() - res.entry.lease.acquired_at.as_millis(),
+            3_600_000
+        );
+        // And it survives the sweeper at the requested horizon (not 900s).
+        mc.advance(901_000);
+        assert!(m.sweep().to_suspected_idle.is_empty());
+        mc.advance(3_600_000 - 901_000 + 1_000);
+        assert_eq!(m.sweep().to_suspected_idle.len(), 1);
+    }
+
+    #[test]
+    fn requested_ttl_defaults_and_boundaries() {
+        let (mut m, mc) = mgr();
+        // None => default_ttl (900s).
+        let res = acquire_with_ttl(&mut m, "/a", "dflt", None).unwrap();
+        assert_eq!(res.ttl, Duration::from_secs(900));
+        assert_eq!(res.entry.expires_mono_ms, mc.mono() + 900_000);
+        // Inclusive floor (60s) and cap (max_ttl = 24h) both grant.
+        let lo = acquire_with_ttl(&mut m, "/b", "lo", Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(lo.ttl, Duration::from_secs(60));
+        assert_eq!(lo.entry.expires_mono_ms, mc.mono() + 60_000);
+        let hi = acquire_with_ttl(&mut m, "/c", "hi", Some(Duration::from_secs(86_400))).unwrap();
+        assert_eq!(hi.ttl, Duration::from_secs(86_400));
+        assert_eq!(hi.entry.expires_mono_ms, mc.mono() + 86_400_000);
+        // Bounds accessor agrees with the enforced limits.
+        assert_eq!(
+            m.requested_ttl_bounds(),
+            (Duration::from_secs(60), Duration::from_secs(86_400))
+        );
+    }
+
+    #[test]
+    fn requested_ttl_out_of_range_fails_closed() {
+        let (mut m, _mc) = mgr();
+        for secs in [0u64, 1, 59, 86_401, 999_999_999] {
+            let err =
+                acquire_with_ttl(&mut m, "/x", "s1", Some(Duration::from_secs(secs))).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    LeaseError::InvalidTtl {
+                        requested_secs,
+                        min_secs: 60,
+                        max_secs: 86_400,
+                    } if requested_secs == secs
+                ),
+                "secs={secs}: got {err:?}"
+            );
+        }
+        assert!(m.all_entries().is_empty(), "nothing granted on failure");
+
+        // Fail-closed even when the slot already holds a live lease
+        // (validation precedes the idempotent-acquire path).
+        acquire_with_ttl(&mut m, "/y", "s1", None).unwrap();
+        let err = acquire_with_ttl(&mut m, "/y", "s1", Some(Duration::from_secs(30))).unwrap_err();
+        assert!(matches!(err, LeaseError::InvalidTtl { .. }));
+    }
+
+    #[test]
+    fn requested_ttl_respected_on_dedup_refresh() {
+        let (mut m, mc) = mgr();
+        acquire_with_ttl(&mut m, "/a/b", "s1", None).unwrap();
+        mc.advance(61_000); // past debounce so the refresh extends
+        let res = acquire_with_ttl(&mut m, "/a/b", "s1", Some(Duration::from_secs(3600))).unwrap();
+        assert!(res.deduplicated);
+        assert_eq!(res.ttl, Duration::from_secs(3600));
+        assert_eq!(res.entry.expires_mono_ms, mc.mono() + 3_600_000);
+    }
+
+    #[test]
+    fn heartbeat_requested_ttl_extends_to_grant() {
+        let (mut m, mc) = mgr();
+        acquire_with_ttl(&mut m, "/a/b", "s1", None).unwrap();
+        mc.advance(61_000);
+        let out = m.heartbeat("devin", Some("s1"), None, Some(Duration::from_secs(3600)));
+        let HeartbeatOutcome::Extended {
+            ttl_secs,
+            expires_at_ms,
+            ..
+        } = out[0]
+        else {
+            panic!("expected Extended, got {out:?}");
+        };
+        assert_eq!(ttl_secs, 3600);
+        let e = &m.all_entries()[0];
+        assert_eq!(e.expires_mono_ms, mc.mono() + 3_600_000);
+        assert_eq!(expires_at_ms, e.lease.expires_at.as_millis());
+    }
+
+    #[test]
+    fn heartbeat_requested_ttl_capped_at_max_then_rotates() {
+        let (mut m, mc) = mgr();
+        let e0 = acquire_with_ttl(&mut m, "/a/b", "s1", None).unwrap().entry;
+        // Near the 24h cap: a 24h grant shortens to the cap.
+        mc.advance(24 * 3_600_000 - 800_000);
+        let out = m.heartbeat("devin", Some("s1"), None, Some(Duration::from_secs(86_400)));
+        let HeartbeatOutcome::Extended { ttl_secs, .. } = out[0] else {
+            panic!("expected Extended, got {out:?}");
+        };
+        assert_eq!(ttl_secs, 800, "grant capped at acquired + max_ttl");
+        assert_eq!(
+            m.all_entries()[0].expires_mono_ms,
+            e0.acquired_mono_ms + 24 * 3_600_000
+        );
+        // Past the cap the next heartbeat rotates and the NEW lease
+        // carries the requested grant (not the default).
+        mc.advance(801_000);
+        let out = m.heartbeat("devin", Some("s1"), None, Some(Duration::from_secs(3600)));
+        let HeartbeatOutcome::Rotated { ttl_secs, .. } = out[0] else {
+            panic!("expected Rotated, got {out:?}");
+        };
+        assert_eq!(ttl_secs, 3600);
+        assert_eq!(
+            m.all_entries().iter().filter(|e| !e.is_released()).count(),
+            1
+        );
     }
 
     #[test]

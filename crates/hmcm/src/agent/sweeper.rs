@@ -74,6 +74,7 @@ mod tests {
             owner: "test".into(),
             session_id: Some("s".into()),
             kind: LeaseKind::Manual,
+            ttl: None,
             agent_meta: None,
         })
         .unwrap();
@@ -94,6 +95,7 @@ mod tests {
                 owner: "devin".into(),
                 session_id: Some("s".into()),
                 kind: LeaseKind::AgentSession,
+                ttl: None,
                 agent_meta: None,
             })
             .unwrap();
