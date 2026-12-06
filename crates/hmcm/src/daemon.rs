@@ -2603,6 +2603,14 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // root; later roots skip it and inherit its coverage flags (the
     // sweep DID complete this cycle — reporting false would fail SI-6
     // closed on a sweep that actually ran).
+    // Bead 5vh: targeted region probes for the ProcessUsing veto. One
+    // budget per cycle (shared clone = shared counter); the live-pid
+    // list and the bounded ProcOps are filled by the first root's meta
+    // hook (same sweep that feeds open_files) and shared by every
+    // candidate ctx below. Until then probes stay off (fd evidence only).
+    let region_budget_probe = hmcm_scan::veto::RegionCheckBudget::default();
+    let mut region_proc_probe: Option<Arc<dyn ProcOps>> = None;
+    let mut live_procs_probe: Vec<hmcm_core::traits::ProcInfo> = Vec::new();
     let mut sweep_once: Option<(bool, bool)> = None; // (fd_ok, region_ok)
                                                      // Streaming abort: set when a persist fails or the cycle goes stale
                                                      // mid-root; the sink then drains the rest of the tree without
@@ -2697,6 +2705,42 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 }
                 if sweep_once.is_none() {
                     sweep_once = Some((meta.fd_sweep_completed, meta.proc.region_sweep_completed));
+                    // Bead 5vh: arm targeted region probes from this
+                    // sweep — live pids are the distinct pids in the
+                    // refs (denied/zombie rows never reach refs) plus
+                    // the bounded ProcOps the walker used. One extra
+                    // list_processes call per cycle documents the full
+                    // live set so holders with NO fd/region refs at all
+                    // are still probed.
+                    region_proc_probe = Some(ctx.proc.clone());
+                    let mut seen_pids: HashSet<u32> = HashSet::new();
+                    live_procs_probe = meta
+                        .proc
+                        .refs
+                        .iter()
+                        .filter(|r| seen_pids.insert(r.pid))
+                        .map(|r| hmcm_core::traits::ProcInfo {
+                            pid: r.pid,
+                            ppid: 0,
+                            uid: 0,
+                            comm: String::new(),
+                            start_time_ns: 0,
+                            boot_uuid: None,
+                            denied: false,
+                            zombie: false,
+                        })
+                        .collect();
+                    if let Ok(rows) = ctx.proc.list_processes() {
+                        let mut by_pid: HashMap<u32, hmcm_core::traits::ProcInfo> =
+                            live_procs_probe
+                                .iter()
+                                .map(|p| (p.pid, p.clone()))
+                                .collect();
+                        for row in rows {
+                            by_pid.entry(row.pid).or_insert(row);
+                        }
+                        live_procs_probe = by_pid.into_values().collect();
+                    }
                 }
                 // Scope snapshot: for later roots the scoped sweep
                 // carries the INHERITED flags and zero pids (old code
@@ -2884,6 +2928,9 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                     fs_idle_days: guardian.classify.fs_idle_days as f64,
                     plan_referenced: plan_refs.contains(&bundle.canonical),
                     class: assessment.clone(),
+                    region_proc: region_proc_probe.clone(),
+                    live_procs: live_procs_probe.clone(),
+                    region_budget: Some(region_budget_probe.clone()),
                 };
                 let verdict = decide(&bundle, &ctx_d);
 
@@ -4203,6 +4250,12 @@ fn fresh_decide_for_gate(
         fs_idle_days: 0.0,
         plan_referenced: false,
         class: class.clone(),
+        // Consumption-gate re-pass: no live region probes (minimal ctx
+        // refuses MORE than the full ctx, never less — a region veto on
+        // the full verdict already mismatches this re-pass).
+        region_proc: None,
+        live_procs: vec![],
+        region_budget: None,
     };
     decide(bundle, &ctx)
 }

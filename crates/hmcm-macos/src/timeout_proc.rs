@@ -11,7 +11,8 @@
 //! 20 exposures per cycle.
 //!
 //! Every method is wrapped: `list_processes`, `proc_paths`,
-//! `region_paths`, `lsof_paths`. A timeout returns `Err(TimedOut)` —
+//! `region_paths`, `region_backed_by`, `lsof_paths`. A timeout returns
+//! `Err(TimedOut)` (or `false` for `region_backed_by` — no evidence) —
 //! the walker already treats per-pid errors as sweep-incomplete +
 //! continues to the next pid (fail-closed coverage, no stall).
 //!
@@ -26,6 +27,7 @@ use std::time::Duration;
 
 use hmcm_core::error::HmcmError;
 use hmcm_core::traits::{ProcInfo, ProcOps, ProcPathRef};
+use std::path::Path;
 
 /// `ProcOps` decorator adding a per-call timeout to every method.
 pub struct TimeoutProcOps {
@@ -75,6 +77,15 @@ impl ProcOps for TimeoutProcOps {
     fn region_paths(&self, pid: u32, budget: usize) -> Result<Vec<ProcPathRef>, HmcmError> {
         let inner = self.inner.clone();
         run_bounded(self.timeout, move || inner.region_paths(pid, budget))
+    }
+
+    fn region_backed_by(&self, pid: u32, path: &Path) -> bool {
+        // Same bounded-call discipline as region_paths: a wedged kernel
+        // region walk must not stall a scan. Timeout/panic ⇒ false
+        // (no evidence), matching the trait contract.
+        let inner = self.inner.clone();
+        let path = path.to_path_buf();
+        run_bounded(self.timeout, move || Ok(inner.region_backed_by(pid, &path))).unwrap_or(false)
     }
 
     fn lsof_paths(&self, pid: u32) -> Result<Vec<ProcPathRef>, HmcmError> {
@@ -132,5 +143,28 @@ mod tests {
         let p = TimeoutProcOps::new(Arc::new(Fast), Duration::from_secs(5));
         assert!(p.list_processes().unwrap().is_empty());
         assert!(p.proc_paths(1).unwrap().is_empty());
+        // Default trait impl (false) passes through the wrapper.
+        assert!(!p.region_backed_by(1, Path::new("/x")));
+    }
+
+    #[test]
+    fn region_backed_by_timeout_is_false_no_evidence() {
+        struct SlowRegion;
+        impl ProcOps for SlowRegion {
+            fn list_processes(&self) -> Result<Vec<ProcInfo>, HmcmError> {
+                Ok(vec![])
+            }
+            fn proc_paths(&self, _pid: u32) -> Result<Vec<ProcPathRef>, HmcmError> {
+                Ok(vec![])
+            }
+            fn region_backed_by(&self, _pid: u32, _path: &Path) -> bool {
+                thread::sleep(Duration::from_secs(30));
+                true
+            }
+        }
+        let p = TimeoutProcOps::new(Arc::new(SlowRegion), Duration::from_millis(100));
+        let t = Instant::now();
+        assert!(!p.region_backed_by(1, Path::new("/x")));
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 }

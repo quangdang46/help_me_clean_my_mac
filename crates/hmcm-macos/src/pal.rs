@@ -1318,6 +1318,12 @@ impl ProcOps for MacOsPal {
         Ok(out)
     }
 
+    fn region_backed_by(&self, pid: u32, path: &Path) -> bool {
+        // Targeted early-exit walk (bounded); gone/denied pids yield
+        // false inside `proc::region_backed_by` — no evidence.
+        crate::proc::region_backed_by(pid as i32, path)
+    }
+
     fn lsof_paths(&self, pid: u32) -> Result<Vec<ProcPathRef>, HmcmError> {
         let report = crate::lsof::lsof_pid_paths(pid).map_err(to_hmcm)?;
         Ok(report

@@ -14,11 +14,105 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hmcm_core::traits::ProcOps;
 use hmcm_core::verdict::ProcRelation;
 use hmcm_core::{
-    Certainty, Coverage, EvidenceBundle, Lease, LeaseRef, Mode, ProcPathRef, ReviewLevel,
+    Certainty, Coverage, EvidenceBundle, Lease, LeaseRef, Mode, ProcInfo, ProcPathRef, ReviewLevel,
     SkipReason, Timestamp, WorktreeState,
 };
+
+/// Per-scan cap on targeted `ProcOps::region_backed_by` checks (bead
+/// 5vh). One check is a bounded kernel region walk — expensive next to
+/// the fd-index lookups the veto normally does — so a scan may issue at
+/// most this many (pid, path) probes total. Derived from the existing
+/// walk budgets: `DEFAULT_PROC_REGION_BUDGET` (4096 region refs/pid) is
+/// the per-pid sweep bound; this const bounds the *targeted* probes the
+/// veto layer adds on top. 64 keeps the added latency to a handful of
+/// timeout-bounded calls per cycle while still covering the plausible
+/// holder set of one candidate tree (live pids that touch it).
+/// Exhaustion fails closed: no region evidence ⇒ fd evidence only.
+pub const MAX_REGION_CHECKS_PER_SCAN: usize = 64;
+
+/// Shared, decrementing budget for targeted region checks. One per scan
+/// cycle, shared by `Arc` across every candidate's `DecisionCtx` (the
+/// same sharing pattern as `OpenFilesIndex`). `evaluate_vetoes` takes a
+/// token BEFORE calling `region_backed_by`; no token ⇒ no call ⇒ no
+/// region evidence. `Clone` shares the same counter.
+#[derive(Debug, Clone)]
+pub struct RegionCheckBudget {
+    pub(crate) remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for RegionCheckBudget {
+    fn default() -> Self {
+        RegionCheckBudget::new(MAX_REGION_CHECKS_PER_SCAN)
+    }
+}
+
+impl RegionCheckBudget {
+    pub fn new(cap: usize) -> Self {
+        RegionCheckBudget {
+            remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(cap)),
+        }
+    }
+
+    /// Take one check token; `false` when the budget is exhausted.
+    pub fn take(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // CAS loop (not fetch_sub) so an exhausted budget never wraps.
+        let mut cur = self.remaining.load(Ordering::SeqCst);
+        loop {
+            if cur == 0 {
+                return false;
+            }
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Does any live process hold a memory region backed by a file at/under
+/// `canon`? Targeted companion to the fd open-file index: catches the
+/// mmap-without-fd holder the fd sweep cannot see (bead 5vh).
+///
+/// Budget discipline: each (pid, path) probe takes one token from
+/// `budget` BEFORE the kernel call; once exhausted no further calls are
+/// made and the answer is `false` (fail closed — fd evidence only, never
+/// fabricated usage). Stops at the first hit. `procs` are the cycle's
+/// live process rows; denied/zombie rows are skipped (no region evidence
+/// is obtainable for them). Normally called by `evaluate_vetoes` via
+/// `DecisionCtx::region_proc`/`region_budget`; exported for tests and
+/// exec-time reuse.
+pub fn region_using(
+    canon: &Path,
+    procs: &[ProcInfo],
+    ops: &dyn ProcOps,
+    budget: &RegionCheckBudget,
+) -> bool {
+    for p in procs {
+        if p.denied || p.zombie {
+            continue;
+        }
+        if !budget.take() {
+            return false;
+        }
+        if ops.region_backed_by(p.pid, canon) {
+            return true;
+        }
+    }
+    false
+}
 
 // ---------------------------------------------------------------------------
 // Context — everything veto evaluation needs, precomputed by the caller.
@@ -232,6 +326,21 @@ pub struct DecisionCtx {
     pub plan_referenced: bool,
     /// Classifier assessment for this candidate (see [`ClassAssessment`]).
     pub class: ClassAssessment,
+    /// Targeted region-evidence probes (bead 5vh): when `Some`,
+    /// `evaluate_vetoes` asks `region_backed_by` about live pids the fd
+    /// index did not already prove as users. `None` ⇒ fd evidence only
+    /// (replay/tests/old callers — behavior unchanged). Shared mutable
+    /// state: one budget per scan cycle, cloned by `Arc` into every
+    /// candidate's ctx.
+    pub region_proc: Option<Arc<dyn ProcOps>>,
+    /// Live process rows for targeted region probes (same cycle sweep
+    /// that fed `open_files`). Empty ⇒ no probes.
+    pub live_procs: Vec<ProcInfo>,
+    /// Per-scan region-check budget (see [`MAX_REGION_CHECKS_PER_SCAN`]).
+    /// `None` ⇒ a fresh full budget for this ctx alone — only sensible
+    /// for single-candidate callers; production shares one via `Arc`
+    /// semantics of the struct's internal counter (clone shares it).
+    pub region_budget: Option<RegionCheckBudget>,
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +571,18 @@ pub fn evaluate_vetoes(cand: &EvidenceBundle, ctx: &DecisionCtx) -> Vec<SkipReas
     if open_hit && !v.contains(&SkipReason::ProcessUsing) {
         v.push(SkipReason::ProcessUsing);
     }
+    // 11b. Region evidence (bead 5vh) — only when fd/bundle evidence did
+    //      not already prove usage. A live pid holding an mmap region
+    //      backed by a file inside the tree counts as using, even with
+    //      no open fd. Budget-gated: exhausted ⇒ no probe ⇒ no evidence
+    //      (fail closed, fd evidence only — never fabricated usage).
+    if !v.contains(&SkipReason::ProcessUsing) {
+        if let (Some(ops), Some(budget)) = (&ctx.region_proc, &ctx.region_budget) {
+            if region_using(canon, &ctx.live_procs, ops.as_ref(), budget) {
+                v.push(SkipReason::ProcessUsing);
+            }
+        }
+    }
 
     // 12. OpenScanIncomplete — fd sweep did not complete; the open-file
     //     index cannot be trusted as "no users".
@@ -540,6 +661,9 @@ mod tests {
             fs_idle_days: 7.0,
             plan_referenced: false,
             class: ClassAssessment::default(),
+            region_proc: None,
+            live_procs: vec![],
+            region_budget: None,
         }
     }
 
@@ -899,6 +1023,93 @@ mod tests {
         // not a worktree → git flags alone don't veto via this path
         c.git.as_mut().unwrap().is_worktree = false;
         assert!(evaluate_vetoes(&c, &ctx()).is_empty());
+    }
+
+    // ---- bead 5vh: targeted region evidence --------------------------
+
+    fn proc_info(pid: u32) -> hmcm_core::ProcInfo {
+        hmcm_core::ProcInfo {
+            pid,
+            ppid: 1,
+            uid: 501,
+            comm: "holder".into(),
+            start_time_ns: 0,
+            boot_uuid: None,
+            denied: false,
+            zombie: false,
+        }
+    }
+
+    fn region_ctx(ops: hmcm_testkit::mocks::MockProcOps, budget: RegionCheckBudget) -> DecisionCtx {
+        let mut x = ctx();
+        x.live_procs = vec![proc_info(42), proc_info(43)];
+        x.region_budget = Some(budget);
+        x.region_proc = Some(std::sync::Arc::new(ops));
+        x
+    }
+
+    #[test]
+    fn region_backed_fires_process_using_without_fd_evidence() {
+        // (a) No fd evidence (open_files empty, bundle processes
+        // empty), but pid 43 has a region backed inside the tree →
+        // ProcessUsing fires via the targeted region probe alone.
+        let ops = hmcm_testkit::mocks::MockProcOps::new().region_backed(43, PathBuf::from(P));
+        let budget = RegionCheckBudget::new(8);
+        let x = region_ctx(ops.clone(), budget);
+        let c = cand(P);
+        assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::ProcessUsing]);
+        // Both pids probed in order until the hit (42 miss, 43 hit).
+        assert_eq!(*ops.region_backed_calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn region_budget_exhausted_makes_no_calls_and_no_veto() {
+        // (b) Budget exhausted → zero region calls, fd evidence only.
+        let ops = hmcm_testkit::mocks::MockProcOps::new().region_backed(42, PathBuf::from(P));
+        let budget = RegionCheckBudget::new(1);
+        // Burn the single token on a first candidate (42 would hit, but
+        // budget 1 with pid 42 first: it hits and vetoes).
+        let x = region_ctx(ops.clone(), budget.clone());
+        let c = cand(P);
+        assert_eq!(evaluate_vetoes(&c, &x), vec![SkipReason::ProcessUsing]);
+        assert_eq!(*ops.region_backed_calls.lock().unwrap(), 1);
+        assert_eq!(budget.remaining(), 0);
+        // Second candidate (same shared budget counter): no probe left.
+        let x2 = region_ctx(ops.clone(), budget.clone());
+        assert!(evaluate_vetoes(&c, &x2).is_empty());
+        assert_eq!(*ops.region_backed_calls.lock().unwrap(), 1);
+        // A fresh zero-cap budget never calls at all.
+        let ops0 = hmcm_testkit::mocks::MockProcOps::new().region_backed(42, PathBuf::from(P));
+        let x0 = region_ctx(ops0.clone(), RegionCheckBudget::new(0));
+        assert!(evaluate_vetoes(&c, &x0).is_empty());
+        assert_eq!(*ops0.region_backed_calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn region_default_impl_false_keeps_existing_vetoes() {
+        // (c) A ProcOps that does NOT override region_backed_by (the
+        // trait default) yields no region veto — existing tests above
+        // (which leave region_proc=None) stay green by construction;
+        // here the default is exercised through a live ctx.
+        struct DefaultOnly;
+        impl hmcm_core::traits::ProcOps for DefaultOnly {
+            fn list_processes(&self) -> Result<Vec<hmcm_core::ProcInfo>, hmcm_core::HmcmError> {
+                Ok(vec![])
+            }
+            fn proc_paths(
+                &self,
+                _pid: u32,
+            ) -> Result<Vec<hmcm_core::ProcPathRef>, hmcm_core::HmcmError> {
+                Ok(vec![])
+            }
+        }
+        let mut x = ctx();
+        x.live_procs = vec![proc_info(42)];
+        x.region_budget = Some(RegionCheckBudget::new(8));
+        x.region_proc = Some(std::sync::Arc::new(DefaultOnly));
+        assert!(evaluate_vetoes(&cand(P), &x).is_empty());
+        // And with no region ctx at all (the pre-5vh shape) — clean.
+        assert!(evaluate_vetoes(&cand(P), &ctx()).is_empty());
     }
 
     #[test]

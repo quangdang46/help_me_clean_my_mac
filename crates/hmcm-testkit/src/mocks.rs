@@ -110,6 +110,10 @@ pub struct MockProcOps {
     /// pid → region paths (expensive sweep simulation)
     pub region_refs: HashMap<u32, Vec<ProcPathRef>>,
     pub list_calls: Arc<Mutex<u32>>,
+    /// (pid, path) pairs `region_backed_by` answered true for.
+    pub region_backed: Vec<(u32, std::path::PathBuf)>,
+    /// Number of `region_backed_by` calls (budget assertions read this).
+    pub region_backed_calls: Arc<Mutex<u32>>,
 }
 
 impl MockProcOps {
@@ -130,6 +134,11 @@ impl MockProcOps {
     }
     pub fn regions(mut self, pid: u32, paths: Vec<ProcPathRef>) -> Self {
         self.region_refs.insert(pid, paths);
+        self
+    }
+    /// Script `region_backed_by(pid, path)` ⇒ true.
+    pub fn region_backed(mut self, pid: u32, path: std::path::PathBuf) -> Self {
+        self.region_backed.push((pid, path));
         self
     }
 }
@@ -157,6 +166,23 @@ impl ProcOps for MockProcOps {
             .into_iter()
             .take(budget)
             .collect())
+    }
+    fn region_backed_by(&self, pid: u32, path: &std::path::Path) -> bool {
+        *self.region_backed_calls.lock().unwrap() += 1;
+        if self.denied_pids.contains(&pid) {
+            // Denied ⇒ no evidence, same contract as the real impl.
+            return false;
+        }
+        // True when the pair was scripted, or when a scripted region
+        // ref for this pid sits at/under `path` (same containment rule
+        // as the real kernel walk).
+        self.region_backed
+            .iter()
+            .any(|(p, t)| *p == pid && t == path)
+            || self.region_refs.get(&pid).is_some_and(|refs| {
+                refs.iter()
+                    .any(|r| r.path == path || r.path.starts_with(path))
+            })
     }
     fn lsof_paths(&self, _pid: u32) -> Result<Vec<ProcPathRef>, HmcmError> {
         Ok(vec![])

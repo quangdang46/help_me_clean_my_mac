@@ -691,6 +691,9 @@ mod tests {
             fs_idle_days: 7.0,
             plan_referenced: false,
             class: safe_class(),
+            region_proc: None,
+            live_procs: vec![],
+            region_budget: None,
         }
     }
 

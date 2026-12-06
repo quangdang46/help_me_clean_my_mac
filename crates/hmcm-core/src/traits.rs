@@ -368,6 +368,21 @@ pub trait ProcOps: Send + Sync {
         Ok(vec![])
     }
 
+    /// Targeted region check: is any memory region of `pid` backed by a
+    /// file inside `path` (the path itself or a descendant)? This is the
+    /// mmap evidence a pid can hold WITHOUT an fd — the file is mapped
+    /// but not open via `proc_paths`.
+    ///
+    /// Default impl returns `false` (no evidence) so existing
+    /// implementations and mocks compile unchanged. Real impls MUST treat
+    /// a gone pid (ESRCH) and other kernel errors as `false` — "no
+    /// evidence", never an error — and MUST bound the region walk.
+    /// Callers are responsible for capping how many (pid, path) checks
+    /// they issue per scan; this method itself only bounds one walk.
+    fn region_backed_by(&self, _pid: u32, _path: &Path) -> bool {
+        false
+    }
+
     /// lsof fallback for one pid (subprocess). Used when proc_pidinfo
     /// flavors are unavailable for a same-uid process.
     fn lsof_paths(&self, _pid: u32) -> Result<Vec<ProcPathRef>, HmcmError> {

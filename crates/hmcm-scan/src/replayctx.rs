@@ -125,6 +125,8 @@ impl DecisionCtxSnapshot {
             fs_idle_days: ctx.fs_idle_days,
             plan_referenced: ctx.plan_referenced,
             class: ctx.class.clone(),
+            // Region probes (bead 5vh) are live evidence, not recorded
+            // here — replay restores with fd-evidence-only behavior.
         }
     }
 
@@ -162,6 +164,9 @@ impl DecisionCtxSnapshot {
             fs_idle_days: self.fs_idle_days,
             plan_referenced: self.plan_referenced,
             class: self.class.clone(),
+            region_proc: None,
+            live_procs: vec![],
+            region_budget: None,
         }
     }
 }

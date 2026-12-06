@@ -338,6 +338,33 @@ live_test!(proc_self_pidinfo_and_scan, {
     );
 });
 
+live_test!(proc_region_backed_by_self, {
+    // Bead 5vh: targeted region check against our own pid. The first
+    // vnode-backed region of this process is readable (same flavor the
+    // region sweep uses); asking for its backing path must hit, asking
+    // for a nonexistent path must miss (false, never an error), and a
+    // gigantic pid must read as "no evidence" (ESRCH ⇒ false).
+    let pid = process::id() as i32;
+    let first = proc::pidinfo_regionpathinfo2(pid, 0)
+        .expect("regionpathinfo2 self")
+        .expect("self must have a vnode-backed region");
+    eprintln!("first region: {first:?}");
+    assert!(
+        proc::region_backed_by(pid, &first.path),
+        "self region {} must be reported backing itself",
+        first.path.display()
+    );
+    let absent = Path::new("/hmcm-definitely-absent-5vh/nope");
+    assert!(
+        !proc::region_backed_by(pid, absent),
+        "absent path must not fabricate region evidence"
+    );
+    assert!(
+        !proc::region_backed_by(i32::MAX, absent),
+        "gone pid (ESRCH) must read as no evidence, not an error"
+    );
+});
+
 live_test!(proc_vnodepathinfo_self, {
     let pid = process::id() as i32;
     let r = proc::pidinfo_vnodepathinfo(pid).expect("vnodepathinfo");

@@ -988,6 +988,61 @@ enum RegionWalk {
 /// Bounded `PROC_PIDREGIONPATHINFO2` walk: each call returns the next
 /// vnode-backed region at/after `addr`; iteration is `addr = region.end`.
 /// Kernel EINVAL terminates the walk (mapped to `Ok(None)` by the helper).
+/// Bounded per-call region budget for [`region_backed_by`]: region walks
+/// are the expensive flavor (one kernel call per vnode-backed region), so
+/// a targeted check stops after this many regions even if the pid's
+/// address space is larger. Mirrors the `ProcBudget` default scale.
+pub const MAX_REGION_BACKED_WALK: usize = 2048;
+
+/// Targeted region-evidence check: walk `pid`'s vnode-backed regions
+/// (same `PROC_PIDREGIONPATHINFO2` flavor as [`scan_regions`]) and report
+/// whether any region is backed by `target` itself or a file inside it —
+/// early-exit on the first hit.
+///
+/// This closes the fd-only veto gap: a file mmap'd by a process
+/// (dylib/framework/cache, fd already closed) is invisible to the
+/// `proc_pidfdinfo` fd list but visible here.
+///
+/// Error semantics are evidence semantics, not failures: a gone pid
+/// (ESRCH), end-of-walk (EINVAL, mapped to `Ok(None)` by
+/// [`pidinfo_regionpathinfo2`]), budget exhaustion, or any other kernel
+/// error all yield `false` — "no evidence". Permission denials are false
+/// for the same reason: the caller cannot prove usage, and coverage
+/// accounting belongs to the sweep paths (`proc_paths`/`region_paths`),
+/// not to this targeted probe. The walk is bounded by
+/// [`MAX_REGION_BACKED_WALK`] kernel calls; callers additionally cap the
+/// number of (pid, path) checks per scan, and wrap this in the same
+/// per-call timeout as every other proc op (`TimeoutProcOps`).
+pub fn region_backed_by(pid: i32, target: &std::path::Path) -> bool {
+    if target.as_os_str().is_empty() {
+        return false;
+    }
+    let mut addr = 0u64;
+    for _ in 0..MAX_REGION_BACKED_WALK {
+        match pidinfo_regionpathinfo2(pid, addr) {
+            Ok(Some(region)) => {
+                if region.path == target || region.path.starts_with(target) {
+                    return true;
+                }
+                let end = region
+                    .addr
+                    .saturating_add(region.size)
+                    .max(addr.saturating_add(1));
+                if end <= addr {
+                    return false;
+                }
+                addr = end;
+            }
+            // End of the vnode-region walk — no hit.
+            Ok(None) => return false,
+            // Gone pid or any kernel error (EPERM/EACCES included):
+            // no evidence, never an error (see fn docs).
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 fn scan_regions(pid: i32, max_regions: usize, ev: &mut ProcEvidence) -> RegionWalk {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut addr = 0u64;
