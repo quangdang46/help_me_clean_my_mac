@@ -91,7 +91,7 @@ use hmcm_scan::review::{
 };
 use hmcm_scan::stowaway::{self, StowawayConfig};
 use hmcm_scan::veto::{ClassAssessment, DecisionCtx, PathProbe, PolicyView, StowawayScan};
-use hmcm_scan::walker::{scan_root, ProcSweep};
+use hmcm_scan::walker::{scan_root_batched, scan_root_streaming, ProcSweep, StreamEvent};
 use hmcm_scan::walkfd::WalkConfig;
 use hmcm_store::recover::{has_blocking_recovery, reconcile_journal, FsProbe, JournalRecovery};
 use hmcm_store::rows::{ReviewRequestRow, ReviewVerdictRow};
@@ -1854,7 +1854,11 @@ impl Daemon {
                     reused.insert((*root).clone());
                     continue;
                 }
-                let wr = scan_root(
+                // Streaming (sgv): rows are collected for the fingerprint
+                // compare + sweep_replace_streaming below, which need the
+                // whole row set; candidates themselves are never held.
+                let mut rows: Vec<hmcm_store::rows::SweepIndexRow> = Vec::new();
+                let wr = scan_root_batched(
                     fs.as_ref(),
                     None,
                     None, // no proc sweep for reconcile (cheaper; GAP: §46 wants proc evidence too)
@@ -1865,29 +1869,27 @@ impl Daemon {
                         ..Default::default()
                     },
                     &*clock,
+                    |c| {
+                        let Some(fp) = c.walk.fingerprint.as_ref() else {
+                            return;
+                        };
+                        let Some(id) = fp.identity else { return };
+                        rows.push(hmcm_store::rows::SweepIndexRow {
+                            root: (*root).clone(),
+                            dev: id.dev,
+                            ino: id.ino,
+                            file_id: fp.link_id.unwrap_or(id.ino),
+                            path: c.walk.canonical.to_path_buf(),
+                            kind: format!("{:?}", c.walk.kind),
+                            size_bytes: c.walk.size_bytes,
+                            mtime_ns: fp.mtime_ns,
+                            nlink: 0, // GAP: nlink not on CandidateWalk
+                            fs_flags: c.walk.fs_flags.bits(),
+                        });
+                    },
                 );
                 match wr {
-                    Ok(w) => {
-                        let rows: Vec<hmcm_store::rows::SweepIndexRow> = w
-                            .candidates
-                            .iter()
-                            .filter_map(|c| {
-                                let fp = c.walk.fingerprint.as_ref()?;
-                                let id = fp.identity?;
-                                Some(hmcm_store::rows::SweepIndexRow {
-                                    root: (*root).clone(),
-                                    dev: id.dev,
-                                    ino: id.ino,
-                                    file_id: fp.link_id.unwrap_or(id.ino),
-                                    path: c.walk.canonical.to_path_buf(),
-                                    kind: format!("{:?}", c.walk.kind),
-                                    size_bytes: c.walk.size_bytes,
-                                    mtime_ns: fp.mtime_ns,
-                                    nlink: 0, // GAP: nlink not on CandidateWalk
-                                    fs_flags: c.walk.fs_flags.bits(),
-                                })
-                            })
-                            .collect();
+                    Ok(_w) => {
                         let n = rows.len() as u64;
                         // umi: skip the DELETE+INSERT rewrite when the row
                         // set is unchanged — sweep_index is derived state,
@@ -2242,6 +2244,54 @@ fn sweep_rows_fingerprint(rows: &[hmcm_store::rows::SweepIndexRow]) -> String {
     format!("{}:{:016x}:{:016x}", rows.len(), sum, xr)
 }
 
+/// Build one root's scoped open-file views (DecisionCtx index + a
+/// refs_touching sweep) from the cycle-wide deduped index. Extracted
+/// for the streaming sink, which builds these lazily on the first
+/// candidate of each root (after the meta hook folded this root's
+/// sweep in). Semantics match the old inline block exactly.
+fn build_root_scoped(
+    all_open_files: &[ProcPathRef],
+    root_canon: &Path,
+    pids_seen: u32,
+    pids_denied: u32,
+    fd_completed: bool,
+    region_completed: bool,
+) -> (
+    Vec<ProcPathRef>,
+    Arc<hmcm_scan::veto::OpenFilesIndex>,
+    ProcSweep,
+) {
+    let decision_open_files: Vec<ProcPathRef> = all_open_files
+        .iter()
+        .filter(|r| {
+            let p = r.canonical.as_ref().unwrap_or(&r.path);
+            p.starts_with(root_canon)
+        })
+        .cloned()
+        .collect();
+    let open_files_index = Arc::new(hmcm_scan::veto::OpenFilesIndex::from_refs(
+        &decision_open_files,
+    ));
+    let mut root_proc = ProcSweep {
+        refs: decision_open_files.clone(),
+        index: HashMap::new(),
+        pids_seen,
+        pids_denied,
+        fd_sweep_completed: fd_completed,
+        region_sweep_completed: region_completed,
+    };
+    for (i, r) in root_proc.refs.iter().enumerate() {
+        if r.dev != 0 || r.ino != 0 {
+            root_proc
+                .index
+                .entry((r.dev, r.ino))
+                .or_default()
+                .push(i as u32);
+        }
+    }
+    (decision_open_files, open_files_index, root_proc)
+}
+
 fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     let collected_at = ctx.clock.wall();
     let now_mono = ctx.clock.mono_ms();
@@ -2447,360 +2497,400 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
     // sweep DID complete this cycle — reporting false would fail SI-6
     // closed on a sweep that actually ran).
     let mut sweep_once: Option<(bool, bool)> = None; // (fd_ok, region_ok)
+                                                     // Streaming abort: set when a persist fails or the cycle goes stale
+                                                     // mid-root; the sink then drains the rest of the tree without
+                                                     // processing. Checked after each root's walk (and returned as Err).
+    let mut abort_cycle: Option<String> = None;
     let mut root_walked: HashMap<PathBuf, bool> = HashMap::new();
-    'roots: for root in &roots {
+    for root in &roots {
         let mut wcfg = walk_cfg.clone();
         if sweep_once.is_some() {
             wcfg.collect_proc_refs = false;
         }
-        let mut wr = match scan_root(
-            ctx.fs.as_ref(),
-            Some(ctx.vol.as_ref()),
-            Some(ctx.proc.as_ref()),
-            root,
-            &wcfg,
-            &*ctx.clock,
-        ) {
-            Ok(w) => w,
-            Err(e) => {
-                warnings.push(format!("scan_root {} failed: {e}", root.display()));
-                continue;
-            }
+        // Streaming (sgv): candidates arrive in bounded batches via the
+        // sink below; the meta hook runs after this root's walk + proc
+        // sweep but BEFORE the first candidate, folding coverage and the
+        // open-file index first — the per-candidate evidence/decide code
+        // reads both. `root_walked` is marked inside the hook; a hook that
+        // never runs means the walk failed before any emission.
+        let root_for_walk = root.clone();
+        // The Meta event folds this root's coverage + open-file refs
+        // before the first candidate (see the sink below); snapshot
+        // vars are filled by the meta handler inside the sink closure.
+        let mut root_canon_snap = PathBuf::new();
+        let mut root_pids_seen = 0u32;
+        let mut root_pids_denied = 0u32;
+        let mut root_sched_fds = false;
+        let mut root_sched_regions = false;
+        let root_for_meta = (*root).clone();
+        struct SinkState {
+            stop: bool,
+            first_for_root: bool,
+        }
+        let mut sink_state = SinkState {
+            stop: false,
+            first_for_root: true,
         };
-        root_walked.insert(root.clone(), true);
-        match sweep_once {
-            Some((fd_ok, region_ok)) => {
-                wr.fd_sweep_completed = fd_ok;
-                wr.proc.fd_sweep_completed = fd_ok;
-                wr.proc.region_sweep_completed = region_ok;
-            }
-            None => {
-                sweep_once = Some((wr.fd_sweep_completed, wr.proc.region_sweep_completed));
-            }
-        }
-        wr.merge_into_coverage(&mut coverage);
-        entries_seen_total = entries_seen_total.saturating_add(wr.stats.entries_seen);
-        proc_seen = proc_seen.saturating_add(wr.proc.refs.len() as u64);
-        for r in wr.proc.refs.iter() {
-            if all_open_files.len() >= 50_000 {
-                break;
-            }
-            let key = (r.pid, r.canonical.clone().unwrap_or_else(|| r.path.clone()));
-            if seen_refs.insert(key) {
-                all_open_files.push(r.clone());
-            }
-        }
-        // DecisionCtx.open_files scoped to THIS root: candidates live
-        // under `root`, so refs outside it can never intersect — passing
-        // the system-wide index would make open_files_intersect scan
-        // ~50k paths per candidate for zero veto value.
-        let root_canon = wr.root_canonical.clone();
-        let decision_open_files: Vec<ProcPathRef> = all_open_files
-            .iter()
-            .filter(|r| {
-                let p = r.canonical.as_ref().unwrap_or(&r.path);
-                p.starts_with(&root_canon)
-            })
-            .cloned()
-            .collect();
-        // lzw: build the open-file ancestor index ONCE per worktree root —
-        // evaluate_vetoes then answers intersects in O(1) per candidate
-        // instead of scanning every open file (was ~54% of scan CPU).
-        let open_files_index = Arc::new(hmcm_scan::veto::OpenFilesIndex::from_refs(
-            &decision_open_files,
-        ));
-        // Scoped ProcSweep for refs_touching: `refs_touching` linearly
-        // scans `refs` for the path-prefix fallback, so feeding it the
-        // system-wide index makes evidence assembly O(candidates ×
-        // system_refs). Refs outside this root can never touch a
-        // candidate under it — scoping is semantics-preserving.
-        let mut root_proc = ProcSweep {
-            refs: decision_open_files.clone(),
-            index: HashMap::new(),
-            pids_seen: wr.proc.pids_seen,
-            pids_denied: wr.proc.pids_denied,
-            fd_sweep_completed: wr.proc.fd_sweep_completed,
-            region_sweep_completed: wr.proc.region_sweep_completed,
-        };
-        for (i, r) in root_proc.refs.iter().enumerate() {
-            if r.dev != 0 || r.ino != 0 {
-                root_proc
-                    .index
-                    .entry((r.dev, r.ino))
-                    .or_default()
-                    .push(i as u32);
-            }
-        }
-
-        // sgv: consume candidates by value — each WalkedCandidate's heap
-        // is released as its ledger payloads are built instead of
-        // pinning the whole Vec for the decide phase.
-        for cand in wr.candidates {
-            // ---- classify (two-pass when descendant audit needed) -------
-            let age_days = cand
-                .walk
-                .newest_file_mtime
-                .map(|t| collected_at.days_since(t).max(0.0));
-            let mut classification =
-                classifier.classify(&cand.classify_input(&ctx.home, "macos", age_days, None));
-            if classification.requires_descendant_audit() {
-                // GAP: bounded std::fs audit (no fd-relative subtree API
-                // exported yet); fs_flags unavailable → empty.
-                let report = audit_candidate_tree(
-                    &cand.walk.canonical,
-                    &classifier,
-                    &ctx.home,
-                    guardian.classify.descendant_audit_max_entries.max(1),
-                );
-                classification = classifier.classify(&cand.classify_input(
-                    &ctx.home,
-                    "macos",
-                    age_days,
-                    Some(report),
-                ));
-            }
-
-            // ---- stowaway scan (sacred markers inside the tree) ---------
-            // Runs the real fd-relative walk; budgeted + fail-closed.
-            // Only for dir candidates the classifier calls Candidate —
-            // Protected/ReportOnly/Unknown never reach mutation paths.
-            let stowaway = if classification.outcome == ClassOutcome::Candidate
-                && cand.walk.kind == EntryKind::Dir
-            {
-                let prov = |e: &AuditEntry| {
-                    audit_provenance(e, &cand.walk.canonical, &classifier, &ctx.home)
+        let mut scoped: Option<(
+            Vec<ProcPathRef>,
+            Arc<hmcm_scan::veto::OpenFilesIndex>,
+            ProcSweep,
+        )> = None;
+        let handle_event = |ev: StreamEvent| {
+            // Meta first: fold coverage + open-file refs, then abridge
+            // the sweep (keep only the first root's full sweep), then
+            // snapshot this root's scoped counters. Same order as the
+            // old post-scan_root block: merge, inherit flags, scope.
+            if let StreamEvent::Meta(meta) = ev {
+                root_walked.insert(root_for_meta.clone(), true);
+                // Later roots ran with collect_proc_refs=false (empty
+                // own sweep): old code overwrote wr flags with the first
+                // sweep's BEFORE merging, so coverage folds inherited
+                // flags and zero pids — replicate exactly.
+                let (fold_fd, fold_region, fold_seen, fold_denied) = match sweep_once {
+                    Some((fd_ok, region_ok)) => (fd_ok, region_ok, 0, 0),
+                    None => (
+                        meta.fd_sweep_completed,
+                        meta.proc.region_sweep_completed,
+                        meta.proc.pids_seen,
+                        meta.proc.pids_denied,
+                    ),
                 };
-                match stowaway::stowaway_scan(
-                    ctx.fs.as_ref(),
-                    &cand.walk.canonical,
-                    &stowaway_cfg,
-                    Some(&prov),
-                ) {
-                    Ok(rep) => rep.scan,
-                    Err(e) => {
-                        warnings.push(format!(
-                            "stowaway {} failed: {e}",
-                            cand.walk.canonical.display()
-                        ));
-                        StowawayScan::BudgetExhausted // fail closed
+                coverage.fd_sweep_completed &= fold_fd;
+                coverage.region_sweep_completed &= fold_region;
+                coverage.pids_seen = coverage.pids_seen.saturating_add(fold_seen);
+                coverage.pids_denied = coverage.pids_denied.saturating_add(fold_denied);
+                coverage.subtrees_skipped_budget = coverage
+                    .subtrees_skipped_budget
+                    .saturating_add(meta.stats.budget_skipped_dirs.min(u32::MAX as u64) as u32);
+                coverage.subtrees_scan_error = coverage
+                    .subtrees_scan_error
+                    .saturating_add(meta.stats.scan_errors.min(u32::MAX as u64) as u32);
+                if !meta.root_canonical.as_os_str().is_empty()
+                    && !coverage
+                        .roots_covered
+                        .iter()
+                        .any(|r| r.as_path() == meta.root_canonical.as_path())
+                {
+                    coverage.roots_covered.push(meta.root_canonical.clone());
+                }
+                entries_seen_total = entries_seen_total.saturating_add(meta.stats.entries_seen);
+                proc_seen = proc_seen.saturating_add(meta.proc.refs.len() as u64);
+                for r in meta.proc.refs.iter() {
+                    // Break at the cap BEFORE inserting (old semantics:
+                    // the 50k-th insert filled the vec, later refs were
+                    // never seen) — check before the dedup insert.
+                    if all_open_files.len() >= 50_000 {
+                        break;
+                    }
+                    let key = (r.pid, r.canonical.clone().unwrap_or_else(|| r.path.clone()));
+                    if seen_refs.insert(key) {
+                        all_open_files.push(r.clone());
                     }
                 }
+                if sweep_once.is_none() {
+                    sweep_once = Some((meta.fd_sweep_completed, meta.proc.region_sweep_completed));
+                }
+                // Scope snapshot: for later roots the scoped sweep
+                // carries the INHERITED flags and zero pids (old code
+                // overwrote wr.proc flags before scoping).
+                root_sched_fds = fold_fd;
+                root_sched_regions = fold_region;
+                root_pids_seen = fold_seen;
+                root_pids_denied = fold_denied;
+                root_canon_snap = meta.root_canonical.clone();
             } else {
-                StowawayScan::NotRun
-            };
+                let cand = match ev {
+                    StreamEvent::Candidate(c) => c,
+                    StreamEvent::Meta(_) => unreachable!(),
+                };
+                if sink_state.stop {
+                    return;
+                }
+                if sink_state.first_for_root {
+                    sink_state.first_for_root = false;
+                    scoped = Some(build_root_scoped(
+                        &all_open_files,
+                        &root_canon_snap,
+                        root_pids_seen,
+                        root_pids_denied,
+                        root_sched_fds,
+                        root_sched_regions,
+                    ));
+                }
+                let (decision_open_files, open_files_index, root_proc) = scoped.as_ref().unwrap();
+                // ---- classify (two-pass when descendant audit needed) -------
+                let age_days = cand
+                    .walk
+                    .newest_file_mtime
+                    .map(|t| collected_at.days_since(t).max(0.0));
+                let mut classification =
+                    classifier.classify(&cand.classify_input(&ctx.home, "macos", age_days, None));
+                if classification.requires_descendant_audit() {
+                    // GAP: bounded std::fs audit (no fd-relative subtree API
+                    // exported yet); fs_flags unavailable → empty.
+                    let report = audit_candidate_tree(
+                        &cand.walk.canonical,
+                        &classifier,
+                        &ctx.home,
+                        guardian.classify.descendant_audit_max_entries.max(1),
+                    );
+                    classification = classifier.classify(&cand.classify_input(
+                        &ctx.home,
+                        "macos",
+                        age_days,
+                        Some(report),
+                    ));
+                }
 
-            // ---- evidence bundle ---------------------------------------
-            let leases_refs: Vec<hmcm_core::LeaseRef> = lease_index
-                .iter()
-                .filter(|l| {
-                    let lp = &l.path;
-                    cand.walk.canonical.as_ref() == lp.as_path()
-                        || cand.walk.canonical.starts_with(lp)
-                })
-                .map(|l| hmcm_core::LeaseRef {
-                    owner: l.owner.clone(),
-                    session_id: l.session_id.clone(),
-                    expires_at: l.expires_at,
-                    state: "active".into(),
-                })
-                .collect();
-            let processes: Vec<hmcm_core::ProcessRef> = root_proc
-                .refs_touching(
-                    cand.walk
-                        .fingerprint
-                        .as_ref()
-                        .and_then(|f| f.identity)
-                        .map(|i| i.dev)
-                        .unwrap_or(0),
-                    cand.walk
-                        .fingerprint
-                        .as_ref()
-                        .and_then(|f| f.identity)
-                        .map(|i| i.ino)
-                        .unwrap_or(0),
-                    &cand.walk.canonical,
-                )
-                .into_iter()
-                .map(|r| hmcm_core::ProcessRef {
-                    pid: r.pid,
-                    start_time_ns: 0, // GAP: ProcPathRef lacks start_time
-                    boot_uuid: None,
-                    comm: String::new(),
-                    relation: match r.relation {
-                        hmcm_core::traits::ProcRelation::Cwd => VerdictProcRelation::CwdInside,
-                        hmcm_core::traits::ProcRelation::Fd => VerdictProcRelation::OpenFdInside,
-                        hmcm_core::traits::ProcRelation::Mmap => VerdictProcRelation::MmapInside,
-                        hmcm_core::traits::ProcRelation::Executable => {
-                            VerdictProcRelation::ExecutableInside
-                        }
-                        hmcm_core::traits::ProcRelation::Region => {
-                            VerdictProcRelation::RegionInside
-                        }
-                    },
-                })
-                .collect();
-
-            let bundle = assemble_evidence(EvidenceInputs {
-                walk: cand.walk,
-                classification: classification.clone(),
-                processes,
-                git: None, // GAP: worktree/git collector not wired (E7 bead)
-                leases: leases_refs,
-                coverage: coverage.clone(),
-                collected_at,
-            });
-
-            // ---- decide -----------------------------------------------
-            let assessment = class_assessment(&classification);
-            let ctx_d = DecisionCtx {
-                now: collected_at,
-                mode,
-                home: ctx.home.clone(),
-                admitted_roots: roots.clone(),
-                coverage: coverage.clone(),
-                suspended_categories: suspended.clone(),
-                // Roots the boot TCC probe found denied — the scoped
-                // "under TCC Files&Folders gating" set for the
-                // TccDenied veto (bead 186). Empty + fda=Some(false)
-                // still fail-closes all candidates (unknown scope).
-                tcc_gated_roots: coverage.tcc.folders_denied.clone(),
-                open_files: decision_open_files.clone(),
-                open_files_index: Some(open_files_index.clone()),
-                lease_index: lease_index.clone(),
-                stowaway,
-                worktree_state: None, // GAP: worktree collector (E7)
-                probe: PathProbe {
-                    exists: Some(true),
-                    identity_available: bundle.fingerprint.is_some(),
-                    canonical_ok: true,
-                    escapes_admitted_roots: hmcm_scan::veto::path_outside_admitted_roots(
-                        &bundle.canonical,
-                        &roots,
-                    ),
-                    no_symlink_components: true, // canonical is realpath-resolved
-                    ancestor_has_protect_marker: false, // GAP: .hmcm-protect scan
-                },
-                policy: policy_view.clone(),
-                // GAP: move-safety fact pipeline (rename probe, qroot
-                // resolution, per-volume facts) not assembled — UNCERTAIN
-                // candidates stay preserve-only this cycle.
-                quarantine_move_safe: false,
-                volume_avail_bytes: last_headroom_bytes(&ctx.shared),
-                volume_reserve_bytes: guardian.exec.volume_reserve_bytes,
-                fs_idle_days: guardian.classify.fs_idle_days as f64,
-                plan_referenced: plan_refs.contains(&bundle.canonical),
-                class: assessment.clone(),
-            };
-            let verdict = decide(&bundle, &ctx_d);
-
-            // Bead xir: stable candidate identity derived from the
-            // artifact's physical identity — the same tree across scans
-            // keeps the same cid, so a stored review approval (bound to
-            // cid + stable evidence hash) can be consumed by a later
-            // scan's plan. A replaced artifact (new ino/link_id) gets a
-            // new cid and the old approval cannot apply. Ledger records
-            // remain append-only; uniqueness across cycles comes from
-            // (cid, cycle) joins, not cid freshness.
-            let cid = stable_candidate_id(&bundle);
-            let bundle_json_res = bundle_to_json(&bundle);
-            let bundle_json = bundle_json_res
-                .as_ref()
-                .map(|v| v.clone())
-                .unwrap_or(Value::Null);
-            let evidence_hash = sha256_hex(bundle_json.to_string().as_bytes());
-            // Fields needed after `bundle` moves into candidates_out.
-            let bundle_canon = bundle.canonical.clone();
-            let bundle_fp = bundle.fingerprint.clone();
-            let bundle_bytes = bundle.allocated_bytes;
-
-            // 54y step 2 consumption gate: a review-required candidate
-            // enters a plan ONLY with a stored Approved outcome whose
-            // binding matches a recomputation from THIS bundle+verdict,
-            // inside both TTLs, and a fresh decide() re-pass yielding the
-            // same tier/vetoes. Any failure → skip ReviewPartial. The
-            // gate is read-only — approval never mutates the Verdict.
-            let review_gate_failed = verdict.requires_review != ReviewLevel::None
-                && !review_approved_for(
-                    &ctx.store,
-                    &bundle,
-                    &verdict,
-                    &assessment,
-                    &cid,
-                    &policy_version,
-                    &ctx.guardian.review,
-                    collected_at,
-                );
-            // Plan item ONLY for safe_eligible candidates with a
-            // constructible op (fingerprint required).
-            if verdict.tier == hmcm_core::Tier::Safe && verdict.safe_eligible && !review_gate_failed
-            {
-                // Bead 806 (P0): a ToolPrune-classified candidate must
-                // NEVER become a generic DeleteTree — tool-native caches
-                // (pnpm store, npm cacache, bun cache) are only safe to
-                // prune through the tool itself. If no typed
-                // PruneToolCache op can be constructed, skip honestly.
-                let tool_prune = matches!(
-                    classification.action,
-                    Some(classify::AdapterAction::ToolPrune)
-                );
-                if tool_prune {
-                    match build_tool_prune_op(
-                        &classification,
-                        &bundle_canon,
-                        &bundle_fp.clone().expect("fp"),
+                // ---- stowaway scan (sacred markers inside the tree) ---------
+                // Runs the real fd-relative walk; budgeted + fail-closed.
+                // Only for dir candidates the classifier calls Candidate —
+                // Protected/ReportOnly/Unknown never reach mutation paths.
+                let stowaway = if classification.outcome == ClassOutcome::Candidate
+                    && cand.walk.kind == EntryKind::Dir
+                {
+                    let prov = |e: &AuditEntry| {
+                        audit_provenance(e, &cand.walk.canonical, &classifier, &ctx.home)
+                    };
+                    match stowaway::stowaway_scan(
+                        ctx.fs.as_ref(),
+                        &cand.walk.canonical,
+                        &stowaway_cfg,
+                        Some(&prov),
                     ) {
-                        Ok(op) => plan_items.push(PlanItem {
+                        Ok(rep) => rep.scan,
+                        Err(e) => {
+                            warnings.push(format!(
+                                "stowaway {} failed: {e}",
+                                cand.walk.canonical.display()
+                            ));
+                            StowawayScan::BudgetExhausted // fail closed
+                        }
+                    }
+                } else {
+                    StowawayScan::NotRun
+                };
+
+                // ---- evidence bundle ---------------------------------------
+                let leases_refs: Vec<hmcm_core::LeaseRef> = lease_index
+                    .iter()
+                    .filter(|l| {
+                        let lp = &l.path;
+                        cand.walk.canonical.as_ref() == lp.as_path()
+                            || cand.walk.canonical.starts_with(lp)
+                    })
+                    .map(|l| hmcm_core::LeaseRef {
+                        owner: l.owner.clone(),
+                        session_id: l.session_id.clone(),
+                        expires_at: l.expires_at,
+                        state: "active".into(),
+                    })
+                    .collect();
+                let processes: Vec<hmcm_core::ProcessRef> = root_proc
+                    .refs_touching(
+                        cand.walk
+                            .fingerprint
+                            .as_ref()
+                            .and_then(|f| f.identity)
+                            .map(|i| i.dev)
+                            .unwrap_or(0),
+                        cand.walk
+                            .fingerprint
+                            .as_ref()
+                            .and_then(|f| f.identity)
+                            .map(|i| i.ino)
+                            .unwrap_or(0),
+                        &cand.walk.canonical,
+                    )
+                    .into_iter()
+                    .map(|r| hmcm_core::ProcessRef {
+                        pid: r.pid,
+                        start_time_ns: 0, // GAP: ProcPathRef lacks start_time
+                        boot_uuid: None,
+                        comm: String::new(),
+                        relation: match r.relation {
+                            hmcm_core::traits::ProcRelation::Cwd => VerdictProcRelation::CwdInside,
+                            hmcm_core::traits::ProcRelation::Fd => {
+                                VerdictProcRelation::OpenFdInside
+                            }
+                            hmcm_core::traits::ProcRelation::Mmap => {
+                                VerdictProcRelation::MmapInside
+                            }
+                            hmcm_core::traits::ProcRelation::Executable => {
+                                VerdictProcRelation::ExecutableInside
+                            }
+                            hmcm_core::traits::ProcRelation::Region => {
+                                VerdictProcRelation::RegionInside
+                            }
+                        },
+                    })
+                    .collect();
+
+                let bundle = assemble_evidence(EvidenceInputs {
+                    walk: cand.walk,
+                    classification: classification.clone(),
+                    processes,
+                    git: None, // GAP: worktree/git collector not wired (E7 bead)
+                    leases: leases_refs,
+                    coverage: coverage.clone(),
+                    collected_at,
+                });
+
+                // ---- decide -----------------------------------------------
+                let assessment = class_assessment(&classification);
+                let ctx_d = DecisionCtx {
+                    now: collected_at,
+                    mode,
+                    home: ctx.home.clone(),
+                    admitted_roots: roots.clone(),
+                    coverage: coverage.clone(),
+                    suspended_categories: suspended.clone(),
+                    // Roots the boot TCC probe found denied — the scoped
+                    // "under TCC Files&Folders gating" set for the
+                    // TccDenied veto (bead 186). Empty + fda=Some(false)
+                    // still fail-closes all candidates (unknown scope).
+                    tcc_gated_roots: coverage.tcc.folders_denied.clone(),
+                    open_files: decision_open_files.clone(),
+                    open_files_index: Some(open_files_index.clone()),
+                    lease_index: lease_index.clone(),
+                    stowaway,
+                    worktree_state: None, // GAP: worktree collector (E7)
+                    probe: PathProbe {
+                        exists: Some(true),
+                        identity_available: bundle.fingerprint.is_some(),
+                        canonical_ok: true,
+                        escapes_admitted_roots: hmcm_scan::veto::path_outside_admitted_roots(
+                            &bundle.canonical,
+                            &roots,
+                        ),
+                        no_symlink_components: true, // canonical is realpath-resolved
+                        ancestor_has_protect_marker: false, // GAP: .hmcm-protect scan
+                    },
+                    policy: policy_view.clone(),
+                    // GAP: move-safety fact pipeline (rename probe, qroot
+                    // resolution, per-volume facts) not assembled — UNCERTAIN
+                    // candidates stay preserve-only this cycle.
+                    quarantine_move_safe: false,
+                    volume_avail_bytes: last_headroom_bytes(&ctx.shared),
+                    volume_reserve_bytes: guardian.exec.volume_reserve_bytes,
+                    fs_idle_days: guardian.classify.fs_idle_days as f64,
+                    plan_referenced: plan_refs.contains(&bundle.canonical),
+                    class: assessment.clone(),
+                };
+                let verdict = decide(&bundle, &ctx_d);
+
+                // Bead xir: stable candidate identity derived from the
+                // artifact's physical identity — the same tree across scans
+                // keeps the same cid, so a stored review approval (bound to
+                // cid + stable evidence hash) can be consumed by a later
+                // scan's plan. A replaced artifact (new ino/link_id) gets a
+                // new cid and the old approval cannot apply. Ledger records
+                // remain append-only; uniqueness across cycles comes from
+                // (cid, cycle) joins, not cid freshness.
+                let cid = stable_candidate_id(&bundle);
+                let bundle_json_res = bundle_to_json(&bundle);
+                let bundle_json = bundle_json_res
+                    .as_ref()
+                    .map(|v| v.clone())
+                    .unwrap_or(Value::Null);
+                let evidence_hash = sha256_hex(bundle_json.to_string().as_bytes());
+                // Fields needed after `bundle` moves into candidates_out.
+                let bundle_canon = bundle.canonical.clone();
+                let bundle_fp = bundle.fingerprint.clone();
+                let bundle_bytes = bundle.allocated_bytes;
+
+                // 54y step 2 consumption gate: a review-required candidate
+                // enters a plan ONLY with a stored Approved outcome whose
+                // binding matches a recomputation from THIS bundle+verdict,
+                // inside both TTLs, and a fresh decide() re-pass yielding the
+                // same tier/vetoes. Any failure → skip ReviewPartial. The
+                // gate is read-only — approval never mutates the Verdict.
+                let review_gate_failed = verdict.requires_review != ReviewLevel::None
+                    && !review_approved_for(
+                        &ctx.store,
+                        &bundle,
+                        &verdict,
+                        &assessment,
+                        &cid,
+                        &policy_version,
+                        &ctx.guardian.review,
+                        collected_at,
+                    );
+                // Plan item ONLY for safe_eligible candidates with a
+                // constructible op (fingerprint required).
+                if verdict.tier == hmcm_core::Tier::Safe
+                    && verdict.safe_eligible
+                    && !review_gate_failed
+                {
+                    // Bead 806 (P0): a ToolPrune-classified candidate must
+                    // NEVER become a generic DeleteTree — tool-native caches
+                    // (pnpm store, npm cacache, bun cache) are only safe to
+                    // prune through the tool itself. If no typed
+                    // PruneToolCache op can be constructed, skip honestly.
+                    let tool_prune = matches!(
+                        classification.action,
+                        Some(classify::AdapterAction::ToolPrune)
+                    );
+                    if tool_prune {
+                        match build_tool_prune_op(
+                            &classification,
+                            &bundle_canon,
+                            &bundle_fp.clone().expect("fp"),
+                        ) {
+                            Ok(op) => plan_items.push(PlanItem {
+                                candidate_id: cid.clone(),
+                                op,
+                                tier: verdict.tier,
+                                size_bytes: bundle_bytes,
+                                evidence_hash: evidence_hash.clone(),
+                                volume: Some(bundle.volume.clone()),
+                            }),
+                            Err((reason, detail)) => skipped.push(SkippedItem {
+                                candidate_id: cid.clone(),
+                                path: bundle_canon.clone(),
+                                reason,
+                                detail,
+                            }),
+                        }
+                    } else if let Some(fp) = bundle_fp.clone() {
+                        let op = CleanOp::DeleteTree {
+                            path: bundle_canon.clone(),
+                            fingerprint: fp,
+                            deletion_unit: DeletionUnit::WholeTree,
+                            partial_policy: PartialPolicy::AbortAll,
+                            max_entries: guardian.scan.max_entries_per_dir.min(u32::MAX as u64)
+                                as u32,
+                            expected_min_bytes: 0,
+                        };
+                        plan_items.push(PlanItem {
                             candidate_id: cid.clone(),
                             op,
                             tier: verdict.tier,
                             size_bytes: bundle_bytes,
                             evidence_hash: evidence_hash.clone(),
+                            // q90: scan-time volume identity from the bundle.
                             volume: Some(bundle.volume.clone()),
-                        }),
-                        Err((reason, detail)) => skipped.push(SkippedItem {
+                        });
+                    } else {
+                        skipped.push(SkippedItem {
                             candidate_id: cid.clone(),
                             path: bundle_canon.clone(),
-                            reason,
-                            detail,
-                        }),
+                            reason: hmcm_core::SkipReason::IdentityUnavailable,
+                            detail: "no fingerprint — cannot build op".into(),
+                        });
                     }
-                } else if let Some(fp) = bundle_fp.clone() {
-                    let op = CleanOp::DeleteTree {
-                        path: bundle_canon.clone(),
-                        fingerprint: fp,
-                        deletion_unit: DeletionUnit::WholeTree,
-                        partial_policy: PartialPolicy::AbortAll,
-                        max_entries: guardian.scan.max_entries_per_dir.min(u32::MAX as u64) as u32,
-                        expected_min_bytes: 0,
+                } else {
+                    let reason = if review_gate_failed {
+                        SkipReason::ReviewPartial
+                    } else {
+                        verdict
+                            .vetoes
+                            .first()
+                            .copied()
+                            .unwrap_or(hmcm_core::SkipReason::ProtectedClass)
                     };
-                    plan_items.push(PlanItem {
-                        candidate_id: cid.clone(),
-                        op,
-                        tier: verdict.tier,
-                        size_bytes: bundle_bytes,
-                        evidence_hash: evidence_hash.clone(),
-                        // q90: scan-time volume identity from the bundle.
-                        volume: Some(bundle.volume.clone()),
-                    });
-                } else {
                     skipped.push(SkippedItem {
-                        candidate_id: cid.clone(),
-                        path: bundle_canon.clone(),
-                        reason: hmcm_core::SkipReason::IdentityUnavailable,
-                        detail: "no fingerprint — cannot build op".into(),
-                    });
-                }
-            } else {
-                let reason = if review_gate_failed {
-                    SkipReason::ReviewPartial
-                } else {
-                    verdict
-                        .vetoes
-                        .first()
-                        .copied()
-                        .unwrap_or(hmcm_core::SkipReason::ProtectedClass)
-                };
-                skipped.push(SkippedItem {
                     candidate_id: cid.clone(),
                     path: bundle_canon.clone(),
                     reason,
@@ -2811,97 +2901,126 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                         verdict.basis.clone()
                     },
                 });
-            }
+                }
 
-            // ---- sgv: stream ledger persistence ----------------------
-            // Build the three payloads while bundle/verdict are alive,
-            // buffer one chunk, flush staleness-checked. A superseded
-            // cycle can leave <=PERSIST_CHUNK orphaned rows tagged with
-            // its cycle_id (documented delta vs old all-or-nothing).
-            candidates_total += 1;
-            for veto in &verdict.vetoes {
-                *veto_hist.entry(veto.as_str().to_string()).or_insert(0) += 1;
-            }
-            if ev_len >= 4096 {
-                ev_len = 0;
-                ev_cleared = true;
-                ev_deque.clear();
-                rev_deque.clear();
-            }
-            if let Ok(j) = &bundle_json_res {
-                ev_deque.push_back((cid.clone(), j.clone()));
-                ev_len += 1;
-            }
-            rev_deque.push_back((
-                cid.clone(),
-                bundle.clone(),
-                verdict.clone(),
-                assessment.clone(),
-            ));
-            let mut cv = to_ledger_candidate(&bundle, &verdict, &cid, "");
-            if let Some(o) = cv.as_object_mut() {
-                o.insert("cycle_id".into(), json!(ctx.cycle_id));
-                o.insert("scan_kind".into(), json!(format!("{:?}", ctx.kind)));
-                o.insert("mode".into(), json!(mode.as_str()));
-                o.insert("policy_version".into(), json!(policy_version));
-            }
-            let cand_map = cv.as_object().cloned().unwrap_or_default();
-            let dec_row = hmcm_store::rows::DecisionRow {
-                ts: collected_at,
-                cycle_id: ctx.cycle_id,
-                candidate_id: cid.clone(),
-                tier: verdict.tier,
-                action: if verdict.safe_eligible {
-                    "plan"
-                } else {
-                    "skip"
+                // ---- sgv: stream ledger persistence ----------------------
+                // Build the three payloads while bundle/verdict are alive,
+                // buffer one chunk, flush staleness-checked. A superseded
+                // cycle can leave <=PERSIST_CHUNK orphaned rows tagged with
+                // its cycle_id (documented delta vs old all-or-nothing).
+                candidates_total += 1;
+                for veto in &verdict.vetoes {
+                    *veto_hist.entry(veto.as_str().to_string()).or_insert(0) += 1;
                 }
-                .into(),
-                op_kind: None,
-                policy_version: policy_version.clone(),
-                mode: mode.as_str().into(),
-                reason_codes: verdict
-                    .vetoes
-                    .iter()
-                    .map(|v| v.as_str().to_string())
-                    .collect(),
-            };
-            let mut dm = Map::new();
-            dm.insert("candidate_id".into(), json!(cid));
-            dm.insert("cycle_id".into(), json!(ctx.cycle_id));
-            dm.insert("tier".into(), json!(verdict.tier.as_str()));
-            dm.insert(
-                "action".into(),
-                json!(if verdict.safe_eligible {
-                    "plan"
-                } else {
-                    "skip"
-                }),
-            );
-            dm.insert("policy_version".into(), json!(policy_version));
-            dm.insert("mode".into(), json!(mode.as_str()));
-            dm.insert(
-                "reason_codes".into(),
-                json!(verdict
-                    .vetoes
-                    .iter()
-                    .map(|v| v.as_str().to_string())
-                    .collect::<Vec<_>>()),
-            );
-            pending_ledger.push((cand_map, dec_row, dm));
-            if pending_ledger.len() >= PERSIST_CHUNK {
-                // Cycles::accept is &self — read-only staleness probe;
-                // a newer cycle issued mid-scan discards the rest.
-                let current = ctx
-                    .shared
-                    .lock()
-                    .map(|s| s.cycles.accept(ctx.cycle_id))
-                    .unwrap_or(false);
-                if !current {
-                    break 'roots;
+                if ev_len >= 4096 {
+                    ev_len = 0;
+                    ev_cleared = true;
+                    ev_deque.clear();
+                    rev_deque.clear();
                 }
-                flush_pending(&mut pending_ledger)?;
+                if let Ok(j) = &bundle_json_res {
+                    ev_deque.push_back((cid.clone(), j.clone()));
+                    ev_len += 1;
+                }
+                rev_deque.push_back((
+                    cid.clone(),
+                    bundle.clone(),
+                    verdict.clone(),
+                    assessment.clone(),
+                ));
+                let mut cv = to_ledger_candidate(&bundle, &verdict, &cid, "");
+                if let Some(o) = cv.as_object_mut() {
+                    o.insert("cycle_id".into(), json!(ctx.cycle_id));
+                    o.insert("scan_kind".into(), json!(format!("{:?}", ctx.kind)));
+                    o.insert("mode".into(), json!(mode.as_str()));
+                    o.insert("policy_version".into(), json!(policy_version));
+                }
+                let cand_map = cv.as_object().cloned().unwrap_or_default();
+                let dec_row = hmcm_store::rows::DecisionRow {
+                    ts: collected_at,
+                    cycle_id: ctx.cycle_id,
+                    candidate_id: cid.clone(),
+                    tier: verdict.tier,
+                    action: if verdict.safe_eligible {
+                        "plan"
+                    } else {
+                        "skip"
+                    }
+                    .into(),
+                    op_kind: None,
+                    policy_version: policy_version.clone(),
+                    mode: mode.as_str().into(),
+                    reason_codes: verdict
+                        .vetoes
+                        .iter()
+                        .map(|v| v.as_str().to_string())
+                        .collect(),
+                };
+                let mut dm = Map::new();
+                dm.insert("candidate_id".into(), json!(cid));
+                dm.insert("cycle_id".into(), json!(ctx.cycle_id));
+                dm.insert("tier".into(), json!(verdict.tier.as_str()));
+                dm.insert(
+                    "action".into(),
+                    json!(if verdict.safe_eligible {
+                        "plan"
+                    } else {
+                        "skip"
+                    }),
+                );
+                dm.insert("policy_version".into(), json!(policy_version));
+                dm.insert("mode".into(), json!(mode.as_str()));
+                dm.insert(
+                    "reason_codes".into(),
+                    json!(verdict
+                        .vetoes
+                        .iter()
+                        .map(|v| v.as_str().to_string())
+                        .collect::<Vec<_>>()),
+                );
+                pending_ledger.push((cand_map, dec_row, dm));
+                if pending_ledger.len() >= PERSIST_CHUNK {
+                    // Cycles::accept is &self — read-only staleness probe;
+                    // a newer cycle issued mid-scan discards the rest. In
+                    // streaming mode the sink cannot stop the walk, so set
+                    // the abort flag and let the sink drain unprocessed.
+                    let current = ctx
+                        .shared
+                        .lock()
+                        .map(|s| s.cycles.accept(ctx.cycle_id))
+                        .unwrap_or(false);
+                    if !current {
+                        abort_cycle = Some(format!(
+                            "cycle {} superseded — result discarded",
+                            ctx.cycle_id
+                        ));
+                        sink_state.stop = true;
+                        return;
+                    }
+                    if let Err(e) = flush_pending(&mut pending_ledger) {
+                        abort_cycle = Some(e);
+                        sink_state.stop = true;
+                    }
+                }
             }
+        };
+        // This root drained (or aborted): run the streaming walk now.
+        // `process_candidate` is the sink; `on_meta` folds coverage and
+        // the open-file index before the first candidate is emitted.
+        let walk_res = scan_root_streaming(
+            ctx.fs.as_ref(),
+            Some(ctx.vol.as_ref()),
+            Some(ctx.proc.as_ref()),
+            &root_for_walk,
+            &wcfg,
+            &*ctx.clock,
+            handle_event,
+        );
+        if let Err(e) = walk_res {
+            warnings.push(format!("scan_root {} failed: {e}", root.display()));
+        }
+        if let Some(e) = abort_cycle.take() {
+            return Err(e);
         }
     }
 
@@ -5973,5 +6092,185 @@ mod tests {
         let mut add = base.clone();
         add.push(row(1, 3, "/r/c", 3));
         assert_ne!(fp, sweep_rows_fingerprint(&add));
+    }
+    // ---- bead sgv (production wiring): streaming scan_cycle --------------
+    //
+    // Drives the REAL scan_cycle over a FakeFs tree larger than the
+    // persist chunk (8192). Proves every walk entry is processed exactly
+    // once in walk order, the ledger carries candidate+decision records
+    // 1:1 in that order, and observe mode persists no plan.
+    #[test]
+    fn scan_cycle_streams_candidates_in_bounded_chunks() {
+        use hmcm_scan::adapters::builtin_adapters;
+        use hmcm_testkit::fakeclock::ManualClock;
+        use hmcm_testkit::fakefs::FakeFs;
+        use hmcm_testkit::mocks::{MockProcOps, MockVolumeOps};
+
+        const FILES: usize = 9000;
+        let fs = FakeFs::new();
+        fs.insert_dir("/scan");
+        fs.insert_dir("/scan/proj");
+        fs.insert_dir("/scan/proj/target");
+        for i in 0..FILES {
+            fs.insert_file(format!("/scan/proj/target/f{i}"), b"x");
+        }
+        fs.insert_dir("/scan/cache");
+        fs.insert_file("/scan/cache/a--1.0.bottle.tar.gz", b"x");
+        let total_entries = FILES + 5;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock: SharedClock = Arc::new(ManualClock::new(1_000, 1_700_000_000_000));
+        let (store, _) = hmcm_store::Store::open(dir.path(), clock.clone()).unwrap();
+
+        let shared = Arc::new(Mutex::new(DaemonShared {
+            scheduler: SchedulerState::new(0),
+            cycles: CycleTracker::new(),
+            dirty: DirtyRoots::new(8),
+            pause: PauseSet::default(),
+            policy: Policy::observe_only(),
+            forecasters: ForecasterPool::new(ForecastConfig::default()),
+            last_trigger: Trigger::Clear,
+            pressure_snapshot: None,
+            last_pressure_level: None,
+            degraded: DegradationLevel::Normal,
+            monitor: MonitorState::new(),
+            plans: VecDeque::new(),
+            rejected_plans: HashSet::new(),
+            evidence: HashMap::new(),
+            review_bundles: HashMap::new(),
+            plan_referenced: HashSet::new(),
+            cancels: HashMap::new(),
+            scan_history: VecDeque::new(),
+            last_scan: None,
+            open_files: Vec::new(),
+            open_files_mono_ms: 0,
+            open_files_complete: false,
+            backpressure_events: 0,
+            recovery: None,
+            admitted_roots: vec![PathBuf::from("/scan")],
+            exclude_roots: Vec::new(),
+            manual_scan_roots: VecDeque::new(),
+            tcc_fda: Some(false),
+            tcc_folders_denied: Vec::new(),
+            telemetry_retention_ms: 30 * 24 * 3600 * 1000,
+            last_ledger_maintenance_mono: 0,
+            last_wal_checkpoint_mono: 0,
+            review_token_day: -1,
+            review_tokens_today: 0,
+            review_in_flight: 0,
+        }));
+        let cycle_id = shared.lock().unwrap().cycles.issue();
+        let leases = Arc::new(Mutex::new(LeaseManager::in_memory(
+            AgentLeaseConfig {
+                default_ttl: Duration::from_secs(3600),
+                max_ttl: Duration::from_secs(86400),
+                heartbeat_debounce: Duration::from_secs(10),
+                sweep_interval: Duration::from_secs(60),
+                grace_after_expiry: Duration::from_secs(86400),
+            },
+            clock.clone(),
+        )));
+        let mut guardian = GuardianConfig::default();
+        guardian.scan.max_walk_entries_per_pass = FILES as u64 + 100;
+        let ctx = ScanCtx {
+            shared: shared.clone(),
+            store: std::mem::ManuallyDrop::new(store.clone()),
+            reviews: Arc::new(ReviewQueue::new(4)),
+            clock: clock.clone(),
+            fs: Arc::new(fs.clone()),
+            vol: Arc::new(MockVolumeOps::new()),
+            proc: Arc::new(MockProcOps::new()),
+            leases,
+            adapters: builtin_adapters(),
+            guardian,
+            home: PathBuf::from("/home/test-user"),
+            notify: Arc::new(NotifyDispatcher::new(
+                Box::new(crate::notify_dispatch::MemThrottleStore::default()),
+                Box::new(crate::notify_dispatch::NullLedger),
+            )),
+            events: EventBus::new(),
+            cycle_id,
+            kind: ScanKind::Manual,
+            roots: vec![PathBuf::from("/scan")],
+            full: true,
+        };
+
+        // Reference order from the materializing scan_root on the same tree.
+        let reference: Vec<PathBuf> = {
+            let vol = MockVolumeOps::new();
+            let proc = MockProcOps::new();
+            let res = hmcm_scan::walker::scan_root(
+                &fs,
+                Some(&vol),
+                Some(&proc),
+                Path::new("/scan"),
+                &WalkConfig::default(),
+                &ManualClock::default(),
+            )
+            .expect("reference scan");
+            assert_eq!(res.candidates.len(), total_entries);
+            res.candidates
+                .iter()
+                .map(|c| c.walk.canonical.to_path_buf())
+                .collect()
+        };
+
+        let join = std::thread::spawn(move || scan_cycle(ctx));
+        let summary = join.join().unwrap().expect("scan_cycle");
+        assert_eq!(
+            summary["candidates"].as_u64().unwrap(),
+            total_entries as u64
+        );
+        assert_eq!(summary["roots"].as_u64().unwrap(), 1);
+
+        let ledger = hmcm_store::ledger::Ledger::open(&dir.path().join("ledger")).unwrap();
+        let wall = clock.wall().as_millis();
+        let recs = ledger
+            .read_range(wall - 60_000, wall + 60_000, &["candidate", "decision"])
+            .expect("ledger read");
+        let cand_recs: Vec<&hmcm_store::ledger::LedgerRecord> =
+            recs.iter().filter(|r| r.kind == "candidate").collect();
+        let dec_recs: Vec<&hmcm_store::ledger::LedgerRecord> =
+            recs.iter().filter(|r| r.kind == "decision").collect();
+        assert_eq!(cand_recs.len(), total_entries, "candidate records");
+        assert_eq!(dec_recs.len(), total_entries, "decision records");
+        assert_eq!(recs.len(), 2 * total_entries);
+        // Per-kind order must match: decisions follow candidates 1:1.
+        let dec_ids: Vec<Option<&str>> = dec_recs
+            .iter()
+            .map(|r| r.payload.get("candidate_id").and_then(Value::as_str))
+            .collect();
+        let cand_ids: Vec<Option<&str>> = cand_recs
+            .iter()
+            .map(|r| r.payload.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            dec_ids, cand_ids,
+            "decision order must match candidate order"
+        );
+        // NOTE: scan_persist_ledger partitions each chunk into
+        // telemetry (candidates) then authoritative (decisions), so the
+        // merged stream is NOT strictly pairwise — per-kind order is the
+        // invariant (asserted above via dec_ids == cand_ids).
+        let ledger_paths: Vec<PathBuf> = cand_recs
+            .iter()
+            .map(|r| PathBuf::from(r.payload.get("path").and_then(Value::as_str).unwrap()))
+            .collect();
+        assert_eq!(
+            ledger_paths, reference,
+            "ledger order must equal walk order"
+        );
+        let uniq: std::collections::HashSet<&PathBuf> = ledger_paths.iter().collect();
+        assert_eq!(uniq.len(), total_entries);
+        assert!(cand_recs
+            .iter()
+            .all(|r| r.payload.get("cycle_id").and_then(Value::as_u64) == Some(cycle_id)));
+
+        assert!(shared.lock().unwrap().plans.is_empty());
+        let plans = ledger
+            .read_range(wall - 60_000, wall + 60_000, &["plan"])
+            .expect("plan read");
+        assert!(plans.is_empty(), "observe mode must not persist plans");
+        store.shutdown();
     }
 }

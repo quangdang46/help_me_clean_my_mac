@@ -614,12 +614,41 @@ pub const CANDIDATE_HEAP_CEILING_BYTES: usize = std::mem::size_of::<WalkedCandid
 /// walk never holds more than this many candidates in memory.
 pub const CANDIDATE_BATCH_SIZE: usize = 8192;
 
+/// One event from a streaming scan ([`scan_root_streaming`]). The daemon
+/// folds coverage and the open-file index from `Meta` before the first
+/// `Candidate` is classified — its per-candidate evidence is built from
+/// that sweep. `proc` is owned by the event so the caller can abridge
+/// the sweep (keep only the first root's full sweep) exactly as the old
+/// post-`scan_root` code did.
+#[allow(clippy::large_enum_variant)] // WalkedCandidate is the per-item payload; boxing it would heap-allocate every candidate.
+pub enum StreamEvent {
+    /// Emitted once per root, before any candidate: canonical root,
+    /// walk stats, and this root's process/open-file sweep.
+    Meta(Box<BatchedMeta>),
+    /// One walked candidate, in DFS order, exactly once.
+    Candidate(WalkedCandidate),
+}
+
+/// Metadata carried by the first [`StreamEvent::Meta`] of a streaming
+/// scan: everything the caller needs to fold this root's coverage and
+/// proc sweep before the first candidate arrives.
+pub struct BatchedMeta {
+    /// Canonicalized scan root (display/context path).
+    pub root_canonical: PathBuf,
+    /// Walk statistics (entries seen, budget/error counters).
+    pub stats: WalkStats,
+    /// This root's process/open-file sweep.
+    pub proc: ProcSweep,
+    pub fd_sweep_completed: bool,
+}
+
 /// Scan `root` like [`scan_root`], but stream candidates to `sink` in
 /// bounded batches instead of materializing all of them in `WalkResult`.
 /// Coverage, events and stats are identical; candidates arrive in the
 /// same DFS order, exactly once each. `WalkResult.candidates` is empty.
 /// Safety: no writes, no path normalization beyond the walker's canonical
 /// display path, no verdict-tier or coverage accounting changes.
+///
 pub fn scan_root_batched(
     fs: &dyn FsOps,
     vol: Option<&dyn VolumeOps>,
@@ -628,6 +657,29 @@ pub fn scan_root_batched(
     cfg: &WalkConfig,
     clock: &dyn Clock,
     mut sink: impl FnMut(WalkedCandidate),
+) -> Result<WalkResult, HmcmError> {
+    scan_root_streaming(fs, vol, proc, root, cfg, clock, |ev| {
+        if let StreamEvent::Candidate(c) = ev {
+            sink(c);
+        }
+    })
+}
+
+/// Scan `root` like [`scan_root`], streaming [`StreamEvent`]s to `sink`:
+/// one `Meta` first (coverage + proc sweep), then candidates in DFS
+/// order. The returned `WalkResult` carries the final sweep as built by
+/// the walker (the daemon's keep-first-sweep abbreviation is applied to
+/// its own copies, not this result). Use this when per-candidate work
+/// needs the sweep folded first — the daemon scan path.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_root_streaming(
+    fs: &dyn FsOps,
+    vol: Option<&dyn VolumeOps>,
+    proc: Option<&dyn ProcOps>,
+    root: &Path,
+    cfg: &WalkConfig,
+    clock: &dyn Clock,
+    mut sink: impl FnMut(StreamEvent),
 ) -> Result<WalkResult, HmcmError> {
     let collected_at = clock.wall();
     let canon = fs.canonicalize(root)?;
@@ -648,6 +700,14 @@ pub fn scan_root_batched(
     aggregate(&mut entries);
 
     let proc_sweep = collect_proc(proc, cfg, &mut events, &mut stats);
+    // First event: the caller folds coverage / open-file refs from this
+    // root's sweep before classifying the first emitted candidate.
+    sink(StreamEvent::Meta(Box::new(BatchedMeta {
+        root_canonical: canon.clone(),
+        stats: stats.clone(),
+        fd_sweep_completed: proc_sweep.fd_sweep_completed,
+        proc: proc_sweep.clone(),
+    })));
     let mut resolver = VolumeResolver::new(fs, vol);
     let mut batch = Vec::with_capacity(CANDIDATE_BATCH_SIZE);
     build_candidates_into(
@@ -660,13 +720,13 @@ pub fn scan_root_batched(
             batch.push(cand);
             if batch.len() == CANDIDATE_BATCH_SIZE {
                 for cand in batch.drain(..) {
-                    sink(cand);
+                    sink(StreamEvent::Candidate(cand));
                 }
             }
         },
     );
     for cand in batch {
-        sink(cand);
+        sink(StreamEvent::Candidate(cand));
     }
     let fd_sweep_completed = proc_sweep.fd_sweep_completed;
     Ok(WalkResult {
