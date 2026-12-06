@@ -47,6 +47,9 @@ pub const FD_BUDGET_FRACTION: f64 = 0.80;
 /// Ledger size thresholds.
 pub const LEDGER_GC_BYTES: u64 = 400 * 1024 * 1024;
 pub const LEDGER_DEGRADE_RETENTION_BYTES: u64 = 512 * 1024 * 1024;
+/// Above the active-cap target the backlog is no longer controlled by
+/// normal archival; escalate from retention-only degradation to throttled.
+pub const LEDGER_THROTTLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Degraded telemetry retention: 7 days (spec §47).
 pub const DEGRADED_RETENTION_DAYS: u32 = 7;
 
@@ -210,9 +213,17 @@ impl MonitorState {
         }
 
         // ---- Ledger thresholds.
+        // 400MB => GC pass. 512MB => degrade telemetry retention to 7d
+        // (spec §47). >2GiB means the active-cap backlog is uncontrolled
+        // (cap target breached) so scans throttle until archival drains it.
+        // Between 512MB and 2GiB the retention action fires but the system
+        // remains within the configured cap — no scan-throttle/degraded
+        // status, otherwise normal operation can never be "normal".
         if s.ledger_bytes > LEDGER_DEGRADE_RETENTION_BYTES {
             actions.push(MonitorAction::DegradeTelemetryRetention);
-            level = level.max(DegradationLevel::Throttled);
+            if s.ledger_bytes > LEDGER_THROTTLE_BYTES {
+                level = level.max(DegradationLevel::Throttled);
+            }
         } else if s.ledger_bytes > LEDGER_GC_BYTES {
             actions.push(MonitorAction::TriggerDbGc);
         }
@@ -430,13 +441,21 @@ mod tests {
         let mut st = MonitorState::new();
         let mut s = base_sample();
         s.ledger_bytes = LEDGER_GC_BYTES + 1;
-        let (a, _) = st.evaluate(&s);
+        let (a, l) = st.evaluate(&s);
         assert!(a.contains(&MonitorAction::TriggerDbGc));
         assert!(!a.contains(&MonitorAction::DegradeTelemetryRetention));
+        assert_eq!(l, DegradationLevel::Normal);
+        // >512MB: degrade retention (spec §47); still within 2GiB cap => not throttled.
         s.ledger_bytes = LEDGER_DEGRADE_RETENTION_BYTES + 1;
-        let (a, _) = st.evaluate(&s);
+        let (a, l) = st.evaluate(&s);
         assert!(a.contains(&MonitorAction::DegradeTelemetryRetention));
         assert!(!a.contains(&MonitorAction::TriggerDbGc)); // else-if branch
+        assert_eq!(l, DegradationLevel::Normal);
+        // >2GiB cap target: archival backlog uncontrolled => throttle scans.
+        s.ledger_bytes = LEDGER_THROTTLE_BYTES + 1;
+        let (a, l) = st.evaluate(&s);
+        assert!(a.contains(&MonitorAction::DegradeTelemetryRetention));
+        assert_eq!(l, DegradationLevel::Throttled);
     }
 
     #[test]
