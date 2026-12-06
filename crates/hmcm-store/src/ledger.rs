@@ -798,23 +798,45 @@ fn read_segment(path: &Path, gz: bool) -> Result<Vec<LedgerRecord>, HmcmError> {
 /// parent dir — archive writes get the same durability bar as ledger
 /// appends (spec §22.1: archived, never deleted).
 fn gzip_segment_to(src: &Path, dst: &Path) -> Result<(), HmcmError> {
-    let input = File::open(src)?;
-    let out = crate::fsync::create_durable_file(dst)
-        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive create: {e}")))?;
-    let mut enc = GzEncoder::new(out, Compression::default());
-    let mut reader = std::io::BufReader::new(input);
-    std::io::copy(&mut reader, &mut enc)
-        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive gzip: {e}")))?;
-    let out = enc
-        .finish()
-        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive gzip finish: {e}")))?;
-    crate::fsync::fullfsync_file(&out)
-        .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive fsync: {e}")))?;
-    if let Some(dir) = dst.parent() {
+    // Write to a unique temp sibling first and rename only after the
+    // gzip stream is finished and fsynced. The previous direct-to-dst
+    // create_new left a truncated .gz at the final name when the
+    // process was replaced mid-archive (live segment 0374) — every
+    // later archive of that index then failed FileExists forever and
+    // the cap loop stopped at that segment. Rename-over is safe here:
+    // dst is replaced only by a complete gzip of the same source
+    // segment (a pre-existing dst can therefore only be such a
+    // truncated leftover; a complete prior archive implies the source
+    // was already removed by archive_segment).
+    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = dst
+        .file_name()
+        .map(|n| format!(".{}.tmp-{}", n.to_string_lossy(), std::process::id()))
+        .unwrap_or_else(|| ".ledger-archive.tmp".to_string());
+    let tmp = dir.join(tmp_name);
+    let result = (|| {
+        let input = File::open(src)?;
+        let out = crate::fsync::create_durable_file(&tmp)
+            .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive create: {e}")))?;
+        let mut enc = GzEncoder::new(out, Compression::default());
+        let mut reader = std::io::BufReader::new(input);
+        std::io::copy(&mut reader, &mut enc)
+            .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive gzip: {e}")))?;
+        let out = enc
+            .finish()
+            .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive gzip finish: {e}")))?;
+        crate::fsync::fullfsync_file(&out)
+            .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive fsync: {e}")))?;
+        std::fs::rename(&tmp, dst)
+            .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive rename: {e}")))?;
         crate::fsync::fullfsync_dir(dir)
             .map_err(|e| HmcmError::StoreUnhealthy(format!("ledger archive dir fsync: {e}")))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
 pub type LedgerHandle = std::sync::Arc<std::sync::Mutex<Ledger>>;
@@ -1099,6 +1121,41 @@ mod streaming_tests {
             0,
             "under cap is a no-op"
         );
+    }
+
+    #[test]
+    fn archive_replaces_truncated_gzip_leftover_at_destination() {
+        // Live ww25 follow-up: a process replaced mid-gzip left a
+        // truncated .gz at the final archive name while the plaintext
+        // source remained. Direct create_new then failed FileExists
+        // on every retry and wedged the cap loop at that segment.
+        // Archival must replace the leftover atomically with a
+        // complete gzip of the source.
+        let dir = tempfile::tempdir().unwrap();
+        ledger_with_one_record_per_segment(dir.path(), 2); // 0001 open
+        let archive_dir = dir.path().join("ledger.archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        std::fs::write(
+            archive_dir.join("ledger.0000.jsonl.gz"),
+            b"truncated-not-a-complete-gzip-stream",
+        )
+        .unwrap();
+
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let report = ledger.archive_to_size_cap(0).unwrap();
+        assert_eq!(report.segments_archived, 1);
+        assert!(
+            !dir.path().join("ledger.0000.jsonl").exists(),
+            "source removed after successful archive"
+        );
+        let recs = ledger
+            .read_range(i64::MIN, i64::MAX, &[kinds::CANDIDATE])
+            .unwrap();
+        let got: Vec<u64> = recs
+            .iter()
+            .map(|r| r.payload["i"].as_u64().unwrap())
+            .collect();
+        assert_eq!(got, vec![0, 1], "replaced archive is complete+readable");
     }
 
     #[test]
