@@ -274,18 +274,24 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
         // `carry` holds the not-yet-complete line prefix from the previous
         // (later) chunk; its bytes precede everything already scanned.
         let mut carry: Vec<u8> = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut end = size;
         while end > 0 {
             let start = end.saturating_sub(chunk_bytes);
             let len = (end - start) as usize;
+            // Reuse allocation: [chunk bytes][carry bytes].
+            buf.clear();
+            buf.resize(len + carry.len(), 0);
             if f.seek(SeekFrom::Start(start)).is_err() {
                 break;
             }
-            let mut chunk = vec![0u8; len];
-            if f.read_exact(&mut chunk).is_err() {
+            if f.read_exact(&mut buf[..len]).is_err() {
                 break;
             }
-            chunk.extend_from_slice(&carry);
+            if !carry.is_empty() {
+                buf[len..].copy_from_slice(&carry);
+            }
+            let chunk = &buf[..];
             // First piece is the line prefix split across the chunk boundary
             // (or the first line itself at file start). When more data
             // precedes this chunk, that prefix is carried to the next
@@ -296,7 +302,7 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
                     Some(p) => (p + 1, chunk[..p].to_vec()),
                     None => {
                         // Whole buffer is one incomplete line; keep carrying.
-                        carry = chunk;
+                        carry = chunk.to_vec();
                         end = start;
                         continue;
                     }
