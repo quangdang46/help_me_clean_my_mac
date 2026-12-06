@@ -378,9 +378,16 @@ pub fn disk_check(free_pct: f64, mount: &str) -> Check {
     }
 }
 
-/// sqlite check: WAL + NORMAL + fullfsync + quick_check ok. `rebuilt`
-/// flags that quick_check failed and the index was rebuilt from JSONL.
-pub fn sqlite_check(open_ok: bool, rebuilt: bool, err: Option<String>) -> Check {
+/// sqlite check: WAL + NORMAL + fullfsync + (quick_check ok when the
+/// checked open ran; `readonly_probe` means quick_check was skipped on
+/// the real multi-GB index). `rebuilt` flags that quick_check failed
+/// and the index was rebuilt from JSONL.
+pub fn sqlite_check(
+    open_ok: bool,
+    rebuilt: bool,
+    readonly_probe: bool,
+    err: Option<String>,
+) -> Check {
     if !open_ok {
         return Check::fail("sqlite", json!({"error": err.unwrap_or_default()}));
     }
@@ -390,7 +397,13 @@ pub fn sqlite_check(open_ok: bool, rebuilt: bool, err: Option<String>) -> Check 
             "journal_mode": "wal",
             "synchronous": "NORMAL",
             "fullfsync": "ON",
-            "quick_check": if rebuilt { "failed→rebuilt from JSONL" } else { "ok" },
+            "quick_check": if readonly_probe {
+                "skipped (read-only probe)"
+            } else if rebuilt {
+                "failed→rebuilt from JSONL"
+            } else {
+                "ok"
+            },
             // v2.1 P1.6: MUST state index-only semantics explicitly.
             "detail": "index-only; JSONL is authority",
         }),
@@ -519,33 +532,58 @@ fn platform_check() -> Check {
 }
 
 fn sqlite_probe(data_root: &Path) -> Check {
-    // Prefer the real index; create a temp probe db when absent so
-    // doctor works on a fresh install.
     let real = data_root.join("index.sqlite");
-    // Fresh-install probe db lives in a unique temp file (no tempfile dep
-    // in prod code); WAL sidecars are removed best-effort afterwards.
-    let tmp_path = (!real.exists()).then(|| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!(
-            "hmcm-doctor-probe-{}-{nanos}.sqlite",
-            std::process::id()
-        ))
-    });
-    let path = tmp_path.clone().unwrap_or(real);
-    let result = hmcm_store::Db::open(&path);
-    if let Some(p) = &tmp_path {
-        for suffix in ["", "-wal", "-shm"] {
-            let mut s = p.as_os_str().to_owned();
-            s.push(suffix);
-            let _ = std::fs::remove_file(std::path::PathBuf::from(s));
-        }
+    if real.exists() {
+        // Real multi-GB index: read-only probe only (bead 8o68) — the
+        // checked open's quick_check + schema writes stall doctor for
+        // ~90-150s. Cheap capability reads prove sqlite works; the
+        // report does not claim quick_check ran.
+        return sqlite_readonly_probe(&real);
+    }
+    // Fresh install: checked open on a temp probe db (tiny, fine).
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "hmcm-doctor-probe-{}-{nanos}.sqlite",
+        std::process::id()
+    ));
+    let result = hmcm_store::Db::open(&tmp);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut s = tmp.as_os_str().to_owned();
+        s.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(s));
     }
     match result {
-        Ok((_db, rebuilt)) => sqlite_check(true, rebuilt, None),
-        Err(e) => sqlite_check(false, false, Some(e.to_string())),
+        Ok((_db, rebuilt)) => sqlite_check(true, rebuilt, false, None),
+        Err(e) => sqlite_check(false, false, false, Some(e.to_string())),
+    }
+}
+
+/// Bounded wait for a WAL read snapshot; past this the probe fails
+/// fast instead of stalling behind a writer (bead 8o68 pattern).
+const SQLITE_PROBE_BUSY_TIMEOUT_MS: i64 = 250;
+
+fn sqlite_readonly_probe(path: &Path) -> Check {
+    let probe = (|| -> Result<(), String> {
+        let conn = hmcm_store::Db::open_readonly(path, SQLITE_PROBE_BUSY_TIMEOUT_MS)
+            .map_err(|e| e.to_string())?;
+        // Cheap capability/schema evidence only — no quick_check scan.
+        let objects: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if objects <= 0 {
+            return Err("no schema objects in read-only probe".to_string());
+        }
+        let _schema_version: i64 = conn
+            .query_row("PRAGMA schema_version", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match probe {
+        Ok(()) => sqlite_check(true, false, true, None),
+        Err(e) => sqlite_check(false, false, true, Some(e)),
     }
 }
 
@@ -1362,10 +1400,65 @@ mod tests {
 
     #[test]
     fn sqlite_check_documents_index_only() {
-        let c = sqlite_check(true, false, None);
+        let c = sqlite_check(true, false, false, None);
         let d = c.detail.unwrap();
         assert!(d.to_string().contains("index-only; JSONL is authority"));
-        assert!(sqlite_check(false, false, Some("boom".into())).ok == Some(false));
+        assert!(sqlite_check(false, false, false, Some("boom".into())).ok == Some(false));
+    }
+
+    #[test]
+    fn sqlite_readonly_probe_reports_skipped_quick_check() {
+        let c = sqlite_check(true, false, true, None);
+        assert_eq!(c.ok, Some(true));
+        assert_eq!(
+            c.detail.as_ref().unwrap()["quick_check"],
+            "skipped (read-only probe)"
+        );
+    }
+
+    // Bead 8o68: doctor's probe on an existing index is read-only —
+    // succeeds without writing (mtime/content unchanged) and does not
+    // claim quick_check ran.
+    #[test]
+    fn sqlite_probe_existing_db_is_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.sqlite");
+        {
+            let (db, _) = hmcm_store::Db::open(&db_path).unwrap();
+            db.conn()
+                .execute("INSERT INTO meta (key, value) VALUES ('k','v')", [])
+                .unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+        let mtime = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+
+        let c = sqlite_probe(dir.path());
+        assert_eq!(c.ok, Some(true), "detail: {:?}", c.detail);
+        assert_eq!(
+            c.detail.as_ref().unwrap()["quick_check"],
+            "skipped (read-only probe)"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            before,
+            "read-only probe must not write the index"
+        );
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().modified().unwrap(),
+            mtime,
+            "read-only probe must not touch the index mtime"
+        );
+    }
+
+    #[test]
+    fn readonly_open_fails_on_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sqlite");
+        assert!(
+            hmcm_store::Db::open_readonly(&missing, 250).is_err(),
+            "mode=ro open must not create a missing index"
+        );
+        assert!(!missing.exists());
     }
 
     #[test]

@@ -31,6 +31,23 @@ impl Db {
         Self::open_inner(path, false)
     }
 
+    /// Open an existing DB read-only with a bounded busy timeout
+    /// (bead 8o68; same pattern as hmcm-quarantine
+    /// `open_readonly_index`). Never creates the file, writes, or
+    /// quick-checks: cheap capability/schema reads only, failing
+    /// fast instead of stalling behind a writer on multi-GB indexes.
+    pub fn open_readonly(path: &Path, busy_timeout_ms: i64) -> Result<Connection, HmcmError> {
+        let uri = format!("file:{}?mode=ro", path.display());
+        let conn = Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(sqlite_err)?;
+        conn.pragma_update(None, "busy_timeout", busy_timeout_ms)
+            .map_err(sqlite_err)?;
+        Ok(conn)
+    }
+
     fn open_inner(path: &Path, quick_check: bool) -> Result<(Self, bool), HmcmError> {
         if let Some(parent) = path.parent() {
             crate::journal::ensure_private_dir(parent)?;
