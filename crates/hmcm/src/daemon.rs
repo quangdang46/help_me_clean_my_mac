@@ -162,9 +162,9 @@ const LEDGER_TAIL_CHUNK: u64 = 256 * 1024;
 /// instead of 512); memory still stays bounded by one chunk.
 const LEDGER_TAIL_FILTERED_CHUNK: u64 = 2 * 1024 * 1024;
 
-/// Find `needle` in `haystack` (std-only memmem: scan for needle[0] with
-/// the iterator, then compare). Lines are short, so the first-byte scan
-/// is the whole cost; that is still memchr-class speed without a dep.
+/// Find `needle` in `haystack` (std-only memmem). Scans for the
+/// anchor byte `needle[0]`, then compares the full needle. The anchor must
+/// be rare in the target; a common anchor like `"` makes this O(n*m).
 fn bytes_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -190,17 +190,41 @@ fn bytes_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Prefilter for a kinds-filtered tail: true when `line` may carry one of
-/// `kinds`. Writer lines are compact serde JSON with the envelope first
-/// (`{"v":2,"kind":"...","seq":...`), so a real match always contains
-/// `"kind":"<kind>"`. The spacing variant covers hand-written fixtures.
-/// Necessary, not sufficient: the parse + kind check stays authoritative.
+/// `kinds`. Real writer lines are compact JSON with the envelope first
+/// (`{"v":2,"kind":"...","seq":...`); the spaced variant is accepted for
+/// hand-written fixtures. Necessary, not sufficient: parse + kind check
+/// stays authoritative.
+///
+/// Hot path: 2.09GB / 2.86M lines with zero notify/review_request
+/// records. The old form scanned for `"` (~150 hits/line x 4 needles) and
+/// cost ~20s live. Here we scan once for the rare `kind"` anchor and only
+/// compare the kind value at those few positions.
 fn line_may_match_kind(line: &[u8], kinds: &[Value]) -> bool {
-    kinds.iter().any(|k| {
-        let Some(k) = k.as_str() else { return false };
-        let compact = format!("\"kind\":\"{k}\"");
-        bytes_find(line, compact.as_bytes()).is_some()
-            || bytes_find(line, format!("\"kind\": \"{k}\"").as_bytes()).is_some()
-    })
+    const ANCHOR: &[u8] = b"kind\"";
+    let mut i = 0;
+    while i + ANCHOR.len() <= line.len() {
+        let Some(off) = bytes_find(&line[i..], ANCHOR) else {
+            return false;
+        };
+        let pos = i + off;
+        // pos points at 'k' of `kind"` (possibly `\"kind\"` in JSON). Check
+        // the suffix after the closing quote of `kind`.
+        let after = pos + ANCHOR.len();
+        for k in kinds {
+            let Some(k) = k.as_str() else {
+                continue;
+            };
+            let compact = format!(":\"{k}\"");
+            let spaced = format!(": \"{k}\"");
+            if line[after..].starts_with(compact.as_bytes())
+                || line[after..].starts_with(spaced.as_bytes())
+            {
+                return true;
+            }
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 /// Newest-first scan of `segs` (ascending names) for up to `n` records whose
