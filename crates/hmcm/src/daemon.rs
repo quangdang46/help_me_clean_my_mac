@@ -130,23 +130,14 @@ const LEDGER_MAINTENANCE_COOLDOWN_MS: u64 = 60 * 60 * 1000;
 /// ledger blows past the cap during continuous pressure scans.
 const LEDGER_CAP_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 
-/// Admission for the two ledger-maintenance tracks (bead ww25):
-/// VACUUM/age-archive (`due`) keeps the `!busy` gate + 1h cooldown —
-/// never steal the I/O budget from a running scan. The size-cap
-/// archive (`cap_due`) is NOT busy-gated (only its own 5m cooldown):
-/// pressure scans run near-continuously while the disk is red, so
-/// busy-gating the cap starved the only disk-rescue path (live-lock
-/// at 0.3% free, 29GB ledger). Returns `(due, cap_due)`.
-fn ledger_maintenance_due(
-    now_mono: u64,
-    scan_busy: bool,
-    last_maintenance_mono: u64,
-    last_cap_mono: u64,
-) -> (bool, bool) {
-    let due = !scan_busy
-        && now_mono.saturating_sub(last_maintenance_mono) >= LEDGER_MAINTENANCE_COOLDOWN_MS;
-    let cap_due = now_mono.saturating_sub(last_cap_mono) >= LEDGER_CAP_COOLDOWN_MS;
-    (due, cap_due)
+/// Admission for VACUUM/age-archive maintenance (bead ww25): keeps
+/// the `!busy` gate + 1h cooldown — never steal the I/O budget from
+/// a running scan. The size-cap archive is on its own task
+/// (boot step 16b), deliberately NOT busy-gated: pressure scans run
+/// near-continuously while the disk is red, so gating the cap
+/// starved the only disk-rescue path (live-lock at 0.3% free).
+fn ledger_maintenance_due(now_mono: u64, scan_busy: bool, last_maintenance_mono: u64) -> bool {
+    !scan_busy && now_mono.saturating_sub(last_maintenance_mono) >= LEDGER_MAINTENANCE_COOLDOWN_MS
 }
 
 /// Active-ledger size cap (bead vmtk): maintenance archives the oldest
@@ -345,10 +336,6 @@ pub struct DaemonShared {
     /// persistently-over-threshold ledger can't refire VACUUM every
     /// monitor tick (58617 stall: >400MB active dir → VACUUM loop).
     pub last_ledger_maintenance_mono: u64,
-    /// Mono-ms of last size-cap archive run (bead ww25) — separate,
-    /// shorter cooldown: cap archival is the disk-rescue path and
-    /// must run even while a scan is in flight.
-    pub last_ledger_cap_mono: u64,
     /// Mono-ms of last periodic WAL checkpoint attempt (fyo) — bounds
     /// the un-checkpointed tail so a crash can't leave a multi-GB WAL
     /// for the next boot's store_open replay.
@@ -1021,7 +1008,6 @@ impl Daemon {
             tcc_folders_denied,
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
-            last_ledger_cap_mono: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -1231,6 +1217,26 @@ impl Daemon {
             sched.scheduler_loop().await;
         });
 
+        // 16b. Ledger cap-archive task (bead ww25 follow-up): the
+        // scheduler tick awaits scans inline, so monitor_tick — and
+        // any archive sharing its track — starves for the whole scan
+        // (30-60min), exactly when a red disk needs the rescue path.
+        // This independent task runs the size-cap archive on its own
+        // cooldown in spawn_blocking (gzip I/O must not block the
+        // async runtime); the store worker serializes it against
+        // scan persists, so correctness does not depend on timing.
+        let capd = daemon.clone();
+        let cap_handle = tokio::spawn(async move {
+            let mut iv =
+                tokio::time::interval(std::time::Duration::from_millis(LEDGER_CAP_COOLDOWN_MS));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                iv.tick().await;
+                let d = capd.clone();
+                let _ = tokio::task::spawn_blocking(move || d.run_ledger_cap_archive()).await;
+            }
+        });
+
         // 17. Signal handling.
         {
             let n = daemon.shutdown.clone();
@@ -1254,6 +1260,7 @@ impl Daemon {
         });
         let _ = server.await;
         sched_handle.abort();
+        cap_handle.abort();
         sweeper.abort();
 
         // 19. Graceful drain per SHUTDOWN_ORDER.
@@ -1566,28 +1573,23 @@ impl Daemon {
                     // blocks the single store worker on VACUUM — refiring
                     // every tick starves the scheduler (ilj). Run at most
                     // once per LEDGER_MAINTENANCE_COOLDOWN_MS.
-                    let (degrade, due, cap_due) = {
+                    // Bead ww25 follow-up: the size-cap archive moved
+                    // to its own task (boot step 16b) — this tick can
+                    // starve behind an inline scan for tens of
+                    // minutes, and the cap is the disk-rescue path.
+                    // Here remains VACUUM/age-archive only, busy-gated.
+                    let (degrade, due) = {
                         let mut s = self.shared.lock().unwrap();
                         let degrade =
                             matches!(a, monitor::MonitorAction::DegradeTelemetryRetention);
                         let busy = s.scheduler.scan_in_flight;
-                        let (due, cap_due) = ledger_maintenance_due(
-                            now_mono,
-                            busy,
-                            s.last_ledger_maintenance_mono,
-                            s.last_ledger_cap_mono,
-                        );
+                        let due =
+                            ledger_maintenance_due(now_mono, busy, s.last_ledger_maintenance_mono);
                         if due {
                             s.last_ledger_maintenance_mono = now_mono;
                         }
-                        if cap_due {
-                            s.last_ledger_cap_mono = now_mono;
-                        }
-                        (degrade, due, cap_due)
+                        (degrade, due)
                     };
-                    if cap_due {
-                        self.run_ledger_cap_archive();
-                    }
                     if due {
                         self.run_ledger_maintenance(degrade);
                     }
@@ -5751,17 +5753,19 @@ mod tests {
     fn ledger_cap_archive_is_not_busy_gated_but_vacuum_is() {
         // Bead ww25 live-lock regression: with a scan in flight the
         // VACUUM track stays gated, but the size-cap archive (disk
-        // rescue) must still be due once its cooldown elapses.
-        let (due, cap_due) = ledger_maintenance_due(10_000_000, true, 0, 0);
-        assert!(!due, "VACUUM waits for the scan to finish");
-        assert!(cap_due, "cap archive runs even while scan is busy");
-        // Cooldowns still honored on both tracks.
-        let (due2, cap2) = ledger_maintenance_due(10_000_000, false, 10_000_000, 10_000_000);
-        assert!(!due2 && !cap2, "both tracks respect their cooldowns");
-        // After cooldowns, idle daemon runs both.
+        // rescue) must still be due once its cooldown elapses. The
+        // cap track itself now lives on an independent task (boot
+        // step 16b) — this fn only admits VACUUM/age-archive.
+        assert!(
+            !ledger_maintenance_due(10_000_000, true, 0),
+            "VACUUM waits for the scan to finish"
+        );
+        assert!(
+            !ledger_maintenance_due(10_000_000, false, 10_000_000),
+            "cooldown honored"
+        );
         let t = 10_000_000 + LEDGER_MAINTENANCE_COOLDOWN_MS;
-        let (due3, cap3) = ledger_maintenance_due(t, false, 10_000_000, 10_000_000);
-        assert!(due3 && cap3);
+        assert!(ledger_maintenance_due(t, false, 10_000_000));
     }
 
     #[test]
@@ -5809,7 +5813,6 @@ mod tests {
             tcc_folders_denied: Vec::new(),
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
-            last_ledger_cap_mono: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -6234,7 +6237,6 @@ mod tests {
             tcc_folders_denied: Vec::new(),
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
-            last_ledger_cap_mono: 0,
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
