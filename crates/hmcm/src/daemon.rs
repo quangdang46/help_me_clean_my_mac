@@ -157,19 +157,71 @@ const LEDGER_ACTIVE_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// 64MiB segment the old `read_to_string` path loaded before parsing a line.
 const LEDGER_TAIL_CHUNK: u64 = 256 * 1024;
 
+/// Chunk size for a kinds-filtered scan: a no-match query must walk all
+/// history, so it reads 8 chunks per syscall (64 preads per segment
+/// instead of 512); memory still stays bounded by one chunk.
+const LEDGER_TAIL_FILTERED_CHUNK: u64 = 2 * 1024 * 1024;
+
+/// Find `needle` in `haystack` (std-only memmem: scan for needle[0] with
+/// the iterator, then compare). Lines are short, so the first-byte scan
+/// is the whole cost; that is still memchr-class speed without a dep.
+fn bytes_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        match haystack[i..].iter().position(|&b| b == first) {
+            None => return None,
+            Some(off) => {
+                let pos = i + off;
+                if pos + needle.len() > haystack.len() {
+                    return None;
+                }
+                if &haystack[pos..pos + needle.len()] == needle {
+                    return Some(pos);
+                }
+                i = pos + 1;
+            }
+        }
+    }
+    None
+}
+
+/// Prefilter for a kinds-filtered tail: true when `line` may carry one of
+/// `kinds`. Writer lines are compact serde JSON with the envelope first
+/// (`{"v":2,"kind":"...","seq":...`), so a real match always contains
+/// `"kind":"<kind>"`. The spacing variant covers hand-written fixtures.
+/// Necessary, not sufficient: the parse + kind check stays authoritative.
+fn line_may_match_kind(line: &[u8], kinds: &[Value]) -> bool {
+    kinds.iter().any(|k| {
+        let Some(k) = k.as_str() else { return false };
+        let compact = format!("\"kind\":\"{k}\"");
+        bytes_find(line, compact.as_bytes()).is_some()
+            || bytes_find(line, format!("\"kind\": \"{k}\"").as_bytes()).is_some()
+    })
+}
+
 /// Newest-first scan of `segs` (ascending names) for up to `n` records whose
 /// `kind` is in `kinds` (`None` = any kind), returned oldest-first.
 /// Malformed and empty lines are skipped, exactly as the former whole-file
-/// scan did. Each segment is read backwards in `LEDGER_TAIL_CHUNK` chunks
-/// and scanning stops as soon as `n` matches are collected — with a kinds
-/// filter that may still walk all history, but never holds a whole segment
-/// in memory to do it.
+/// scan did. Each segment is read backwards in chunks and scanning stops
+/// as soon as `n` matches are collected. With a kinds filter, lines that
+/// cannot match are skipped by a byte prefilter instead of a full JSON
+/// parse — but every byte of history is still scanned: no segment or
+/// byte budget is applied, memory stays bounded by one chunk.
 fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> Vec<Value> {
     use std::io::{Read, Seek, SeekFrom};
     let mut out: Vec<Value> = Vec::new();
     if n == 0 {
         return out;
     }
+    let chunk_bytes = if kinds.is_some() {
+        LEDGER_TAIL_FILTERED_CHUNK
+    } else {
+        LEDGER_TAIL_CHUNK
+    };
     'outer: for seg in segs.iter().rev() {
         let Ok(mut f) = std::fs::File::open(seg) else {
             continue;
@@ -182,7 +234,7 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
         let mut carry: Vec<u8> = Vec::new();
         let mut end = size;
         while end > 0 {
-            let start = end.saturating_sub(LEDGER_TAIL_CHUNK);
+            let start = end.saturating_sub(chunk_bytes);
             let len = (end - start) as usize;
             if f.seek(SeekFrom::Start(start)).is_err() {
                 break;
@@ -207,6 +259,11 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
             for line in pieces.into_iter().rev() {
                 if line.iter().all(|b| b.is_ascii_whitespace()) {
                     continue;
+                }
+                if let Some(kinds) = kinds {
+                    if !line_may_match_kind(line, kinds) {
+                        continue;
+                    }
                 }
                 let Ok(v) = serde_json::from_slice::<Value>(line) else {
                     continue;
@@ -266,11 +323,25 @@ mod gate_report_tests {
 
         // Old segment: one hit at the top, a malformed line, an empty line.
         // New segment: many non-matching lines so the hits at its top (and
-        // the long line spanning the 256KiB chunk boundary) are only
-        // reached by reading backwards chunk by chunk.
+        // the long line spanning a chunk boundary) are only reached by
+        // reading backwards chunk by chunk. The filtered path reads in
+        // LEDGER_TAIL_FILTERED_CHUNK chunks, so the filler below must
+        // exceed that or the boundary case is never exercised.
         let old_seg = dir.path().join("ledger.0001.jsonl");
         let new_seg = dir.path().join("ledger.0002.jsonl");
-        let old = [hit(1), "not json".to_string(), String::new(), hit(2)];
+        // Says "notify" in a payload field but kind is scan_cycle: no
+        // `"kind":"notify"` token, so the prefilter rejects it (and the
+        // parse kind check would too). seq 6 must never appear.
+        let decoy =
+            json!({"kind":"scan_cycle","seq":6,"note":"please notify the owner"}).to_string();
+        let spaced_hit = "{\"kind\": \"notify\", \"seq\": 9}".to_string();
+        let old = [
+            hit(1),
+            "not json".to_string(),
+            String::new(),
+            hit(2),
+            decoy.clone(),
+        ];
         std::fs::write(&old_seg, old.join("\n") + "\n").unwrap();
 
         let mut new = Vec::new();
@@ -283,15 +354,18 @@ mod gate_report_tests {
             format!(r#"{{"kind":"notify","seq":{digits},"pad":"{pad}"}}"#)
         };
         new.push(long_hit);
-        for i in 0..9000u32 {
+        new.push(spaced_hit.clone());
+        // >2MiB of filler so the long hit's start sits past the filtered
+        // chunk boundary (9000 lines would only cross 256KiB).
+        for i in 0..70_000u32 {
             new.push(filler(i));
         }
         new.push(hit(5));
         let mut f = std::fs::File::create(&new_seg).unwrap();
         writeln!(f, "{}", new.join("\n")).unwrap();
         assert!(
-            new_seg.metadata().unwrap().len() > LEDGER_TAIL_CHUNK,
-            "test fixture must exceed one scan chunk"
+            new_seg.metadata().unwrap().len() > LEDGER_TAIL_FILTERED_CHUNK,
+            "test fixture must exceed one filtered scan chunk"
         );
 
         let segs = vec![old_seg, new_seg];
@@ -299,14 +373,16 @@ mod gate_report_tests {
             .iter()
             .filter_map(|v| v.get("seq").and_then(Value::as_u64))
             .collect();
-        assert_eq!(got, vec![1, 2, 3, 4, 5]);
+        // seq 6 (the decoy) is absent, seq 9 (the spaced token) is present.
+        assert_eq!(got, vec![1, 2, 3, 4, 9, 5]);
 
-        // n caps the collection newest-first, then reverses.
+        // n caps the collection newest-first, then reverses. Newest two
+        // matches are the spaced hit (9) and the trailing hit (5).
         let got: Vec<u64> = ledger_tail_segs(&segs, 2, Some(&kinds))
             .iter()
             .filter_map(|v| v.get("seq").and_then(Value::as_u64))
             .collect();
-        assert_eq!(got, vec![4, 5]);
+        assert_eq!(got, vec![9, 5]);
 
         // No kinds filter: plain tail, malformed/empty lines skipped.
         let all = ledger_tail_segs(&segs, 3, None);
@@ -314,7 +390,7 @@ mod gate_report_tests {
             .iter()
             .map(|v| v.get("seq").and_then(Value::as_u64))
             .collect();
-        assert_eq!(seqs, vec![Some(8998), Some(8999), Some(5)]);
+        assert_eq!(seqs, vec![Some(69998), Some(69999), Some(5)]);
 
         // Single short segment with no trailing newline: the first line
         // (a match at the very file start) must still be returned.
@@ -330,6 +406,19 @@ mod gate_report_tests {
         let empty = dir.path().join("ledger.0004.jsonl");
         std::fs::write(&empty, "").unwrap();
         assert!(ledger_tail_segs(&[empty], 5, None).is_empty());
+
+        // Prefilter contract: the token must be a kind value, not a
+        // payload word. A bare "notify" with no `"kind":"notify"` token
+        // can never be a match, so it is rejected before parsing.
+        assert!(!line_may_match_kind(decoy.as_bytes(), &kinds));
+        assert!(line_may_match_kind(spaced_hit.as_bytes(), &kinds));
+        assert!(line_may_match_kind(hit(1).as_bytes(), &kinds));
+        assert!(!line_may_match_kind(filler(1).as_bytes(), &kinds));
+        assert_eq!(
+            bytes_find(b"ab\"kind\":\"notify\"", b"\"kind\":\"notify\""),
+            Some(2)
+        );
+        assert_eq!(bytes_find(b"short", b"\"kind\":\"notify\""), None);
     }
 }
 
