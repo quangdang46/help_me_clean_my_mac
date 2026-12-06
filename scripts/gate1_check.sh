@@ -56,18 +56,22 @@ fi
 # --- ZERO mutations ----------------------------------------------------------
 # Observe mode must not move/delete files. Evidence: no quarantine payload
 # dirs, and no mutation-flavored ledger kinds.
-MUT_KINDS="$( { cat "$LEDGER_DIR"/*.jsonl 2>/dev/null; gzip -dc "$LEDGER_DIR"/*.jsonl.gz "$LEDGER_DIR"/ledger.archive/*.jsonl.gz 2>/dev/null; } | python3 -c '
-import sys,json
-bad={"exec_result","quarantine_move","restore","delete","mutation"}
-kinds=set()
-for l in sys.stdin:
-    try: kinds.add(json.loads(l).get("kind",""))
-    except: pass
-print(" ".join(sorted(kinds & bad)))')"
+# Fast byte scan (rg/zgrep). Ledger is multi-GB; Python line loops are too slow.
+mut_scan() {
+  local pat='"kind":"(exec_result|quarantine_move|restore|delete|mutation)"|"kind": "(exec_result|quarantine_move|restore|delete|mutation)"'
+  if command -v rg >/dev/null 2>&1; then
+    rg -m1 -q -e "$pat" "$LEDGER_DIR"/*.jsonl "$LEDGER_DIR"/ledger.archive/*.jsonl.gz "$LEDGER_DIR"/*.jsonl.gz 2>/dev/null && return 0
+    return 1
+  fi
+  zgrep -m1 -E "$pat" "$LEDGER_DIR"/*.jsonl "$LEDGER_DIR"/ledger.archive/*.jsonl.gz "$LEDGER_DIR"/*.jsonl.gz >/dev/null 2>&1 && return 0
+  return 1
+}
+MUT_HIT=""
+if mut_scan; then MUT_HIT="hit"; fi
 if [ -d "$QUARANTINE_DIR" ] && [ -n "$(ls -A "$QUARANTINE_DIR" 2>/dev/null)" ]; then
   fail "zero_mutations" "quarantine dir non-empty: $QUARANTINE_DIR"
-elif [ -n "$MUT_KINDS" ]; then
-  fail "zero_mutations" "mutation ledger kinds present: $MUT_KINDS"
+elif [ -n "$MUT_HIT" ]; then
+  fail "zero_mutations" "mutation ledger kind record found"
 else
   pass "zero_mutations" "no quarantine payloads, no mutation ledger kinds"
 fi
