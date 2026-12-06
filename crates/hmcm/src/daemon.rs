@@ -598,46 +598,27 @@ impl QuarantineSvc {
     }
 
     /// List entries. `state` filters on the indexed state column.
+    ///
+    /// Bead 2xk0: reads go through a read-only connection off the store
+    /// worker (`open_readonly_index`) with a bounded busy timeout and
+    /// map busy/locked to `E_BUSY`, instead of the checked `Db::open`
+    /// (quick_check + schema writes) that stalled list/stats behind
+    /// scan-persist write transactions for >25s.
     fn list(&self, state: Option<&str>) -> Result<Vec<Value>, IpcError> {
-        let db = self.open_db()?;
-        let conn = db.conn();
-        fn collect_rows(
-            stmt: &mut rusqlite::Statement,
-            params: &[&dyn rusqlite::ToSql],
-        ) -> Result<Vec<String>, IpcError> {
-            let mapped = stmt
-                .query_map(params, |r| r.get::<_, String>(0))
-                .map_err(|e| {
-                    IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}"))
-                })?;
-            let mut out = Vec::new();
-            for v in mapped.flatten() {
-                out.push(v);
+        let conn = hmcm_quarantine::index::open_readonly_index(&self.db_path).map_err(|e| {
+            if hmcm_quarantine::index::is_busy(&e) {
+                IpcError::protocol(codes::E_BUSY, format!("quarantine list busy: {e}"))
+            } else {
+                IpcError::protocol(codes::E_JOURNAL, format!("quarantine index: {e}"))
             }
-            Ok(out)
-        }
-        let rows: Vec<String> = if let Some(st) = state {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT entry_json FROM quarantine_entries WHERE state=?1 ORDER BY quarantined_at DESC",
-                )
-                .map_err(|e| IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}")))?;
-            collect_rows(&mut stmt, &[&st])?
-        } else {
-            let mut stmt = conn
-                .prepare("SELECT entry_json FROM quarantine_entries ORDER BY quarantined_at DESC")
-                .map_err(|e| {
-                    IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}"))
-                })?;
-            collect_rows(&mut stmt, &[])?
-        };
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            if let Ok(e) = serde_json::from_str::<Value>(&r) {
-                out.push(e);
+        })?;
+        hmcm_quarantine::index::list_entries_readonly(&conn, state).map_err(|e| {
+            if hmcm_quarantine::index::is_busy(&e) {
+                IpcError::protocol(codes::E_BUSY, format!("quarantine list busy: {e}"))
+            } else {
+                IpcError::protocol(codes::E_JOURNAL, format!("quarantine list: {e}"))
             }
-        }
-        Ok(out)
+        })
     }
 
     fn get_entry(&self, id: &str) -> Result<hmcm_core::quarantine::QuarantineEntry, IpcError> {

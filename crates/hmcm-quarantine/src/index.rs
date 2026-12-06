@@ -53,6 +53,77 @@ pub fn open_index(db_path: &std::path::Path) -> Result<Db, HmcmError> {
     Ok(db)
 }
 
+/// Bounded wait for a WAL read snapshot on IPC read paths; past this the
+/// caller gets a busy error rather than an unbounded stall (bead 2xk0).
+pub const READ_BUSY_TIMEOUT_MS: i64 = 250;
+
+/// Read-only open for IPC list/stats reads (bead 2xk0). The checked
+/// `Db::open` in [`open_index`] runs `PRAGMA quick_check` plus schema
+/// writes on every call, so each read could stall behind scan-persist
+/// write transactions for tens of seconds. This connection uses
+/// `mode=ro`, never writes or quick-checks, and fails bounded with a
+/// busy error instead of blocking behind a writer.
+pub fn open_readonly_index(db_path: &std::path::Path) -> Result<rusqlite::Connection, HmcmError> {
+    let uri = format!("file:{}?mode=ro", db_path.display());
+    let conn = rusqlite::Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(sqlite_err)?;
+    conn.pragma_update(None, "busy_timeout", READ_BUSY_TIMEOUT_MS)
+        .map_err(sqlite_err)?;
+    Ok(conn)
+}
+
+/// True for SQLite busy/locked failures carried as storage text. Core no
+/// longer exposes typed rusqlite errors (bead 602), so match the stable
+/// SQLite extended-result text at this quarantine boundary.
+pub fn is_busy(e: &HmcmError) -> bool {
+    matches!(e, HmcmError::Storage(msg) if msg.contains("database is locked") || msg.contains("database table is locked") || msg.contains("busy"))
+}
+
+/// List quarantine entries (newest first) on a read-only connection,
+/// optionally filtered to `state`. Malformed JSON rows are skipped for
+/// list compatibility; malformed SQLite rows are errors.
+pub fn list_entries_readonly(
+    conn: &rusqlite::Connection,
+    state: Option<&str>,
+) -> Result<Vec<serde_json::Value>, HmcmError> {
+    fn collect(
+        stmt: &mut rusqlite::Statement<'_>,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<String>, HmcmError> {
+        let mapped = stmt
+            .query_map(params, |r| r.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for v in mapped {
+            out.push(v.map_err(sqlite_err)?);
+        }
+        Ok(out)
+    }
+    let rows: Vec<String> = if let Some(st) = state {
+        let mut stmt = conn
+            .prepare(
+                "SELECT entry_json FROM quarantine_entries WHERE state=?1 ORDER BY quarantined_at DESC",
+            )
+            .map_err(sqlite_err)?;
+        collect(&mut stmt, &[&st])?
+    } else {
+        let mut stmt = conn
+            .prepare("SELECT entry_json FROM quarantine_entries ORDER BY quarantined_at DESC")
+            .map_err(sqlite_err)?;
+        collect(&mut stmt, &[])?
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        if let Ok(e) = serde_json::from_str::<serde_json::Value>(&r) {
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
 fn entry_json(e: &QuarantineEntry) -> Result<String, HmcmError> {
     Ok(serde_json::to_string(e)?)
 }
@@ -219,4 +290,110 @@ pub fn volume_entry_count(
         )
         .map_err(sqlite_err)?;
     Ok(v.max(0) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hmcm_core::fingerprint::PathFingerprint;
+    use hmcm_core::quarantine::{EntryManifest, QState, QuarantineEntry};
+    use hmcm_core::verdict::Tier;
+    use hmcm_core::volume::VolumeKey;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn fixture_entry(id: &str) -> QuarantineEntry {
+        QuarantineEntry {
+            id: id.to_string(),
+            plan_id: "plan-1".to_string(),
+            seq: 1,
+            original_path: PathBuf::from("/tmp/src/file.bin"),
+            quarantine_path: PathBuf::from("/tmp/q/file.bin"),
+            volume: VolumeKey {
+                fstypename: "apfs".to_string(),
+                mount_uuid: None,
+                container_id: None,
+                mount_point_display: None,
+            },
+            fs_fsid: 1,
+            src_parent_dev: 2,
+            src_parent_ino: 3,
+            bytes: 42,
+            reason: "test".to_string(),
+            tier_at_scan: Tier::Safe,
+            evidence_hash: "abc".to_string(),
+            manifest: EntryManifest {
+                file_count: 1,
+                dir_count: 0,
+                allocated_bytes: 42,
+                private_bytes_est: None,
+                newest_mtime_ns: 0,
+                oldest_mtime_ns: 0,
+                root_fingerprint: PathFingerprint {
+                    canonical_path: PathBuf::from("/tmp/src/file.bin"),
+                    identity: None,
+                    size_bytes: 42,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
+                    link_id: None,
+                    computed_at: hmcm_core::clock::Timestamp(0),
+                },
+                entries_merkle: None,
+                sampled: false,
+            },
+            state: QState::Quarantined,
+            journal_seqs: vec![1],
+            quarantined_at: hmcm_core::clock::Timestamp(1_000),
+            expires_at: hmcm_core::clock::Timestamp(2_000),
+            restored_at: None,
+            purged_at: None,
+        }
+    }
+
+    // Bead 2xk0 regression: the read-only list must not take the
+    // writer's EXCLUSIVE lock (i.e. the checked `Db::open` path with
+    // quick_check + schema writes). `open_readonly_index` uses a
+    // `mode=ro` connection, so WAL readers proceed concurrently and
+    // never queue behind the store worker's write transactions.
+    #[test]
+    fn readonly_list_not_blocked_by_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.sqlite");
+        let (mut db, _) = Db::open(&db_path).unwrap();
+        ensure_v2_columns(db.conn_mut()).unwrap();
+        upsert_entry(db.conn_mut(), &fixture_entry("q-busy-1")).unwrap();
+        drop(db);
+
+        // Hold an EXCLUSIVE write transaction from a second connection.
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        writer
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('probe', '1') \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )
+            .unwrap();
+
+        let started = Instant::now();
+        let conn = open_readonly_index(&db_path).unwrap();
+        let rows = list_entries_readonly(&conn, None).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "read-only list stalled behind the writer lock for {elapsed:?}"
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "q-busy-1");
+
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn readonly_open_rejects_missing_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("missing.sqlite");
+        let r = open_readonly_index(&db_path);
+        assert!(r.is_err(), "mode=ro open must not create a missing index");
+    }
 }
