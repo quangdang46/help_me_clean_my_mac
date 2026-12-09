@@ -242,10 +242,13 @@ fn line_may_match_kind(line: &[u8], kinds: &[Value]) -> bool {
 /// scan did. Each segment is read backwards in chunks and scanning stops
 /// as soon as `n` matches are collected. With a kinds filter, lines that
 /// cannot match are skipped by a byte prefilter instead of a full JSON
-/// parse — but every byte of history is still scanned: no segment or
-/// byte budget is applied, memory stays bounded by one chunk.
+/// parse. A wall-clock budget caps the total scan: on expiry the partial
+/// result is returned (possibly empty) rather than scanning all history —
+/// a filtered no-match query must never pin an IPC worker for minutes.
+const LEDGER_TAIL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> Vec<Value> {
     use std::io::{Read, Seek, SeekFrom};
+    let deadline = std::time::Instant::now() + LEDGER_TAIL_BUDGET;
     let mut out: Vec<Value> = Vec::new();
     if n == 0 {
         return out;
@@ -286,6 +289,9 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
         let mut buf: Vec<u8> = Vec::new();
         let mut end = size;
         while end > 0 {
+            if std::time::Instant::now() >= deadline {
+                break 'outer;
+            }
             let start = end.saturating_sub(chunk_bytes);
             let len = (end - start) as usize;
             // Reuse allocation: [chunk bytes][carry bytes].
@@ -396,7 +402,8 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
 
 /// Pure consecutive-failure update for the exec circuit breaker:
 /// Committed/NoEffect reset; Partial/Aborted/Unrecorded/Unknown (and
-/// any recorded failure class) increment.
+/// any recorded failure class) increment. Skipped/Refused with no
+/// failure class are benign non-attempts: unchanged.
 fn exec_consec_next(
     current: u32,
     terminal: hmcm_exec::taxonomy::TerminalState,
@@ -405,6 +412,10 @@ fn exec_consec_next(
     use hmcm_exec::taxonomy::TerminalState::*;
     match terminal {
         Committed | NoEffect if failure.is_none() => 0,
+        // Benign non-attempts (L4/ratelimit skips via record_skip):
+        // neither trip nor reset — a burst of correct skips must not
+        // fire the breaker.
+        Skipped | Refused if failure.is_none() => current,
         _ => current.saturating_add(1),
     }
 }
@@ -501,6 +512,14 @@ mod gate_report_tests {
         assert_eq!(
             exec_consec_next(2, Unknown, Some(FailureClass::JournalFailure)),
             3
+        );
+        // Benign non-attempts neither trip nor reset the streak.
+        assert_eq!(exec_consec_next(2, Skipped, None), 2);
+        assert_eq!(exec_consec_next(2, Refused, None), 2);
+        assert_eq!(
+            exec_consec_next(2, Skipped, Some(FailureClass::JournalFailure)),
+            3,
+            "a skip carrying a real failure class still counts"
         );
     }
 
@@ -1052,6 +1071,8 @@ struct QuarantineSvc {
     op_lock: Mutex<()>,
     /// min_purge_interval enforcement across passes.
     tracker: hmcm_quarantine::revalidate::RevalidationTracker,
+    /// Guardian-derived purge caps (was: spec defaults + cycle_bytes=0).
+    purge_cfg: hmcm_quarantine::purge::PurgeConfig,
 }
 
 impl QuarantineSvc {
@@ -1060,6 +1081,7 @@ impl QuarantineSvc {
         fs: Arc<dyn FsOps>,
         vol: Arc<dyn VolumeOps>,
         clock: SharedClock,
+        purge_cfg: hmcm_quarantine::purge::PurgeConfig,
     ) -> Self {
         QuarantineSvc {
             db_path: store.db_path().clone(),
@@ -1070,6 +1092,7 @@ impl QuarantineSvc {
             clock,
             op_lock: Mutex::new(()),
             tracker: hmcm_quarantine::revalidate::RevalidationTracker::new(),
+            purge_cfg,
         }
     }
 
@@ -1178,6 +1201,7 @@ impl QuarantineSvc {
         leases: Option<&dyn hmcm_quarantine::purge::LeaseCheck>,
         policy: Option<&dyn hmcm_quarantine::purge::PolicyCheck>,
         pressure: PressureLevel,
+        cycle_bytes_so_far: u64,
     ) -> Result<Value, IpcError> {
         let _g = self
             .op_lock
@@ -1188,9 +1212,7 @@ impl QuarantineSvc {
         // ManuallyDrop — see ScanCtx.store note (Store::drop kills worker).
         let mut audit = std::mem::ManuallyDrop::new(self.store.clone());
         let mut db = self.open_db()?;
-        // GAP: PurgeConfig capacity numbers come from guardian.yaml
-        // (quarantine.*) — QuarantineSvc doesn't hold the config yet;
-        // spec defaults apply until wired (conservative: 100GB/10GB/5GB).
+        // Guardian-derived caps wired at construction (quarantine.*).
         let outcome = hmcm_quarantine::purge::purge_entry(
             &self.fs,
             &resolver,
@@ -1199,13 +1221,13 @@ impl QuarantineSvc {
             &*self.clock,
             &self.journal_path,
             &entry,
-            &hmcm_quarantine::purge::PurgeConfig::default(),
+            &self.purge_cfg,
             &self.tracker,
             leases,
             policy,
             None, // VolumeSample — GAP: latest sample not retained
             pressure,
-            0,
+            cycle_bytes_so_far,
         )
         .map_err(|e| IpcError::protocol(e.code(), e.to_string()))?;
         Ok(match outcome {
@@ -1600,11 +1622,25 @@ impl Daemon {
         );
         let exec = ExecWorker::spawn(engine);
 
+        let purge_cfg = hmcm_quarantine::purge::PurgeConfig {
+            max_bytes_per_cycle: guardian
+                .quarantine
+                .max_bytes_per_cycle_gb
+                .saturating_mul(1_000_000_000),
+            max_total_bytes_per_volume: guardian
+                .quarantine
+                .max_total_bytes_per_volume_gb
+                .saturating_mul(1_000_000_000),
+            min_purge_interval: Duration::from_secs(guardian.quarantine.min_purge_interval_secs),
+            suspend_on_critical_pressure: guardian.quarantine.suspend_on_critical_pressure,
+            ..hmcm_quarantine::purge::PurgeConfig::default()
+        };
         let qsvc = Arc::new(QuarantineSvc::new(
             store.clone(),
             pal.fs.clone(),
             pal.vol.clone(),
             clock.clone(),
+            purge_cfg,
         ));
 
         let verify_scan_seed_mono = clock.mono_ms();
@@ -2211,6 +2247,9 @@ impl Daemon {
     fn wal_checkpoint_tick(&self, now_mono: u64) {
         const INTERVAL_MS: u64 = 30 * 60 * 1000;
         const MIN_WAL_BYTES: u64 = 8 << 20;
+        // Stamp only the attempt; on busy the completion below backs
+        // the stamp off by (INTERVAL - 60s) so the next retry lands in
+        // ~60s instead of 30 minutes later (WAL keeps growing meanwhile).
         let due = {
             let mut s = self.shared.lock().unwrap();
             if now_mono.saturating_sub(s.last_wal_checkpoint_mono) < INTERVAL_MS {
@@ -2232,13 +2271,19 @@ impl Daemon {
             return;
         }
         let store = self.store.clone();
+        let shared = self.shared.clone();
         tokio::task::spawn_blocking(move || match store.wal_checkpoint() {
             Ok(r) => {
                 if r.busy {
-                    tracing::debug!(
+                    // Retry in ~60s, not 30min: back the stamp off.
+                    if let Ok(mut sh) = shared.lock() {
+                        sh.last_wal_checkpoint_mono =
+                            now_mono.saturating_sub(INTERVAL_MS).saturating_add(60_000);
+                    }
+                    tracing::warn!(
                         log_frames = r.log_frames,
                         checkpointed = r.checkpointed_frames,
-                        "wal checkpoint: busy (reader pinned), retry next interval"
+                        "wal checkpoint: busy (reader pinned), retry in ~60s"
                     );
                 } else {
                     tracing::info!(
@@ -2267,7 +2312,35 @@ impl Daemon {
             now_ms - s.telemetry_retention_ms
         };
         let db = self.store.db_gc();
-        let arc = self.store.ledger_archive(before_ms);
+        // Bounded batches (4 segments/command, 50ms yield between):
+        // a retention-degrade backlog must drain without starving the
+        // single store worker past reply timeouts — same discipline
+        // as the size-cap archive loop.
+        let arc = {
+            let mut total = hmcm_store::ledger::GcReport::default();
+            let mut last_err = None;
+            for _ in 0..200 {
+                match self.store.ledger_archive(before_ms, 4) {
+                    Ok(r) => {
+                        total.segments_scanned = r.segments_scanned;
+                        total.segments_archived += r.segments_archived;
+                        total.bytes_freed += r.bytes_freed;
+                        if r.segments_archived == 0 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            match last_err {
+                Some(e) => Err(e),
+                None => Ok(total),
+            }
+        };
         // Bead ww25: the size-cap archive is NOT run here — VACUUM is
         // gated on !scan_in_flight, and pressure scans run near-
         // continuously while the disk is red, so the cap (the actual
@@ -2727,10 +2800,13 @@ impl Daemon {
                         .as_ref()
                         .map(|p| p as &dyn hmcm_quarantine::purge::PolicyCheck),
                     pressure,
+                    cycle_bytes,
                 ) {
                     Ok(v) => {
-                        cycle_bytes = cycle_bytes.saturating_add(bytes);
+                        // Only bytes actually purged count toward the
+                        // per-cycle cap; deferred entries freed nothing.
                         if v.get("result").and_then(Value::as_str) == Some("purged") {
+                            cycle_bytes = cycle_bytes.saturating_add(bytes);
                             purged += 1;
                         } else {
                             deferred += 1;
@@ -2738,7 +2814,6 @@ impl Daemon {
                     }
                     Err(_) => deferred += 1,
                 }
-                let _ = cycle_bytes; // per-cycle cap enforced inside purge_entry arg=0; GAP: thread real value
             }
             let mut m = Map::new();
             m.insert("attempted".into(), json!(entries.len().min(64)));
@@ -5483,6 +5558,7 @@ impl DaemonDispatcher {
                 policy_version: plan.policy_version.clone(),
                 mode,
                 admitted_roots: admitted_roots.clone(),
+                home: crate::paths::home_dir(),
                 expected_volume,
                 est_bytes: item.size_bytes,
                 artifact_class,
@@ -6019,8 +6095,12 @@ impl DaemonDispatcher {
                 shadow_clean: true,
                 canary_cycles_met: false,
                 regret_rate_ok: s.policy.regret.suspensions().next().is_none(),
-                zero_safety_incidents: true, // GAP: incident ledger query pending
-                clean_windows_met: true,     // GAP: clean-window tracking pending
+                // Fail closed: no safety-incident ledger query / clean-
+                // window tracker exists yet, so these are UNKNOWN, never
+                // assumed-true. Canary->enforce and fallback_safe
+                // recovery stay rejected until real sources land.
+                zero_safety_incidents: false,
+                clean_windows_met: false,
             };
             let req2 = policy::TransitionRequest {
                 to: target,
@@ -6246,6 +6326,7 @@ impl DaemonDispatcher {
                 .map(|l| l as &dyn hmcm_quarantine::purge::LeaseCheck),
             Some(&pol_check),
             pressure,
+            0, // manual single-op purge: no cycle accumulation
         )
     }
 
@@ -6634,6 +6715,24 @@ impl DaemonDispatcher {
         let mk = meta_key.to_string();
         let k2 = key.to_string();
         std::thread::spawn(move || {
+            // Drop guard: the in-flight key is released on ANY exit
+            // (panic included) — an explicit remove at the end would
+            // leak the key forever if the thread panicked above it.
+            struct FlightClear {
+                shared: Arc<Mutex<DaemonShared>>,
+                key: String,
+            }
+            impl Drop for FlightClear {
+                fn drop(&mut self) {
+                    if let Ok(mut sh) = self.shared.lock() {
+                        sh.gate_reports_in_flight.remove(&self.key);
+                    }
+                }
+            }
+            let _flight = FlightClear {
+                shared: shared.clone(),
+                key: k2.clone(),
+            };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(compute));
             let v = match result {
                 Ok(Ok(v)) => v,
@@ -6648,12 +6747,6 @@ impl DaemonDispatcher {
                     tracing::error!("gate report {k2}: completion write retry failed: {e2}");
                 }
             }
-            shared
-                .lock()
-                .map(|mut sh| {
-                    sh.gate_reports_in_flight.remove(&k2);
-                })
-                .ok();
         });
         Ok(json!({"accepted": true, "running": true, "key": key}))
     }
@@ -6826,6 +6919,7 @@ mod tests {
                 Arc::new(hmcm_testkit::FakeFs::new()),
                 Arc::new(hmcm_testkit::MockVolumeOps::new()),
                 shared_clock.clone(),
+                hmcm_quarantine::purge::PurgeConfig::default(),
             )),
             events: EventBus::new(),
             shutdown: Arc::new(tokio::sync::Notify::new()),

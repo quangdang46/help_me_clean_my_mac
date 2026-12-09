@@ -67,6 +67,8 @@ pub struct OpExecContext {
     pub mode: Mode,
     /// Canonical roots this op is admitted under (L4 containment).
     pub admitted_roots: Vec<PathBuf>,
+    /// User home for the compiled-floor check (L4 re-check).
+    pub home: PathBuf,
     /// Volume recorded at plan time (L4 volume-identity check).
     pub expected_volume: Option<VolumeKey>,
     /// Estimated reclaim bytes (PlanItem.size_bytes) — feeds ratelimit
@@ -90,6 +92,7 @@ impl Default for OpExecContext {
             policy_version: String::new(),
             mode: Mode::Observe,
             admitted_roots: Vec::new(),
+            home: PathBuf::new(),
             expected_volume: None,
             est_bytes: 0,
             artifact_class: None,
@@ -358,6 +361,7 @@ impl ExecEngine {
             now: self.clock.wall(),
             mode: req.ctx.mode,
             admitted_roots: req.ctx.admitted_roots.clone(),
+            home: req.ctx.home.clone(),
             expected_volume: req.ctx.expected_volume.clone(),
             hooks: self.hooks.clone(),
         };

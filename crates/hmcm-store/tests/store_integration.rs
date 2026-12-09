@@ -883,7 +883,7 @@ fn store_db_gc_and_ledger_stats_roundtrip() {
     assert_eq!(st.archived_bytes, 0);
 
     // archive with far-future cutoff → nothing (segment is open/current)
-    let rep = store.ledger_archive(i64::MAX).unwrap();
+    let rep = store.ledger_archive(i64::MAX, usize::MAX).unwrap();
     assert_eq!(rep.segments_archived, 0, "open segment never archives");
     store.shutdown();
 }

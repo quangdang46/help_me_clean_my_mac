@@ -251,6 +251,8 @@ pub struct L4Context {
     /// Roots the op is admitted under (canonical). Used for the
     /// rename-out-of-root check and ancestor containment.
     pub admitted_roots: Vec<PathBuf>,
+    /// User home for the compiled-floor re-check (SI-3/SI-12).
+    pub home: PathBuf,
     /// Volume the plan recorded for this op (from EvidenceBundle). `None`
     /// ⇒ volume-identity check skipped (GAP: ops should always carry it;
     /// planner fills from candidate.volume).
@@ -451,6 +453,14 @@ fn revalidate_path_op(ctx: &L4Context, fp: &PathFingerprint) -> Result<(), SkipR
         return Err(SkipReason::SymlinkEscape);
     }
 
+    // ---- 5b. compiled floor re-check (SI-3/SI-12) ---------------------
+    // The scan/decide floor can be bypassed by a forged/stale plan or a
+    // path that moved under a protected root since planning. The floor
+    // is non-overridable: re-check it live, before any mutation.
+    if hmcm_core::floor::floor_match(&resolved, &ctx.home) {
+        return Err(SkipReason::FloorMatch);
+    }
+
     // ---- 6. ancestor walk: .hmcm-protect + symlink components -----------
     check_ancestors(fs, canon)?;
 
@@ -623,6 +633,7 @@ mod tests {
             now: hmcm_core::Timestamp::from_millis(1_000),
             mode: Mode::Enforce,
             admitted_roots: vec![PathBuf::from("/")],
+            home: PathBuf::from("/Users/sample-user"),
             expected_volume: Some(test_volume_key()),
             hooks: Arc::new(VolHooks),
         }
@@ -636,6 +647,27 @@ mod tests {
             partial_policy: hmcm_core::PartialPolicy::AbortAll,
             max_entries: 1000,
             expected_min_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn floor_hit_blocks_l4_even_with_admitted_root() {
+        // A forged/stale plan targeting a floor-protected tree must be
+        // refused at L4 even when the root is admitted (SI-3/SI-12).
+        let fs = FakeFs::new();
+        fs.insert_dir("/Users");
+        fs.insert_dir("/Users/sample-user");
+        fs.insert_dir("/Users/sample-user/Documents");
+        fs.insert_file("/Users/sample-user/Documents/secret.txt", b"x");
+        let canon = fs
+            .canonicalize(Path::new("/Users/sample-user/Documents/secret.txt"))
+            .unwrap();
+        let fp = fp_for(&fs, &canon);
+        let mut ctx = ctx_for(&fs);
+        ctx.admitted_roots = vec![PathBuf::from("/Users/sample-user")];
+        match revalidate_l4(&dt_op(&canon, fp), &ctx) {
+            Err(SkipReason::FloorMatch) => {}
+            other => panic!("expected FloorMatch skip, got {other:?}"),
         }
     }
 

@@ -559,6 +559,20 @@ impl Ledger {
     /// whole file. Audit data is preserved on disk — only the active
     /// dir shrinks.
     pub fn archive_older_than(&self, before_ms: i64) -> Result<GcReport, HmcmError> {
+        self.archive_older_than_limited(before_ms, usize::MAX)
+    }
+
+    /// Bounded variant of [`Self::archive_older_than`]: at most
+    /// `max_segments` archives per call, mirroring
+    /// [`Self::archive_to_size_cap_limited`]. The store worker is the
+    /// single writer thread — an unbounded age backlog (hundreds of
+    /// segments after a retention degrade) must drain in batches so
+    /// queued appends/reads are not starved past the reply timeout.
+    pub fn archive_older_than_limited(
+        &self,
+        before_ms: i64,
+        max_segments: usize,
+    ) -> Result<GcReport, HmcmError> {
         let archive_dir = self.dir.join("ledger.archive");
         let mut report = GcReport {
             archive_dir: archive_dir.clone(),
@@ -568,6 +582,9 @@ impl Ledger {
             report.segments_scanned += 1;
             if idx >= self.current_index {
                 continue; // never archive the open segment
+            }
+            if report.segments_archived >= max_segments as u32 {
+                break;
             }
             let Ok((_, last_ts)) = segment_last_ts(&path, gz) else {
                 continue;
@@ -707,9 +724,31 @@ fn compute_pub_hash_ledger(rec: &LedgerRecord) -> String {
 /// `.jsonl.gz` segments are decompressed in full (bounded by the 64MB
 /// rotation cap) — gzip streams can't be tail-seeked.
 fn segment_last_ts(path: &Path, gz: bool) -> Result<(Option<u64>, i64), HmcmError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let mut last_seq = None;
     let mut last_ts = i64::MIN;
-    for line in segment_bytes(path, gz)?.split(|b| *b == b'\n') {
+    // Plain segments are time-ordered: the tail window bounds the whole
+    // file (same TAIL_SCAN_BYTES discipline as scan_last_record) instead
+    // of reading all ~64MB just to find the newest ts_ms. Gzip streams
+    // cannot be tail-seeked and still read in full.
+    let buf: Vec<u8> = if gz {
+        segment_bytes(path, true)?
+    } else {
+        let mut f = File::open(path)?;
+        let size = f.metadata()?.len();
+        let mut buf = Vec::new();
+        if size > TAIL_SCAN_BYTES {
+            f.seek(SeekFrom::End(-(TAIL_SCAN_BYTES as i64)))?;
+            f.read_to_end(&mut buf)?;
+            if let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+                buf.drain(..=nl);
+            }
+        } else {
+            f.read_to_end(&mut buf)?;
+        }
+        buf
+    };
+    for line in buf.split(|b| *b == b'\n') {
         if line.is_empty() {
             continue;
         }

@@ -97,12 +97,49 @@ pub fn floor_glob_match(canonical: &Path) -> bool {
 /// Expand `{home}` in a floor root pattern and compare path prefixes.
 /// Returns true when `canonical` equals or is under the protected root.
 pub fn floor_root_match(canonical: &Path, home: &Path) -> bool {
+    // Case-insensitive component-wise prefix compare (APFS default is
+    // case-insensitive-preserving: a case-variant path is the same
+    // file), mirroring floor_glob_match. System roots also gain their
+    // /private canonical aliases — macOS resolves /etc -> /private/etc
+    // and /var -> /private/var before matching.
+    let is_under = |root: &Path| -> bool {
+        let mut cand = canonical.components();
+        for want in root.components() {
+            match (cand.next(), want.as_os_str().to_str()) {
+                (Some(got), Some(w)) => {
+                    let got_s = got.as_os_str().to_string_lossy();
+                    if !got_s.eq_ignore_ascii_case(w) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    };
+    let home_str = home.to_string_lossy();
     for root in FLOOR_PROTECTED_ROOTS {
-        let expanded = root.replace("{home}", &home.to_string_lossy());
-        let root_path = PathBuf::from(expanded);
-        if canonical == root_path || canonical.starts_with(&root_path) {
+        let expanded = root.replace("{home}", &home_str);
+        if is_under(Path::new(&expanded)) {
             return true;
         }
+        // /private alias for absolute system roots.
+        if let Some(rest) = expanded.strip_prefix('/') {
+            if !rest.starts_with("private/") {
+                let alias = format!("/private/{rest}");
+                if is_under(Path::new(&alias)) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Firmlink alias: canonical paths resolve the home volume under
+    // /System/Volumes/Data, while an uncanonicalized home stays at
+    // /Users/<u>. Compare the candidate with that prefix stripped too.
+    let data_prefix = "/System/Volumes/Data";
+    if let Ok(stripped) = canonical.strip_prefix(data_prefix) {
+        let rejoined = PathBuf::from("/").join(stripped);
+        return floor_root_match(&rejoined, home);
     }
     false
 }
@@ -118,4 +155,55 @@ pub fn floor_match(canonical: &Path, home: &Path) -> bool {
 /// than a `.git` dir. Callers use this after lstat shows non-dir.
 pub fn is_gitfile_candidate(path: &Path) -> bool {
     path.file_name().map(|n| n == ".git").unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home() -> PathBuf {
+        PathBuf::from("/Users/sample-user")
+    }
+
+    #[test]
+    fn root_match_covers_canonical_aliases_and_case_variants() {
+        // /etc canonicalizes to /private/etc on macOS.
+        assert!(floor_root_match(Path::new("/private/etc/hosts"), &home()));
+        assert!(floor_root_match(Path::new("/etc/hosts"), &home()));
+        assert!(floor_root_match(
+            Path::new("/private/var/db/dslocal"),
+            &home()
+        ));
+        // Case-variant user dirs are the same files on default APFS.
+        assert!(floor_root_match(
+            Path::new("/Users/sample-user/documents/secret.txt"),
+            &home()
+        ));
+        assert!(floor_root_match(
+            Path::new("/Users/sample-user/DOCUMENTS/secret.txt"),
+            &home()
+        ));
+        assert!(floor_root_match(
+            Path::new("/users/SAMPLE-USER/Downloads/x.bin"),
+            &home()
+        ));
+        // Firmlink-resolved home under the Data volume.
+        assert!(floor_root_match(
+            Path::new("/System/Volumes/Data/Users/sample-user/Desktop/a.txt"),
+            &home()
+        ));
+        // Exact root itself matches; unrelated paths do not.
+        assert!(floor_root_match(
+            Path::new("/Users/sample-user/Documents"),
+            &home()
+        ));
+        assert!(!floor_root_match(
+            Path::new("/Users/sample-user/Projects/repo/src/main.rs"),
+            &home()
+        ));
+        assert!(!floor_root_match(
+            Path::new("/Users/sample-user/Documents2/lookalike.txt"),
+            &home()
+        ));
+    }
 }

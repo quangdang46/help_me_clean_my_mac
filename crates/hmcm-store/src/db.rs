@@ -63,6 +63,11 @@ impl Db {
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "wal_autocheckpoint", 1000)
             .map_err(sqlite_err)?;
+        // Bound WAL growth when no reader pins it: autocheckpoint
+        // truncates at ~256MiB instead of growing until the daemon's
+        // 30-min TRUNCATE tick (or forever under a pinned reader).
+        conn.pragma_update(None, "journal_size_limit", 256 * 1024 * 1024)
+            .map_err(sqlite_err)?;
         conn.pragma_update(None, "temp_store", "MEMORY")
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "fullfsync", "ON")

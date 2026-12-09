@@ -679,15 +679,24 @@ async fn conn_loop(
                     push_frame(out_tx, &reply)?;
                     continue;
                 }
-                // Handler runs inline — handlers MUST be cheap or spawn
-                // their own work (e4h owns real scheduling). A panic in
-                // the handler must not kill the daemon: catch via
-                // AssertUnwindSafe is overkill for &dyn; handlers are
-                // required not to panic (documented contract).
+                // Handlers run on the blocking pool: file scans (ledger
+                // tail) and store round trips must never pin a runtime
+                // worker. A panic is contained as an error reply by the
+                // join result, not by catching inside the handler.
                 let reply_v = reply_version(req.v);
-                let reply = match handler.handle(&req) {
-                    Ok(data) => reply_ok(reply_v, &req.id, data),
-                    Err(e) => reply_err(reply_v, &req.id, &e),
+                let req_id = req.id.clone();
+                let h = handler.clone();
+                let reply = match tokio::task::spawn_blocking(move || h.handle(&req)).await {
+                    Ok(Ok(data)) => reply_ok(reply_v, &req_id, data),
+                    Ok(Err(e)) => reply_err(reply_v, &req_id, &e),
+                    Err(join_err) => {
+                        tracing::error!("ipc handler panicked/failed: {join_err}");
+                        reply_err(
+                            reply_v,
+                            &req_id,
+                            &IpcError::protocol(codes::E_JOURNAL, "handler panicked"),
+                        )
+                    }
                 };
                 push_frame(out_tx, &reply)?;
             }

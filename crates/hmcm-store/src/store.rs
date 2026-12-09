@@ -184,6 +184,7 @@ pub enum StoreCmd {
     /// archive, never delete; audit chain preserved on disk).
     LedgerArchive {
         before_ms: i64,
+        max_segments: usize,
         reply: Sender<Result<crate::ledger::GcReport, HmcmError>>,
     },
     /// Archive oldest closed ledger segments until total active bytes
@@ -256,6 +257,8 @@ pub struct Store {
     db_path: PathBuf,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     pub health: Arc<Mutex<LedgerHealth>>,
+    /// True once the worker finished Db::open_fast (schema applied).
+    ready: Arc<std::sync::atomic::AtomicBool>,
     #[doc(hidden)]
     pub test_meta_probe: SharedMetaProbe,
 }
@@ -303,9 +306,11 @@ impl Store {
         );
 
         let health = Arc::new(Mutex::new(LedgerHealth::Ok));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = channel::<StoreCmd>();
         let clock_w = clock.clone();
         let health_w = health.clone();
+        let ready_w = ready.clone();
         let journal_path_w = journal_path.clone();
         let ledger_dir_w = ledger_dir.clone();
         let db_path_w = db_path.clone();
@@ -348,6 +353,7 @@ impl Store {
                     "hmcm store: worker db open elapsed_ms={}",
                     db_open_started.elapsed().as_millis()
                 );
+                ready_w.store(true, std::sync::atomic::Ordering::Release);
                 {
                     let check_path = db_path_w.clone();
                     std::thread::Builder::new()
@@ -574,11 +580,15 @@ impl Store {
                                     .map_err(|e| HmcmError::Internal(format!("meta set: {e}")));
                                 let _ = reply.send(r);
                             }
-                            StoreCmd::LedgerArchive { before_ms, reply } => {
+                            StoreCmd::LedgerArchive {
+                                before_ms,
+                                max_segments,
+                                reply,
+                            } => {
                                 // Flush pending telemetry so segment age
                                 // reflects the true tail before archiving.
                                 let _ = ledger.flush_pending_telemetry();
-                                let r = ledger.archive_older_than(before_ms);
+                                let r = ledger.archive_older_than_limited(before_ms, max_segments);
                                 let _ = reply.send(r);
                             }
                             StoreCmd::LedgerArchiveToCap {
@@ -632,9 +642,15 @@ impl Store {
                                 // SQLITE_BUSY if the detached db-check reader
                                 // still holds the WAL — harmless, next boot
                                 // just pays the replay again.
-                                let _ = db
+                                match db
                                     .conn_mut()
-                                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                                {
+                                    Ok(()) => tracing::info!("shutdown wal checkpoint: truncated"),
+                                    Err(e) => tracing::warn!(
+                                        "shutdown wal checkpoint failed (next boot replays WAL): {e}"
+                                    ),
+                                }
                                 break 'worker;
                             }
                         }
@@ -654,6 +670,7 @@ impl Store {
                 db_path,
                 worker: Arc::new(Mutex::new(Some(handle))),
                 health,
+                ready,
                 test_meta_probe: probe,
             },
             records,
@@ -900,15 +917,49 @@ impl Store {
     /// writer. `open_with_flags` read-only pattern reused from the
     /// devin session poller.
     fn read_conn(&self) -> Result<rusqlite::Connection, HmcmError> {
+        // Read-only bypass reads must not race the worker's schema
+        // creation on a fresh DB (tables don't exist yet -> spurious
+        // "no such table"). Wait bounded for the worker-ready flag;
+        // a failed worker never sets it, and the retry loop below
+        // then surfaces the real open error.
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !self.ready.load(std::sync::atomic::Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+                && *self.health.lock().unwrap() != LedgerHealth::Failed
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         let uri = format!("file:{}?mode=ro", self.db_path.display());
-        let conn = rusqlite::Connection::open_with_flags(
-            &uri,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-        )
-        .map_err(|e| HmcmError::Internal(format!("store read open: {e}")))?;
-        conn.pragma_update(None, "busy_timeout", 5000)
-            .map_err(|e| HmcmError::Internal(format!("store read busy_timeout: {e}")))?;
-        Ok(conn)
+        // Fresh-DB race: the worker creates index.sqlite at open, but a
+        // read-only open issued immediately afterwards can still fail
+        // ("unable to open database file") until the first WAL frame /
+        // -shm materializes. Retry briefly (bounded ~250ms); steady
+        // state this never triggers.
+        let mut last_err = None;
+        for _ in 0..10 {
+            match rusqlite::Connection::open_with_flags(
+                &uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            ) {
+                Ok(conn) => {
+                    conn.pragma_update(None, "busy_timeout", 5000)
+                        .map_err(|e| {
+                            HmcmError::Internal(format!("store read busy_timeout: {e}"))
+                        })?;
+                    return Ok(conn);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+        Err(HmcmError::Internal(format!(
+            "store read open: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        )))
     }
 
     /// Upsert a lease record by lease_id.
@@ -934,14 +985,11 @@ impl Store {
         recv_store_reply(rx, "lease_delete", t)
     }
 
-    /// All persisted lease records.
+    /// All persisted lease records. Pure read — served on the
+    /// read-only bypass so it cannot queue behind archive/checkpoint
+    /// commands on the single store worker.
     pub fn lease_load_all(&self) -> Result<Vec<LeaseRecordRow>, HmcmError> {
-        let (tx, rx) = channel();
-        let t = Instant::now();
-        self.tx
-            .send(StoreCmd::LeaseLoadAll { reply: tx })
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        recv_store_reply(rx, "lease_load_all", t)
+        lease_query(&self.read_conn()?, None)
     }
 
     /// Lease records expiring at or before `before_ms` (sweeper query).
@@ -981,17 +1029,9 @@ impl Store {
         recv_store_reply(rx, "review_request_set_status", t)
     }
 
-    /// Fetch one review request (None if absent).
+    /// Fetch one review request (None if absent). Read-only bypass.
     pub fn review_request_get(&self, id: &str) -> Result<Option<ReviewRequestRow>, HmcmError> {
-        let (tx, rx) = channel();
-        let t = Instant::now();
-        self.tx
-            .send(StoreCmd::ReviewRequestGet {
-                id: id.to_string(),
-                reply: tx,
-            })
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        recv_store_reply(rx, "review_request_get", t)
+        review_request_get(&self.read_conn()?, id)
     }
 
     /// Review requests with expires_at <= `before_ms`.
@@ -1044,33 +1084,24 @@ impl Store {
         recv_store_reply(rx, "review_verdict_upsert", t)
     }
 
-    /// All verdicts for one review request.
+    /// All verdicts for one review request. Read-only bypass.
     pub fn review_verdicts_for_request(
         &self,
         request_id: &str,
     ) -> Result<Vec<ReviewVerdictRow>, HmcmError> {
-        let (tx, rx) = channel();
-        let t = Instant::now();
-        self.tx
-            .send(StoreCmd::ReviewVerdictsForRequest {
-                request_id: request_id.to_string(),
-                reply: tx,
-            })
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        recv_store_reply(rx, "review_verdicts_for_request", t)
+        review_verdicts_for_request(&self.read_conn()?, request_id)
     }
 
-    /// Read a `meta` KV value (None if absent).
+    /// Read a `meta` KV value (None if absent). Read-only bypass —
+    /// gate-report handlers poll this while archival may occupy the
+    /// worker; it must answer promptly (or not at all), never queue.
     pub fn meta_get(&self, key: &str) -> Result<Option<String>, HmcmError> {
-        let (tx, rx) = channel();
-        let t = Instant::now();
-        self.tx
-            .send(StoreCmd::MetaGet {
-                key: key.to_string(),
-                reply: tx,
+        self.read_conn()?
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| {
+                r.get::<_, String>(0)
             })
-            .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
-        recv_store_reply(rx, "meta_get", t)
+            .optional()
+            .map_err(|e| HmcmError::Internal(format!("meta get: {e}")))
     }
 
     /// Upsert a `meta` KV value.
@@ -1094,12 +1125,17 @@ impl Store {
 
     /// Archive ledger segments older than `before_ms` into
     /// `ledger.archive/` — kx5 db_gc trigger path.
-    pub fn ledger_archive(&self, before_ms: i64) -> Result<crate::ledger::GcReport, HmcmError> {
+    pub fn ledger_archive(
+        &self,
+        before_ms: i64,
+        max_segments: usize,
+    ) -> Result<crate::ledger::GcReport, HmcmError> {
         let (tx, rx) = channel();
         let t = Instant::now();
         self.tx
             .send(StoreCmd::LedgerArchive {
                 before_ms,
+                max_segments,
                 reply: tx,
             })
             .map_err(|_| HmcmError::StoreUnhealthy("store worker gone".into()))?;
