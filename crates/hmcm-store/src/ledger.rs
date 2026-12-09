@@ -485,18 +485,31 @@ impl Ledger {
         F: FnMut(&LedgerRecord) -> Result<(), HmcmError>,
     {
         use std::io::BufRead;
-        // Byte anchors `"kind":"<k>"` (compact and spaced forms). A line
-        // missing every anchor cannot be a requested kind — same
-        // prefilter discipline as the daemon tail scan (bead 3qsb).
-        let mut anchors: Vec<Vec<u8>> = Vec::with_capacity(kinds.len() * 2);
-        for k in kinds {
-            anchors.push(format!("\"kind\":\"{k}\"").into_bytes());
-            anchors.push(format!("\"kind\": \"{k}\"").into_bytes());
-        }
+        // Single rare-anchor scan for `kind"`, then compare the kind
+        // value at those few positions (same discipline as the daemon
+        // tail scan, bead 3qsb). The previous form ran windows().any()
+        // per anchor (24 anchors x every byte offset) — quadratic on
+        // multi-GB ledgers and the reason soak recompute took tens of
+        // minutes. Necessary, not sufficient: parse stays authoritative.
+        const ANCHOR: &[u8] = b"kind\"";
         let bytes_contain = |line: &[u8]| -> bool {
-            anchors
-                .iter()
-                .any(|a| line.windows(a.len()).any(|w| w == a.as_slice()))
+            let mut i = 0usize;
+            while i + ANCHOR.len() <= line.len() {
+                let Some(off) = line[i..].windows(ANCHOR.len()).position(|w| w == ANCHOR) else {
+                    return false;
+                };
+                let after = i + off + ANCHOR.len();
+                let rest = &line[after..];
+                for k in kinds {
+                    let compact = format!(":\"{k}\"");
+                    let spaced = format!(": \"{k}\"");
+                    if rest.starts_with(compact.as_bytes()) || rest.starts_with(spaced.as_bytes()) {
+                        return true;
+                    }
+                }
+                i = after;
+            }
+            false
         };
         let mut line: Vec<u8> = Vec::with_capacity(4096);
         for (_, path, gz) in all_segment_files(&self.dir, &self.archive_dirs())? {
