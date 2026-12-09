@@ -150,6 +150,17 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: PolicyCmd,
     },
+    /// Read-only decision explainer: why was this path flagged,
+    /// skipped, or protected? Local index+ledger read — no daemon
+    /// round-trip, works while the daemon is mid-cycle.
+    Explain {
+        /// Path (or `cand-…` id) to explain.
+        path: PathBuf,
+        /// Also scan compressed archive segments (slower; default is
+        /// the active ledger dir only).
+        #[arg(long)]
+        deep: bool,
+    },
     /// Ledger inspection.
     Ledger {
         #[command(subcommand)]
@@ -608,6 +619,36 @@ pub async fn run(cli: &Cli) -> i32 {
         }
         Commands::Config { cmd } => run_config(cli, cmd),
         Commands::Policy { cmd } => run_policy(cli, cmd).await,
+        Commands::Explain { path, deep } => {
+            let data_root = cli
+                .data_root
+                .clone()
+                .unwrap_or_else(crate::paths::data_root);
+            match crate::explain::explain(&data_root, path, *deep) {
+                Ok(v) => {
+                    if cli.json || cli.quiet {
+                        println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                    } else {
+                        // Human summary first, full JSON after a marker
+                        // so scripts can still parse --json output.
+                        if let Some(lines) = v.get("explanation").and_then(Value::as_array) {
+                            for l in lines.iter().filter_map(Value::as_str) {
+                                println!("{l}");
+                            }
+                            println!("---");
+                        }
+                        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    }
+                    EXIT_OK
+                }
+                Err(e) => {
+                    if !cli.quiet {
+                        eprintln!("hmcm: explain: {e}");
+                    }
+                    EXIT_GENERIC
+                }
+            }
+        }
         Commands::Ledger { cmd } => run_ledger(cli, cmd).await,
         Commands::Hook { agent, event } => {
             crate::hook_shim::run(
@@ -1019,7 +1060,7 @@ async fn run_ledger(cli: &Cli, cmd: &LedgerCmd) -> i32 {
 fn completion_script(shell: &str) -> String {
     let cmds = "daemon service scan status plan approve reject verify \
                 quarantine lease agent review advise doctor config policy \
-                ledger hook completion";
+                explain ledger hook completion";
     match shell {
         "bash" => format!(
             "_hmcm() {{ COMPREPLY=($(compgen -W \"{cmds}\" -- \"$2\")); }}\n\

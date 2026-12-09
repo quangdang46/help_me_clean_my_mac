@@ -454,6 +454,7 @@ name = "hmcm"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
  "hex",
  "hmcm-core",
  "hmcm-exec",

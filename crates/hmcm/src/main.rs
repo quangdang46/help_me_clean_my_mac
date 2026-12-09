@@ -39,6 +39,7 @@
 mod cli;
 mod daemon;
 mod doctor;
+mod explain;
 mod hook_shim;
 mod instance;
 use hmcm::{ipc, paths};
