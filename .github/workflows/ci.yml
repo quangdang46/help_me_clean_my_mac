@@ -34,8 +34,11 @@ jobs:
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: cargo --version
 
+      # Prebuilt bottles, not `cargo install`: latest nextest/audit/deny
+      # releases now require rustc > our pinned MSRV 1.89.0, and
+      # compiling them from source also costs ~10min per run.
       - name: Install cargo-nextest
-        run: cargo install cargo-nextest --locked
+        run: brew install cargo-nextest
 
       - name: Run tests
         run: cargo nextest run --workspace --all-targets
@@ -56,7 +59,7 @@ jobs:
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: cargo --version
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: brew install cargo-audit
       # vulnerabilities = deny (spec §37 "warnings=deny for vulnerabilities").
       # RUSTSEC-2026-0459 (bundled SQLite CVE in libsqlite3-sys) is ignored
       # pending an MSRV/rusqlite upgrade decision — see deny.toml +
@@ -74,6 +77,6 @@ jobs:
       - name: Install Rust toolchain (rust-toolchain.toml)
         run: cargo --version
       - name: Install cargo-deny
-        run: cargo install cargo-deny --locked
+        run: brew install cargo-deny
       - name: cargo deny check
         run: cargo deny check
