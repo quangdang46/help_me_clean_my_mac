@@ -33,7 +33,18 @@ else
 fi
 
 # --- ledger completeness (soak_report checks) -------------------------------
-SOAK="$("$HMCM" ledger soak 2>/dev/null)"
+# soak_report is async: the daemon returns {"accepted","running"} while a
+# worker scans the (multi-GB) ledger, then caches the result. Poll until
+# a response carrying "checks" arrives; a response without checks must
+# FAIL, never pass vacuously.
+# The worker decompresses+parses every ledger segment (multi-GB); allow
+# up to ~20min before declaring the report unavailable.
+SOAK=""
+for _ in $(seq 1 120); do
+  SOAK="$("$HMCM" ledger soak 2>/dev/null)"
+  [ -n "$SOAK" ] && printf '%s' "$SOAK" | grep -q '"checks"' && break
+  sleep 10
+done
 if [ -z "$SOAK" ]; then
   fail "ledger_soak" "hmcm ledger soak produced no output"
 else
@@ -42,12 +53,14 @@ else
   python3 - "$SOAK_FILE" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
-fails=[]
-for c in d.get("checks",[]):
+checks=d.get("checks")
+if not checks:
+    print(f"{'':28} FAIL  ledger_soak: response has no checks (status={d.get('status','?')})")
+    sys.exit(1)
+for c in checks:
     mark="PASS" if c.get("pass") else "FAIL"
     print(f"{'':28} {mark}  {c['name']}: {c['detail']}")
-    if not c.get("pass"): fails.append(c["name"])
-sys.exit(1 if fails else 0)
+sys.exit(1 if any(not c.get("pass") for c in checks) else 0)
 PY
   [ $? -ne 0 ] && FAIL=1
   rm -f "$SOAK_FILE"

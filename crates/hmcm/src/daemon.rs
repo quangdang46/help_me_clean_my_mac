@@ -390,6 +390,26 @@ fn gate_report_running_for_owner(v: &Value, pid: u32) -> bool {
         && v.get("owner_pid").and_then(Value::as_u64) == Some(pid as u64)
 }
 
+/// Completed gate reports are cached in store meta because the scan is
+/// multi-GB — but a gate must reflect the ledger *now*. A cached result
+/// older than this TTL is recomputed; legacy bare results carry no
+/// `finished_ms` and are always treated as stale (bead 6yi7: the soak
+/// report stayed pinned at its first computation, so coverage_span
+/// could never reach the 7d requirement).
+const GATE_REPORT_TTL_MS: i64 = 60 * 60 * 1000;
+
+/// Fresh completed gate report from a cached meta value.
+/// Stored shape: `{"finished_ms":…,"result":<report-or-error>}`.
+/// Returns None for stale entries, legacy bare results, running
+/// markers, and non-report shapes — the caller then recomputes.
+fn fresh_gate_report_result(v: &Value, now_ms: i64) -> Option<Value> {
+    let finished = v.get("finished_ms").and_then(Value::as_i64)?;
+    if now_ms.saturating_sub(finished) >= GATE_REPORT_TTL_MS {
+        return None;
+    }
+    v.get("result").cloned()
+}
+
 #[cfg(test)]
 mod gate_report_tests {
     use super::*;
@@ -406,6 +426,34 @@ mod gate_report_tests {
             &json!({"status":"ok","owner_pid":std::process::id()}),
             std::process::id()
         ));
+    }
+
+    #[test]
+    fn gate_report_cache_respects_ttl_and_legacy_shape() {
+        let now = 1_000_000_000i64;
+        // Fresh wrapped result → returned.
+        let fresh = json!({"finished_ms": now - 1000, "result": {"pass": true}});
+        assert_eq!(
+            fresh_gate_report_result(&fresh, now),
+            Some(json!({"pass": true}))
+        );
+        // Older than TTL → stale.
+        let stale = json!({"finished_ms": now - GATE_REPORT_TTL_MS - 1, "result": {"pass": true}});
+        assert_eq!(fresh_gate_report_result(&stale, now), None);
+        // Exactly at TTL boundary → stale (>=).
+        let edge = json!({"finished_ms": now - GATE_REPORT_TTL_MS, "result": {"pass": true}});
+        assert_eq!(fresh_gate_report_result(&edge, now), None);
+        // Legacy bare report (pre-6yi7 shape) → always recompute.
+        assert_eq!(fresh_gate_report_result(&json!({"pass": true}), now), None);
+        // Running marker / error shape without wrapper → recompute.
+        assert_eq!(
+            fresh_gate_report_result(&json!({"status":"running","owner_pid":1}), now),
+            None
+        );
+        assert_eq!(
+            fresh_gate_report_result(&json!({"status":"error","error":"x"}), now),
+            None
+        );
     }
 
     /// Bead 3qsb: the chunked backwards scan must return the same records
@@ -6224,8 +6272,8 @@ impl DaemonDispatcher {
                 if gate_report_running_for_owner(&v, pid) {
                     return Ok(json!({"accepted": true, "running": true, "key": key}));
                 }
-                if v.get("status").and_then(Value::as_str) != Some("running") {
-                    return Ok(v);
+                if let Some(result) = fresh_gate_report_result(&v, now_ms) {
+                    return Ok(result);
                 }
             }
         }
@@ -6235,6 +6283,7 @@ impl DaemonDispatcher {
         );
         let dir = self.daemon.store.ledger_dir().clone();
         let store = self.daemon.store.clone();
+        let clock = self.daemon.clock.clone();
         let mk = meta_key.clone();
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6247,7 +6296,11 @@ impl DaemonDispatcher {
                 Ok(Err(e)) => json!({"status":"error","error": e.to_string()}),
                 Err(_) => json!({"status":"error","error":"gate report worker panicked"}),
             };
-            let _ = store.meta_set(&mk, &v.to_string());
+            let finished_ms = clock.wall().as_millis();
+            let _ = store.meta_set(
+                &mk,
+                &json!({"finished_ms": finished_ms, "result": v}).to_string(),
+            );
         });
         Ok(json!({"accepted": true, "running": true, "key": key}))
     }
@@ -6268,8 +6321,8 @@ impl DaemonDispatcher {
                 if gate_report_running_for_owner(&v, pid) {
                     return Ok(json!({"accepted": true, "running": true, "key": key}));
                 }
-                if v.get("status").and_then(Value::as_str) != Some("running") {
-                    return Ok(v);
+                if let Some(result) = fresh_gate_report_result(&v, now_ms) {
+                    return Ok(result);
                 }
             }
         }
@@ -6279,6 +6332,7 @@ impl DaemonDispatcher {
         );
         let dir = self.daemon.store.ledger_dir().clone();
         let store = self.daemon.store.clone();
+        let clock = self.daemon.clock.clone();
         let mk = meta_key.clone();
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6291,7 +6345,11 @@ impl DaemonDispatcher {
                 Ok(Err(e)) => json!({"status":"error","error": e.to_string()}),
                 Err(_) => json!({"status":"error","error":"gate report worker panicked"}),
             };
-            let _ = store.meta_set(&mk, &v.to_string());
+            let finished_ms = clock.wall().as_millis();
+            let _ = store.meta_set(
+                &mk,
+                &json!({"finished_ms": finished_ms, "result": v}).to_string(),
+            );
         });
         Ok(json!({"accepted": true, "running": true, "key": key}))
     }
