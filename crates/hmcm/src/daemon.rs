@@ -143,8 +143,12 @@ fn ledger_maintenance_due(now_mono: u64, scan_busy: bool, last_maintenance_mono:
 /// `verify:pending_count == 0` (`hmcm_store::VERIFY_PENDING_META_KEY`),
 /// run one full verify scan per interval so a lost increment (crash
 /// between the exec worker's ledger append and meta bump) can't strand
-/// a verification forever.
-const VERIFY_FULL_SCAN_INTERVAL_MS: u64 = 30 * 60 * 1000;
+/// a verification forever. The scan decompresses every ledger segment —
+/// on a multi-GB archive that is minutes of CPU per pass, so the
+/// interval is hours, not minutes: pending verifications still resolve
+/// on the 30s tick via the counter gate, and this pass is only the
+/// counter-loss backstop.
+const VERIFY_FULL_SCAN_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// Active-ledger size cap (bead vmtk): maintenance archives the oldest
 /// closed segments (gzip → `ledger.archive/`, never deleted, still
@@ -1512,6 +1516,7 @@ impl Daemon {
             clock.clone(),
         ));
 
+        let verify_scan_seed_mono = clock.mono_ms();
         let daemon = Arc::new(Daemon {
             data_root: root.clone(),
             sock: root.join("hmcm.sock"),
@@ -1539,7 +1544,12 @@ impl Daemon {
             deny_cache: Arc::new(hmcm_macos::timeout_fs::DenialCache::new(
                 Duration::from_secs(3600),
             )),
-            verify_full_scan_mono: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            // Seed with boot mono: a 0 init makes the first VerifySweep
+            // tick "reconcile due" and forces a full-ledger decompress
+            // scan minutes after every restart (bead umi CPU/I/O load).
+            verify_full_scan_mono: Arc::new(std::sync::atomic::AtomicU64::new(
+                verify_scan_seed_mono,
+            )),
         });
 
         // 12. daemon_started ledger record (authoritative).
@@ -5915,6 +5925,10 @@ impl DaemonDispatcher {
         let clock = d.clock.clone();
         let shared = d.shared.clone();
         let full_scan = d.verify_full_scan_mono.clone();
+        // Manual verify is explicit intent — force the reconcile path so
+        // the pass actually scans even when the pending counter is 0 and
+        // the periodic reconcile isn't due yet.
+        full_scan.store(0, std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             let rep =
                 verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, full_scan.as_ref());
