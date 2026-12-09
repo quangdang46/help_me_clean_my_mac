@@ -139,6 +139,13 @@ fn ledger_maintenance_due(now_mono: u64, scan_busy: bool, last_maintenance_mono:
     !scan_busy && now_mono.saturating_sub(last_maintenance_mono) >= LEDGER_MAINTENANCE_COOLDOWN_MS
 }
 
+/// Drift reconcile for the verify sweep (bead ngx6): even at
+/// `verify:pending_count == 0` (`hmcm_store::VERIFY_PENDING_META_KEY`),
+/// run one full verify scan per interval so a lost increment (crash
+/// between the exec worker's ledger append and meta bump) can't strand
+/// a verification forever.
+const VERIFY_FULL_SCAN_INTERVAL_MS: u64 = 30 * 60 * 1000;
+
 /// Active-ledger size cap (bead vmtk): maintenance archives the oldest
 /// closed segments (gzip → `ledger.archive/`, never deleted, still
 /// readable via `for_each_range`) until active bytes fit. Age-based
@@ -1231,6 +1238,9 @@ pub struct Daemon {
     /// `ttl` across scan cycles and reconcile sweeps instead of re-paying
     /// the 10s kernel pend + leaked helper thread per attempt.
     deny_cache: Arc<hmcm_macos::timeout_fs::DenialCache>,
+    /// Mono-ms of the last UNGATED verify sweep (pending==0 reconcile).
+    /// Atomic because the sweep runs on blocking threads (bead ngx6).
+    verify_full_scan_mono: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Daemon {
@@ -1529,6 +1539,7 @@ impl Daemon {
             deny_cache: Arc::new(hmcm_macos::timeout_fs::DenialCache::new(
                 Duration::from_secs(3600),
             )),
+            verify_full_scan_mono: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
 
         // 12. daemon_started ledger record (authoritative).
@@ -2554,30 +2565,18 @@ impl Daemon {
 
     /// Resolve due verification points (+30s/+60s/+5m), append resolved
     /// `verification` records, and feed outcomes into RegretTracker +
-    /// `regret_event` ledger records. Blocking ledger/fs work runs on a
-    /// blocking thread; the shared mutex is held only for the tracker
-    /// fold-in (short).
+    /// `regret_event` ledger records. The O(ledger) scan runs lock-free;
+    /// `shared` is held only for the in-memory tracker fold (bead ngx6 —
+    /// the old code held it across the whole scan and stalled IPC +
+    /// FSEvents for minutes on a multi-GB ledger).
     async fn run_verify_pass(&self) -> hmcm::verify_pass::VerifyPassReport {
         let fs = self.pal.fs.clone();
         let store = self.store.clone();
         let clock = self.clock.clone();
         let shared = self.shared.clone();
+        let full_scan = self.verify_full_scan_mono.clone();
         tokio::task::spawn_blocking(move || {
-            // Ledger scan + statfs sampling happen lock-free; only the
-            // tracker mutation needs the shared lock.
-            let report = {
-                // verify_pass needs &mut RegretTracker — take the lock for
-                // the whole pass (it's short: one ledger scan + ≤3
-                // statfs per pending op; the tracker ops are in-memory).
-                let mut s = shared.lock().unwrap();
-                hmcm::verify_pass::run_verify_pass(
-                    &fs,
-                    &store,
-                    clock.as_ref(),
-                    &mut s.policy.regret,
-                )
-            };
-            report
+            verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, full_scan.as_ref())
         })
         .await
         .unwrap_or_default()
@@ -4950,6 +4949,68 @@ impl DaemonDispatcher {
     }
 }
 
+/// Shared verify-sweep body (scheduler `VerifySweep` tick + `verify`
+/// IPC). Bead ngx6: the ledger scan is O(all segments) — on a multi-GB
+/// ledger it used to run while holding `shared`, starving IPC handlers
+/// and every FSEvents callback for minutes. Now: (1) a pending-counter
+/// gate skips the scan entirely when no verification is outstanding
+/// (observe mode ⇒ never any), with a periodic ungated reconcile for
+/// drift; (2) the scan + point resolution + `verification` appends run
+/// lock-free; (3) `shared` is held only for the in-memory tracker fold;
+/// (4) `regret_event` appends happen after unlock.
+fn verify_pass_blocking(
+    fs: &Arc<dyn FsOps>,
+    store: &hmcm_store::Store,
+    clock: &dyn hmcm_core::clock::Clock,
+    shared: &Arc<Mutex<DaemonShared>>,
+    full_scan_mono: &std::sync::atomic::AtomicU64,
+) -> hmcm::verify_pass::VerifyPassReport {
+    use std::sync::atomic::Ordering;
+    let now = clock.mono_ms();
+    let pending = store
+        .meta_get(hmcm_store::VERIFY_PENDING_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let reconcile_due =
+        now.saturating_sub(full_scan_mono.load(Ordering::Relaxed)) >= VERIFY_FULL_SCAN_INTERVAL_MS;
+    if pending == 0 && !reconcile_due {
+        return hmcm::verify_pass::VerifyPassReport::default();
+    }
+    if reconcile_due {
+        full_scan_mono.store(now, Ordering::Relaxed);
+    }
+    let (rep, signals) = hmcm::verify_pass::run_verify_pass_collect(fs, store, clock);
+    if rep.completed > 0 {
+        // Each completed verdict resolves one pending record. Clamp at
+        // 0: legacy/pre-counter records can drive it negative without
+        // harm (the reconcile scan re-checks the ledger regardless).
+        if let Ok(Some(cur)) = store.meta_get(hmcm_store::VERIFY_PENDING_META_KEY) {
+            if let Ok(n) = cur.parse::<u64>() {
+                let _ = store.meta_set(
+                    hmcm_store::VERIFY_PENDING_META_KEY,
+                    &n.saturating_sub(rep.completed as u64).to_string(),
+                );
+            }
+        }
+    }
+    if signals.is_empty() {
+        return rep;
+    }
+    let payloads = {
+        let mut s = shared.lock().unwrap();
+        signals
+            .iter()
+            .map(|sig| regret_events::outcome_payload(&mut s.policy.regret, clock, sig))
+            .collect::<Vec<_>>()
+    };
+    for p in payloads {
+        let _ = store.ledger_append(hmcm_store::ledger::kinds::REGRET_EVENT, p, true);
+    }
+    rep
+}
+
 impl CommandHandler for DaemonDispatcher {
     fn handle(&self, req: &Request) -> Result<Value, IpcError> {
         match req.cmd.as_str() {
@@ -5853,14 +5914,10 @@ impl DaemonDispatcher {
         let store = d.store.clone();
         let clock = d.clock.clone();
         let shared = d.shared.clone();
+        let full_scan = d.verify_full_scan_mono.clone();
         std::thread::spawn(move || {
-            let mut s = shared.lock().unwrap();
-            let rep = hmcm::verify_pass::run_verify_pass(
-                &fs,
-                &store,
-                clock.as_ref(),
-                &mut s.policy.regret,
-            );
+            let rep =
+                verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, full_scan.as_ref());
             tracing::info!(
                 progressed = rep.progressed,
                 completed = rep.completed,
@@ -6378,6 +6435,7 @@ impl DaemonDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hmcm_core::clock::Clock as _;
     use hmcm_core::Tier;
     use hmcm_store::rows::SweepIndexRow;
 
@@ -6496,6 +6554,7 @@ mod tests {
             deny_cache: Arc::new(hmcm_macos::timeout_fs::DenialCache::new(
                 Duration::from_secs(3600),
             )),
+            verify_full_scan_mono: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
         (DaemonDispatcher { daemon }, clock)
     }
@@ -6664,6 +6723,69 @@ mod tests {
         };
         assert_eq!(code, codes::E_NOTFOUND);
         assert_eq!(message, "quarantine entry nope not found");
+    }
+
+    /// Bead ngx6: the verify sweep gates its O(ledger) scan on the
+    /// pending counter (observe mode ⇒ never any), skips cleanly when
+    /// nothing is due, and — when a verification IS pending — resolves
+    /// it lock-free, folds the outcome under a brief `shared` hold, and
+    /// decrements the counter.
+    #[test]
+    fn verify_pass_blocking_gates_and_resolves() {
+        let (d, clock) = lease_dispatcher();
+        let store = d.daemon.store.clone();
+        let shared = d.daemon.shared.clone();
+        let fs = d.daemon.pal.fs.clone();
+        let key = hmcm_store::VERIFY_PENDING_META_KEY;
+
+        // pending=0 + reconcile not due → skip without stamping the
+        // reconcile atomic.
+        let not_due = Arc::new(std::sync::atomic::AtomicU64::new(clock.mono_ms()));
+        let rep = verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, not_due.as_ref());
+        assert_eq!(rep.completed, 0);
+        assert_eq!(
+            not_due.load(std::sync::atomic::Ordering::Relaxed),
+            clock.mono_ms()
+        );
+
+        // Seed one unresolved verification (all points already due on
+        // the manual clock) + pending counter = 1.
+        let v = hmcm_exec::verify::VerificationRecord {
+            op_id: "op-v1".into(),
+            op_kind: "delete".into(),
+            before_avail_bytes: 0,
+            after_avail_bytes: 0,
+            signed_delta_bytes: 0,
+            expected_reclaim_bytes: 0,
+            scheduled_offsets_ms: [30_000, 60_000, 300_000],
+            points: hmcm_exec::verify::schedule_points(0),
+            verdict: None,
+            confounded: false,
+            confounders: hmcm_exec::verify::Confounders::default(),
+            candidate_id: None,
+            tier: Some("safe".into()),
+            artifact_class: Some("test".into()),
+            skip_class: Some("executed".into()),
+            target_path: None,
+        };
+        let payload = serde_json::to_value(&v).unwrap();
+        store
+            .ledger_append("verification", payload.as_object().unwrap().clone(), true)
+            .unwrap();
+        store.meta_set(key, "1").unwrap();
+
+        // Reconcile-due atomic (0) forces the scan regardless.
+        let due = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rep = verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, due.as_ref());
+        assert_eq!(rep.completed, 1, "due verification must finalize");
+        assert_eq!(
+            store.meta_get(key).unwrap().as_deref(),
+            Some("0"),
+            "pending counter decremented per finalized verdict"
+        );
+        // A follow-up pass with nothing pending skips the scan again.
+        let rep = verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, due.as_ref());
+        assert_eq!(rep.completed, 0);
     }
 
     #[test]

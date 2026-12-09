@@ -20,6 +20,15 @@ fn sqlite_err(e: rusqlite::Error) -> HmcmError {
     HmcmError::Storage(e.to_string())
 }
 
+/// Store-meta key counting UNRESOLVED `verification` records (ops with
+/// scheduled points still outstanding). The exec worker increments on
+/// append; the daemon's verify sweep decrements per finalized verdict
+/// and skips its O(ledger) scan while this is zero (bead ngx6 — the
+/// scan ran every 30s tick and used to hold the daemon's shared mutex
+/// for minutes on a multi-GB ledger). Lives here so both hmcm-exec
+/// (producer) and hmcm (consumer) share one definition.
+pub const VERIFY_PENDING_META_KEY: &str = "verify:pending_count";
+
 use crate::db::Db;
 use crate::journal::{Journal, JournalSeq};
 use crate::ledger::{Ledger, LedgerHealth};

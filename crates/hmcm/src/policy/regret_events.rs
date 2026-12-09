@@ -46,18 +46,17 @@ pub fn cell_for(tier: &str, skip_class: &str, artifact_class: &str) -> CellKey {
     CellKey::new(tier, skip_class, artifact_class)
 }
 
-/// Feed the tracker AND append the authoritative `regret_event` ledger
-/// record. The in-memory outcome is recorded FIRST so `posterior`
-/// reflects post-event counts; a ledger failure is returned to the
-/// caller (the live suspension gate still has the event — the ledger
-/// is the audit/replay trail, and `store.health()` gating keeps exec
-/// honest about degraded durability).
-pub fn record_outcome(
+/// Tracker fold + `regret_event` payload build, WITHOUT the ledger
+/// append. Splitting this out lets callers hold a shared-state lock
+/// only for the in-memory fold and perform the (blocking) store
+/// append after unlocking — the verify sweep learned this the hard
+/// way (bead ngx6: a multi-GB ledger scan under `shared` stalled IPC
+/// + FSEvents for minutes).
+pub fn outcome_payload(
     tracker: &mut RegretTracker,
-    store: &Store,
     clock: &dyn Clock,
     sig: &RegretSignal,
-) -> Result<(), HmcmError> {
+) -> Map<String, Value> {
     let at = clock.wall();
     tracker.record_outcome(&sig.cell, sig.outcome, sig.op_id.clone(), at);
     let (cleans, regrets) = tracker.cell_counts(&sig.cell, at);
@@ -97,6 +96,22 @@ pub fn record_outcome(
             "regrets": regrets,
         }),
     );
+    p
+}
+
+/// Feed the tracker AND append the authoritative `regret_event` ledger
+/// record. The in-memory outcome is recorded FIRST so `posterior`
+/// reflects post-event counts; a ledger failure is returned to the
+/// caller (the live suspension gate still has the event — the ledger
+/// is the audit/replay trail, and `store.health()` gating keeps exec
+/// honest about degraded durability).
+pub fn record_outcome(
+    tracker: &mut RegretTracker,
+    store: &Store,
+    clock: &dyn Clock,
+    sig: &RegretSignal,
+) -> Result<(), HmcmError> {
+    let p = outcome_payload(tracker, clock, sig);
     store
         .ledger_append(kinds::REGRET_EVENT, p, true)
         .map(|_seq| ())

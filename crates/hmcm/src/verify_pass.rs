@@ -90,21 +90,22 @@ fn cell_for_record(v: &VerificationRecord) -> CellKey {
     )
 }
 
-/// One verify sweep over the authoritative ledger. Pure-ish: reads the
-/// ledger dir, samples `fs`, appends resolved `verification` +
-/// `regret_event` records through `store`, and folds outcomes into
-/// `tracker`. Safe to call from any thread; the store-worker serializes
-/// appends.
-pub fn run_verify_pass(
+/// Lock-free half of the verify sweep: scans the ledger, resolves due
+/// points, appends resolved `verification` records, and returns the
+/// [`RegretSignal`]s for outcomes finalized THIS pass. The caller folds
+/// them into `RegretTracker` + persists `regret_event` records — doing
+/// that under a shared-state lock is what stalled IPC/FSEvents for
+/// minutes when this ran while holding `shared` (bead ngx6).
+pub fn run_verify_pass_collect(
     fs: &Arc<dyn FsOps>,
     store: &Store,
     clock: &dyn Clock,
-    tracker: &mut RegretTracker,
-) -> VerifyPassReport {
+) -> (VerifyPassReport, Vec<RegretSignal>) {
     let mut rep = VerifyPassReport::default();
+    let mut signals = Vec::new();
     let recs = match ledger_records(store.ledger_dir(), &[kinds::VERIFICATION]) {
         Ok(r) => r,
-        Err(_) => return rep, // unreadable ledger → nothing to do
+        Err(_) => return (rep, signals), // unreadable ledger → nothing to do
     };
 
     // Latest record per op_id wins (records arrive seq-sorted; resolved
@@ -171,16 +172,35 @@ pub fn run_verify_pass(
         }
         rep.completed += 1;
 
-        // Feed the regret cell + persist regret_event (§22.3).
-        let sig = RegretSignal {
+        // Feed the regret cell + persist regret_event (§22.3) — deferred
+        // to the caller so the tracker/store work happens outside any
+        // shared-state lock.
+        signals.push(RegretSignal {
             cell: cell_for_record(&v),
             outcome: outcome_for_verdict(verdict),
             op_id: v.op_id.clone(),
             candidate_id: v.candidate_id.clone(),
             detected_via: "verification",
             detail: format!("verdict={} op_kind={}", verdict.as_str(), v.op_kind),
-        };
-        let _ = regret_events::record_outcome(tracker, store, clock, &sig);
+        });
+    }
+    (rep, signals)
+}
+
+/// One verify sweep over the authoritative ledger: collect lock-free,
+/// then fold outcomes into `tracker` + append `regret_event` records.
+/// Kept for tests and single-shot callers; the daemon uses
+/// [`run_verify_pass_collect`] so the shared mutex is never held across
+/// the ledger scan (bead ngx6).
+pub fn run_verify_pass(
+    fs: &Arc<dyn FsOps>,
+    store: &Store,
+    clock: &dyn Clock,
+    tracker: &mut RegretTracker,
+) -> VerifyPassReport {
+    let (rep, signals) = run_verify_pass_collect(fs, store, clock);
+    for sig in &signals {
+        let _ = regret_events::record_outcome(tracker, store, clock, sig);
     }
     rep
 }

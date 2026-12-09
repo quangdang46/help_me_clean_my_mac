@@ -23,4 +23,4 @@ pub use journal::{Journal, JournalRecord, JournalSeq};
 pub use ledger::{Ledger, LedgerHealth, LedgerRecord};
 pub use recover::{has_blocking_recovery, JournalRecovery, RecoveredIntent};
 pub use rows::*;
-pub use store::{Store, StoreCmd};
+pub use store::{Store, StoreCmd, VERIFY_PENDING_META_KEY};

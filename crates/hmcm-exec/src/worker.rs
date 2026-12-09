@@ -507,14 +507,35 @@ impl ExecEngine {
             skip_class: req.ctx.skip_class.clone(),
             target_path: op.primary_path().map(|p| p.display().to_string()),
         };
-        let _ = self.store.ledger_append(
-            "verification",
-            serde_json::to_value(&verification)
+        let verification_appended = self
+            .store
+            .ledger_append(
+                "verification",
+                serde_json::to_value(&verification)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default(),
+                true,
+            )
+            .is_ok();
+        if verification_appended {
+            // Bead ngx6: the daemon's verify sweep is gated on this
+            // pending counter — bump only after the authoritative
+            // record landed so a failed append can't phantom-pend
+            // forever. Single exec worker ⇒ no increment races; a lost
+            // update vs. the sweep's decrement only ever leaves the
+            // counter HIGH (extra scans), never low.
+            let cur = self
+                .store
+                .meta_get(hmcm_store::VERIFY_PENDING_META_KEY)
                 .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default(),
-            true,
-        );
+                .flatten()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let _ = self
+                .store
+                .meta_set(hmcm_store::VERIFY_PENDING_META_KEY, &(cur + 1).to_string());
+        }
 
         // ---- 12. rate-limit counters + breaker ----------------------------
         self.rate.record(op, req.ctx.est_bytes);
