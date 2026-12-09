@@ -48,8 +48,6 @@
 //!   approval never mutates a Verdict (SI-8 ratchet); the plan
 //!   consumption gate revalidates binding + TTL + fresh decide() before
 //!   a review-required candidate may enter a plan.
-//! - `--config` is not plumbed into `run_daemon` (pre-existing run.rs
-//!   signature); policy loads via `load_or_fallback` default search.
 //! - Exec `QuarantineTxn` port is `NoQuarantine` — QuarantineMove ops
 //!   fail closed at dispatch until the exec↔quarantine adapter lands.
 
@@ -396,9 +394,42 @@ fn ledger_tail_segs(segs: &[PathBuf], n: usize, kinds: Option<&Vec<Value>>) -> V
     out
 }
 
+/// Pure consecutive-failure update for the exec circuit breaker:
+/// Committed/NoEffect reset; Partial/Aborted/Unrecorded/Unknown (and
+/// any recorded failure class) increment.
+fn exec_consec_next(
+    current: u32,
+    terminal: hmcm_exec::taxonomy::TerminalState,
+    failure: Option<hmcm_exec::taxonomy::FailureClass>,
+) -> u32 {
+    use hmcm_exec::taxonomy::TerminalState::*;
+    match terminal {
+        Committed | NoEffect if failure.is_none() => 0,
+        _ => current.saturating_add(1),
+    }
+}
+
+/// A running marker with no heartbeat for this long belongs to a dead
+/// or wedged worker — expire it so a fresh scan can start instead of
+/// pinning the report at {running:true} forever.
+const GATE_REPORT_STALE_MS: i64 = 120_000;
+
 fn gate_report_running_for_owner(v: &Value, pid: u32) -> bool {
     v.get("status").and_then(Value::as_str) == Some("running")
         && v.get("owner_pid").and_then(Value::as_u64) == Some(pid as u64)
+}
+
+/// True when a running marker is ours but its heartbeat (falling back
+/// to started_ms) is older than GATE_REPORT_STALE_MS.
+fn gate_report_marker_stale(v: &Value, now_ms: i64) -> bool {
+    let stamp = v
+        .get("heartbeat_ms")
+        .and_then(Value::as_i64)
+        .or_else(|| v.get("started_ms").and_then(Value::as_i64));
+    match stamp {
+        Some(t) => now_ms.saturating_sub(t) > GATE_REPORT_STALE_MS,
+        None => true,
+    }
 }
 
 /// Completed gate reports are cached in store meta because the scan is
@@ -437,6 +468,40 @@ mod gate_report_tests {
             &json!({"status":"ok","owner_pid":std::process::id()}),
             std::process::id()
         ));
+    }
+
+    #[test]
+    fn stale_running_marker_expires_on_heartbeat_age() {
+        let now = 10_000_000i64;
+        let fresh =
+            json!({"status":"running","owner_pid":1,"started_ms":now-1000,"heartbeat_ms":now-1000});
+        assert!(!gate_report_marker_stale(&fresh, now));
+        let stale_hb = json!({"status":"running","owner_pid":1,"started_ms":now-3_600_000,"heartbeat_ms":now-GATE_REPORT_STALE_MS-1});
+        assert!(gate_report_marker_stale(&stale_hb, now));
+        let legacy =
+            json!({"status":"running","owner_pid":1,"started_ms":now-GATE_REPORT_STALE_MS-1});
+        assert!(
+            gate_report_marker_stale(&legacy, now),
+            "no heartbeat: started_ms is the fallback stamp"
+        );
+        let no_stamp = json!({"status":"running","owner_pid":1});
+        assert!(
+            gate_report_marker_stale(&no_stamp, now),
+            "unstamped marker is stale"
+        );
+    }
+
+    #[test]
+    fn exec_breaker_counts_consecutive_failures() {
+        use hmcm_exec::taxonomy::{FailureClass, TerminalState::*};
+        assert_eq!(exec_consec_next(0, Committed, None), 0);
+        assert_eq!(exec_consec_next(2, NoEffect, None), 0, "success resets");
+        assert_eq!(exec_consec_next(0, Partial, None), 1);
+        assert_eq!(exec_consec_next(1, Unrecorded, None), 2);
+        assert_eq!(
+            exec_consec_next(2, Unknown, Some(FailureClass::JournalFailure)),
+            3
+        );
     }
 
     #[test]
@@ -767,6 +832,13 @@ pub struct DaemonShared {
     /// Mono-ms of the last heartbeat diagnostic (bead yrl) — the
     /// heartbeat fires at most once per `HEARTBEAT_INTERVAL_MS`.
     pub last_heartbeat_mono_ms: u64,
+    /// Consecutive failed exec ops (Committed/NoEffect resets).
+    /// Fed into the self-monitor circuit breaker — was hard-coded 0,
+    /// so the breaker could never fire.
+    pub exec_consec_failures: u32,
+    /// Gate-report keys (`soak:N`/`phase2:N`) with a worker running in
+    /// THIS process — single-flight without trusting store meta alone.
+    pub gate_reports_in_flight: HashSet<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,11 +1328,15 @@ pub struct Daemon {
     /// Atomic because the sweep runs on blocking threads (bead ngx6).
     verify_full_scan_mono: Arc<std::sync::atomic::AtomicU64>,
     verify_force_full_scan: Arc<std::sync::atomic::AtomicBool>,
+    /// Single-flight guard: at most one verify pass (manual or
+    /// periodic) runs at a time — concurrent passes double-scan the
+    /// ledger and double-append resolutions.
+    verify_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Daemon {
     /// Full startup sequence. Returns the process exit code.
-    pub async fn run(data_root_override: Option<PathBuf>) -> i32 {
+    pub async fn run(data_root_override: Option<PathBuf>, config_override: Option<PathBuf>) -> i32 {
         // Bead yrl: every boot stage goes to unified log category
         // `diagnostics` as well as stderr (best-effort, never fatal).
         let boot_stage = |stage: &str| {
@@ -1288,7 +1364,7 @@ impl Daemon {
 
         // 2. Policy load-or-fallback (§27.1/SI-12) BEFORE store so config
         //    data_root could inform layout (we keep the explicit root).
-        let boot = Policy::load_or_fallback(None, None);
+        let boot = Policy::load_or_fallback(config_override.as_deref(), None);
         for w in &boot.warnings {
             tracing::warn!("policy: {w}");
         }
@@ -1439,6 +1515,8 @@ impl Daemon {
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
             last_heartbeat_mono_ms: 0,
+            exec_consec_failures: 0,
+            gate_reports_in_flight: HashSet::new(),
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -1564,6 +1642,7 @@ impl Daemon {
                 verify_scan_seed_mono,
             )),
             verify_force_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            verify_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
 
         // 12. daemon_started ledger record (authoritative).
@@ -1970,6 +2049,11 @@ impl Daemon {
             *prev = Some((now_mono, cpu_ms));
             pct
         };
+        let exec_consec_failures = self
+            .shared
+            .lock()
+            .map(|sh| sh.exec_consec_failures)
+            .unwrap_or(0);
         let sample = MonitorSample {
             mono_ms: now_mono,
             rss_bytes: monitor::sample_rss_bytes().unwrap_or(0),
@@ -1981,7 +2065,7 @@ impl Daemon {
             ledger_bytes: ledger_bytes(&self.store),
             journal_fsync_p99_ms: 0.0, // GAP: p99 not instrumented yet
             disk_queue_depth: 0.0,     // GAP: no iostat source wired
-            exec_consec_failures: 0,   // GAP: fed by exec results — counter pending
+            exec_consec_failures,
             journal_fault: matches!(self.store.health(), hmcm_store::LedgerHealth::Failed),
         };
         let (actions, level) = {
@@ -2680,6 +2764,7 @@ impl Daemon {
         let shared = self.shared.clone();
         let full_scan = self.verify_full_scan_mono.clone();
         let force = self.verify_force_full_scan.clone();
+        let flight = self.verify_in_flight.clone();
         tokio::task::spawn_blocking(move || {
             verify_pass_blocking(
                 &fs,
@@ -2688,6 +2773,7 @@ impl Daemon {
                 &shared,
                 full_scan.as_ref(),
                 force.as_ref(),
+                flight.as_ref(),
             )
         })
         .await
@@ -2876,7 +2962,11 @@ fn sweep_reuse_decision_fn(
 /// True when a sweep walk was budget-truncated: skipped subtrees were
 /// never indexed, so the root must not earn `sweep_validated` (2ih fix).
 fn walk_truncated(stats: &hmcm_scan::walkfd::WalkStats) -> bool {
-    stats.stop.is_some() || stats.budget_skipped_dirs > 0
+    stats.stop.is_some()
+        || stats.budget_skipped_dirs > 0
+        || stats.dir_entry_capped > 0
+        || stats.scan_errors > 0
+        || stats.fd_escapes > 0
 }
 
 fn sweep_may_skip(
@@ -5097,8 +5187,22 @@ fn verify_pass_blocking(
     shared: &Arc<Mutex<DaemonShared>>,
     full_scan_mono: &std::sync::atomic::AtomicU64,
     force_full_scan: &std::sync::atomic::AtomicBool,
+    in_flight: &std::sync::atomic::AtomicBool,
 ) -> hmcm::verify_pass::VerifyPassReport {
     use std::sync::atomic::Ordering;
+    // Single-flight: a concurrent manual/periodic pass must not
+    // double-scan the ledger (and double-append resolutions). The
+    // force flag stays set, so the next tick still rescans.
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return hmcm::verify_pass::VerifyPassReport::default();
+    }
+    struct InFlight<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _flight = InFlight(in_flight);
     let now = clock.mono_ms();
     let pending = store
         .meta_get(hmcm_store::VERIFY_PENDING_META_KEY)
@@ -5408,7 +5512,23 @@ impl DaemonDispatcher {
                                     "bytes_freed_measured": res.bytes_freed_measured,
                                 }),
                             ));
-                            shared.lock().unwrap().cancels.remove(&cid);
+                            {
+                                let mut sh = shared.lock().unwrap();
+                                sh.cancels.remove(&cid);
+                                let next = exec_consec_next(
+                                    sh.exec_consec_failures,
+                                    res.terminal,
+                                    res.failure,
+                                );
+                                if next != sh.exec_consec_failures {
+                                    tracing::info!(
+                                        exec_consec_failures = next,
+                                        terminal = ?res.terminal,
+                                        "exec circuit-breaker counter updated"
+                                    );
+                                }
+                                sh.exec_consec_failures = next;
+                            }
                         }
                     });
                     submitted += 1;
@@ -6056,6 +6176,7 @@ impl DaemonDispatcher {
         // force flag (not by poisoning the timestamp to 0, which raced
         // concurrent verifies into double full scans).
         let force = d.verify_force_full_scan.clone();
+        let flight = d.verify_in_flight.clone();
         force.store(true, std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             let rep = verify_pass_blocking(
@@ -6065,6 +6186,7 @@ impl DaemonDispatcher {
                 &shared,
                 full_scan.as_ref(),
                 force.as_ref(),
+                flight.as_ref(),
             );
             tracing::info!(
                 progressed = rep.progressed,
@@ -6459,6 +6581,83 @@ impl DaemonDispatcher {
         }))
     }
 
+    /// Single-flight gate-report spawn (soak/phase2): in-process guard
+    /// first, then cached-result checks, then exactly one worker.
+    /// Store-meta errors never spawn — an unreachable store means the
+    /// completion write would vanish too, so report running instead.
+    fn gate_report_spawn<F>(&self, key: &str, meta_key: &str, compute: F) -> Result<Value, IpcError>
+    where
+        F: FnOnce() -> Result<Value, hmcm_core::error::HmcmError> + Send + 'static,
+    {
+        let pid = std::process::id();
+        let now_ms = self.daemon.clock.wall().as_millis();
+        {
+            let sh = self.daemon.shared.lock().unwrap();
+            if sh.gate_reports_in_flight.contains(key) {
+                return Ok(json!({"accepted": true, "running": true, "key": key}));
+            }
+        }
+        match self.daemon.store.meta_get(meta_key) {
+            Ok(Some(raw)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if gate_report_running_for_owner(&v, pid)
+                        && !gate_report_marker_stale(&v, now_ms)
+                    {
+                        return Ok(json!({"accepted": true, "running": true, "key": key}));
+                    }
+                    if let Some(result) = fresh_gate_report_result(&v, now_ms) {
+                        return Ok(result);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("gate report {key}: meta_get failed ({e}); not spawning");
+                return Ok(json!({"accepted": true, "running": true, "key": key}));
+            }
+        }
+        {
+            let mut sh = self.daemon.shared.lock().unwrap();
+            if !sh.gate_reports_in_flight.insert(key.to_string()) {
+                return Ok(json!({"accepted": true, "running": true, "key": key}));
+            }
+        }
+        if let Err(e) = self.daemon.store.meta_set(
+            meta_key,
+            &json!({"status":"running","key":key,"started_ms":now_ms,"heartbeat_ms":now_ms,"owner_pid":pid}).to_string(),
+        ) {
+            tracing::warn!("gate report {key}: running-marker write failed: {e}");
+        }
+        let store = self.daemon.store.clone();
+        let clock = self.daemon.clock.clone();
+        let shared = self.daemon.shared.clone();
+        let mk = meta_key.to_string();
+        let k2 = key.to_string();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(compute));
+            let v = match result {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => json!({"status":"error","error": e.to_string()}),
+                Err(_) => json!({"status":"error","error":"gate report worker panicked"}),
+            };
+            let finished_ms = clock.wall().as_millis();
+            let wrapper = json!({"finished_ms": finished_ms, "result": v}).to_string();
+            if let Err(e) = store.meta_set(&mk, &wrapper) {
+                tracing::warn!("gate report {k2}: completion write failed ({e}); retrying once");
+                if let Err(e2) = store.meta_set(&mk, &wrapper) {
+                    tracing::error!("gate report {k2}: completion write retry failed: {e2}");
+                }
+            }
+            shared
+                .lock()
+                .map(|mut sh| {
+                    sh.gate_reports_in_flight.remove(&k2);
+                })
+                .ok();
+        });
+        Ok(json!({"accepted": true, "running": true, "key": key}))
+    }
+
     /// Phase-1 gate (E13): ≥`days` (default 7) of candidates+verdicts+
     /// coverage with ZERO mutating clean_ops. args.days overrides.
     /// Runs async because real ledgers can be multi-GB.
@@ -6470,44 +6669,11 @@ impl DaemonDispatcher {
             .unwrap_or(policy::SOAK_REQUIRED_DAYS);
         let key = format!("soak:{days}");
         let meta_key = format!("hmcm.gate_report.{key}");
-        let now_ms = self.daemon.clock.wall().as_millis();
-        let pid = std::process::id();
-        if let Ok(Some(raw)) = self.daemon.store.meta_get(&meta_key) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if gate_report_running_for_owner(&v, pid) {
-                    return Ok(json!({"accepted": true, "running": true, "key": key}));
-                }
-                if let Some(result) = fresh_gate_report_result(&v, now_ms) {
-                    return Ok(result);
-                }
-            }
-        }
-        let _ = self.daemon.store.meta_set(
-            &meta_key,
-            &json!({"status":"running","key":key,"started_ms":now_ms,"owner_pid":pid}).to_string(),
-        );
         let dir = self.daemon.store.ledger_dir().clone();
-        let store = self.daemon.store.clone();
-        let clock = self.daemon.clock.clone();
-        let mk = meta_key.clone();
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                policy::rollout::soak_report(&dir, days).and_then(|r| {
-                    serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json)
-                })
-            }));
-            let v = match result {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => json!({"status":"error","error": e.to_string()}),
-                Err(_) => json!({"status":"error","error":"gate report worker panicked"}),
-            };
-            let finished_ms = clock.wall().as_millis();
-            let _ = store.meta_set(
-                &mk,
-                &json!({"finished_ms": finished_ms, "result": v}).to_string(),
-            );
-        });
-        Ok(json!({"accepted": true, "running": true, "key": key}))
+        self.gate_report_spawn(&key, &meta_key, move || {
+            policy::rollout::soak_report(&dir, days)
+                .and_then(|r| serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json))
+        })
     }
 
     /// Phase-2 gate (E13): ≥50 verified ops, restore roundtrip, reclaim
@@ -6519,44 +6685,11 @@ impl DaemonDispatcher {
         }
         let key = format!("phase2:{}", criteria.min_verified_ops);
         let meta_key = format!("hmcm.gate_report.{key}");
-        let now_ms = self.daemon.clock.wall().as_millis();
-        let pid = std::process::id();
-        if let Ok(Some(raw)) = self.daemon.store.meta_get(&meta_key) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if gate_report_running_for_owner(&v, pid) {
-                    return Ok(json!({"accepted": true, "running": true, "key": key}));
-                }
-                if let Some(result) = fresh_gate_report_result(&v, now_ms) {
-                    return Ok(result);
-                }
-            }
-        }
-        let _ = self.daemon.store.meta_set(
-            &meta_key,
-            &json!({"status":"running","key":key,"started_ms":now_ms,"owner_pid":pid}).to_string(),
-        );
         let dir = self.daemon.store.ledger_dir().clone();
-        let store = self.daemon.store.clone();
-        let clock = self.daemon.clock.clone();
-        let mk = meta_key.clone();
-        std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                policy::rollout::phase2_exit_report(&dir, &criteria).and_then(|r| {
-                    serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json)
-                })
-            }));
-            let v = match result {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => json!({"status":"error","error": e.to_string()}),
-                Err(_) => json!({"status":"error","error":"gate report worker panicked"}),
-            };
-            let finished_ms = clock.wall().as_millis();
-            let _ = store.meta_set(
-                &mk,
-                &json!({"finished_ms": finished_ms, "result": v}).to_string(),
-            );
-        });
-        Ok(json!({"accepted": true, "running": true, "key": key}))
+        self.gate_report_spawn(&key, &meta_key, move || {
+            policy::rollout::phase2_exit_report(&dir, &criteria)
+                .and_then(|r| serde_json::to_value(&r).map_err(hmcm_core::error::HmcmError::Json))
+        })
     }
 
     fn journal_tail(&self, req: &Request) -> Result<Value, IpcError> {
@@ -6659,6 +6792,8 @@ mod tests {
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
             last_heartbeat_mono_ms: 0,
+            exec_consec_failures: 0,
+            gate_reports_in_flight: HashSet::new(),
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,
@@ -6706,6 +6841,7 @@ mod tests {
             )),
             verify_full_scan_mono: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             verify_force_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            verify_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         (DaemonDispatcher { daemon }, clock)
     }
@@ -6900,6 +7036,7 @@ mod tests {
             &shared,
             not_due.as_ref(),
             &no_force,
+            &std::sync::atomic::AtomicBool::new(false),
         );
         assert_eq!(rep.completed, 0);
         assert_eq!(
@@ -6942,6 +7079,7 @@ mod tests {
             &shared,
             due.as_ref(),
             &no_force,
+            &std::sync::atomic::AtomicBool::new(false),
         );
         assert_eq!(rep.completed, 1, "due verification must finalize");
         assert_eq!(
@@ -6957,6 +7095,7 @@ mod tests {
             &shared,
             due.as_ref(),
             &no_force,
+            &std::sync::atomic::AtomicBool::new(false),
         );
         assert_eq!(rep.completed, 0);
     }
@@ -7060,6 +7199,15 @@ mod tests {
         let mut st = WalkStats::default();
         st.budget_skipped_dirs = 3;
         assert!(walk_truncated(&st), "budget-skipped dirs must not validate");
+        let mut st = WalkStats::default();
+        st.dir_entry_capped = 1;
+        assert!(walk_truncated(&st), "per-dir entry cap must not validate");
+        let mut st = WalkStats::default();
+        st.scan_errors = 2;
+        assert!(walk_truncated(&st), "scan errors must not validate");
+        let mut st = WalkStats::default();
+        st.fd_escapes = 1;
+        assert!(walk_truncated(&st), "fd escapes must not validate");
     }
 
     fn row(dev: u64, ino: u64, path: &str, mtime: i64) -> SweepIndexRow {
@@ -7468,6 +7616,8 @@ mod tests {
             telemetry_retention_ms: 30 * 24 * 3600 * 1000,
             last_ledger_maintenance_mono: 0,
             last_heartbeat_mono_ms: 0,
+            exec_consec_failures: 0,
+            gate_reports_in_flight: HashSet::new(),
             last_wal_checkpoint_mono: 0,
             review_token_day: -1,
             review_tokens_today: 0,

@@ -6,7 +6,10 @@
 //! `cli.rs` calls.
 
 /// Foreground daemon run. `data_root` overrides `paths::data_root()`
-/// (test/dev); `None` uses the standard `~/Library/Application Support/hmcm`.
-pub async fn run_daemon(data_root: Option<std::path::PathBuf>) -> i32 {
-    crate::daemon::Daemon::run(data_root).await
+/// (test/dev); `config` is the explicit `--config` path (None = default search).
+pub async fn run_daemon(
+    data_root: Option<std::path::PathBuf>,
+    config: Option<std::path::PathBuf>,
+) -> i32 {
+    crate::daemon::Daemon::run(data_root, config).await
 }

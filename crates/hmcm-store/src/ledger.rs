@@ -467,6 +467,13 @@ impl Ledger {
     /// Stream records in [from,to) one segment at a time. Aggregators that
     /// only need counts/op ids must use this instead of `read_range`: a
     /// multi-GB ledger must not be materialized as one giant `Vec`.
+    ///
+    /// Streaming since the soak-report fix: lines are read through a
+    /// buffered reader (plain or gzip) and only lines whose bytes can
+    /// match a requested kind are JSON-parsed + CRC-verified. The old
+    /// path materialized each whole segment and parsed+CRC-checked
+    /// every line before filtering — minutes of CPU per gate report on
+    /// a multi-GB ledger, re-done on every cache expiry.
     pub fn for_each_range<F>(
         &self,
         from_ms: i64,
@@ -477,22 +484,57 @@ impl Ledger {
     where
         F: FnMut(&LedgerRecord) -> Result<(), HmcmError>,
     {
+        use std::io::BufRead;
+        // Byte anchors `"kind":"<k>"` (compact and spaced forms). A line
+        // missing every anchor cannot be a requested kind — same
+        // prefilter discipline as the daemon tail scan (bead 3qsb).
+        let mut anchors: Vec<Vec<u8>> = Vec::with_capacity(kinds.len() * 2);
+        for k in kinds {
+            anchors.push(format!("\"kind\":\"{k}\"").into_bytes());
+            anchors.push(format!("\"kind\": \"{k}\"").into_bytes());
+        }
+        let bytes_contain = |line: &[u8]| -> bool {
+            anchors
+                .iter()
+                .any(|a| line.windows(a.len()).any(|w| w == a.as_slice()))
+        };
+        let mut line: Vec<u8> = Vec::with_capacity(4096);
         for (_, path, gz) in all_segment_files(&self.dir, &self.archive_dirs())? {
             // A segment may be archived/rotated between listing and
             // read — NotFound means it left the active dir, not lost.
-            match read_segment(&path, gz) {
-                Ok(recs) => {
-                    for rec in &recs {
-                        if rec.ts_ms >= from_ms
-                            && rec.ts_ms < to_ms
-                            && kinds.contains(&rec.kind.as_str())
-                        {
-                            visit(rec)?;
-                        }
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let mut reader: Box<dyn BufRead> = if gz {
+                Box::new(std::io::BufReader::with_capacity(
+                    64 * 1024,
+                    GzDecoder::new(file),
+                ))
+            } else {
+                Box::new(std::io::BufReader::with_capacity(64 * 1024, file))
+            };
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                }
+                let trimmed = match line.last() {
+                    Some(b'\n') => &line[..line.len() - 1],
+                    _ => &line[..],
+                };
+                if trimmed.is_empty() || !bytes_contain(trimmed) {
+                    continue;
+                }
+                if let Some(rec) = parse_verified_line(trimmed) {
+                    if rec.ts_ms >= from_ms && rec.ts_ms < to_ms {
+                        visit(&rec)?;
                     }
                 }
-                Err(HmcmError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -767,32 +809,25 @@ fn scan_last_record(path: &Path, gz: bool) -> Result<(Option<u64>, Option<String
     Ok((last_seq.map(|s| s + 1), last_hash))
 }
 
-fn read_segment(path: &Path, gz: bool) -> Result<Vec<LedgerRecord>, HmcmError> {
-    let buf = segment_bytes(path, gz)?;
-    let mut out = Vec::new();
-    for line in buf.split(|b| *b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        // crc verification — canonical form minus crc32c
-        if let Ok(v) = serde_json::from_slice::<Value>(line) {
-            if let Some(o) = v.as_object() {
-                let stored = o.get("crc32c").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
-                let mut check = o.clone();
-                check.remove("crc32c");
-                if let Ok(canon) = serde_json::to_vec(&Value::Object(check)) {
-                    if crc32c(&canon) != stored {
-                        continue; // corrupt line — skip (never repair middle)
-                    }
-                }
-                if let Ok(rec) = serde_json::from_value::<LedgerRecord>(v) {
-                    out.push(rec);
-                }
-            }
-        }
+/// Parse one ledger line with CRC verification (canonical form minus
+/// crc32c). `None` for malformed or corrupt lines — skipped, never
+/// repaired. Used by the streaming range scan.
+fn parse_verified_line(line: &[u8]) -> Option<LedgerRecord> {
+    let v = serde_json::from_slice::<Value>(line).ok()?;
+    let o = v.as_object()?;
+    let stored = o.get("crc32c").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
+    let mut check = o.clone();
+    check.remove("crc32c");
+    let canon = serde_json::to_vec(&Value::Object(check)).ok()?;
+    if crc32c(&canon) != stored {
+        return None; // corrupt line — skip (never repair middle)
     }
-    Ok(out)
+    serde_json::from_value::<LedgerRecord>(v).ok()
 }
+
+// ponytail: read_segment deleted — the streaming for_each_range above
+// is the only segment reader left; segment_bytes still serves the
+// tail-scan helpers.
 
 /// Compress `src` (.jsonl) to `dst` (.jsonl.gz) with fsync on file and
 /// parent dir — archive writes get the same durability bar as ledger

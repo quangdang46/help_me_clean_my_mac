@@ -536,6 +536,9 @@ pub struct WalkStats {
     pub excluded_entries: u64,
     /// Events dropped at [`MAX_EVENTS`].
     pub events_dropped: u64,
+    /// Directories whose enumeration stopped at the per-dir entry cap
+    /// (`DirEntryCap`) — entries past the cap were never indexed.
+    pub dir_entry_capped: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -887,6 +890,7 @@ pub(crate) fn walk_tree(
                     if pages > MAX_BULK_PAGES_PER_DIR {
                         // Each cap site breaks immediately ⇒ at most one
                         // DirEntryCap per directory.
+                        stats.dir_entry_capped += 1;
                         emit(
                             events,
                             stats,
@@ -904,6 +908,7 @@ pub(crate) fn walk_tree(
                     }
                     let remaining_dir = cfg.max_entries_per_dir.saturating_sub(dir_recorded);
                     if remaining_dir == 0 {
+                        stats.dir_entry_capped += 1;
                         emit(
                             events,
                             stats,

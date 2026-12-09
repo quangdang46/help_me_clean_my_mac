@@ -487,7 +487,7 @@ pub async fn run(cli: &Cli) -> i32 {
     match &cli.cmd {
         Commands::Daemon { cmd } => match cmd {
             // launchd invokes `hmcm daemon` with no args → run foreground.
-            None => crate::run::run_daemon(cli.data_root.clone()).await,
+            None => crate::run::run_daemon(cli.data_root.clone(), cli.config.clone()).await,
             Some(c) => run_daemon_cmd(cli, c).await,
         },
         Commands::Service { cmd } => run_service_cmd(cli, cmd).await,
@@ -737,7 +737,7 @@ async fn run_daemon_cmd(cli: &Cli, cmd: &DaemonCmd) -> i32 {
             }
             EXIT_OK
         }
-        DaemonCmd::Run => crate::run::run_daemon(cli.data_root.clone()).await,
+        DaemonCmd::Run => crate::run::run_daemon(cli.data_root.clone(), cli.config.clone()).await,
     }
 }
 

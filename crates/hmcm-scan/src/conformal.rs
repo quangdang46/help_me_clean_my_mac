@@ -589,7 +589,12 @@ impl AdaptiveGuard {
         } else {
             self.config.e_process_penalty.ln()
         };
-        self.e_process_log = (self.e_process_log + lr).clamp(E_PROCESS_LOG_MIN, E_PROCESS_LOG_MAX);
+        // Accumulate unclamped: clamping per-observation makes batched
+        // feeding order-dependent (covered-first parks at the ceiling,
+        // missed-first hides the alarm). The alarm threshold compares
+        // the true accumulator; only `diagnostics` reports the clamped
+        // value, and recovery resets the accumulator to 0.
+        self.e_process_log += lr;
         self.recompute_status(covered);
     }
 
@@ -613,7 +618,9 @@ impl AdaptiveGuard {
             let scale = 0.7f64.mul_add(severity, 0.3);
             self.config.e_process_penalty.ln() * scale
         };
-        self.e_process_log = (self.e_process_log + lr).clamp(E_PROCESS_LOG_MIN, E_PROCESS_LOG_MAX);
+        // Unclamped accumulation (see observe_coverage): batch order
+        // must not change the alarm outcome.
+        self.e_process_log += lr;
         self.recompute_status(obs_good);
     }
 
@@ -630,7 +637,10 @@ impl AdaptiveGuard {
     #[must_use]
     pub fn diagnostics(&self) -> GuardDiagnostics {
         let (median_error, conservative_frac) = self.calibration_metrics();
-        let e_val = self.e_process_log.exp();
+        let e_val = self
+            .e_process_log
+            .clamp(E_PROCESS_LOG_MIN, E_PROCESS_LOG_MAX)
+            .exp();
         let alarm = e_val >= self.config.e_process_threshold;
         let reason = match self.status {
             GuardStatus::Pass => "calibration verified; adaptive actions allowed".to_string(),
@@ -719,7 +729,11 @@ impl AdaptiveGuard {
                 }
             }
             GuardStatus::Fail => {
-                if latest_obs_good && !alarm {
+                // Recovery requires the window metrics to be back inside
+                // tolerance too — good observations alone (e.g. covered
+                // resolutions while coverage is still miscovered) must
+                // not restore PASS and flap the gate.
+                if latest_obs_good && calibrated {
                     self.consecutive_clean += 1;
                     if self.consecutive_clean >= self.config.recovery_clean_windows {
                         self.status = GuardStatus::Pass;
@@ -986,6 +1000,65 @@ mod tests {
         assert!(
             (day - 1000.0).abs() < 1e-9,
             "1KB/s fills 1000 B/s headroom in a day"
+        );
+    }
+    #[test]
+    fn covered_resolutions_alone_do_not_recover_from_coverage_fail() {
+        let mut g = AdaptiveGuard::with_defaults();
+        for _ in 0..60 {
+            g.observe(good_obs());
+        }
+        assert_eq!(g.status(), GuardStatus::Pass);
+        // Bound goes miscovered: snapshot with empirical coverage far
+        // below target forces Fail on the next rate observation.
+        let mut snap = ForecastSnapshot::from_interval(
+            &ConformalCalibrator::new(ConformalConfig::default()).lower_bound(1000.0),
+            0.90,
+        );
+        snap.coverage_state = CoverageState::Calibrated;
+        snap.coverage_empirical = Some(0.10);
+        g.set_forecast(Some(snap));
+        g.observe(good_obs());
+        assert_eq!(
+            g.status(),
+            GuardStatus::Fail,
+            "bad coverage must fail the guard"
+        );
+        // Covered resolutions accumulate recovery credit but must NOT
+        // restore PASS while coverage is still miscovered.
+        for _ in 0..10 {
+            g.observe_coverage(true);
+        }
+        assert_eq!(
+            g.status(),
+            GuardStatus::Fail,
+            "coverage still bad: PASS must not flap back"
+        );
+    }
+
+    #[test]
+    fn e_process_alarm_is_batch_order_independent() {
+        let mut a = AdaptiveGuard::with_defaults();
+        let mut b = AdaptiveGuard::with_defaults();
+        for _ in 0..30 {
+            a.observe_coverage(true);
+        }
+        for _ in 0..20 {
+            a.observe_coverage(false);
+        }
+        for _ in 0..20 {
+            b.observe_coverage(false);
+        }
+        for _ in 0..30 {
+            b.observe_coverage(true);
+        }
+        // Same multiset, different order: true accumulator is identical
+        // (30*ln(2/3) + 20*ln(1.5) ≈ -4.05), so neither may alarm.
+        assert!(!a.diagnostics().e_process_alarm);
+        assert!(!b.diagnostics().e_process_alarm);
+        assert!(
+            (a.diagnostics().e_process_value - b.diagnostics().e_process_value).abs() < 1e-9,
+            "reported evidence must not depend on batch order"
         );
     }
 }
