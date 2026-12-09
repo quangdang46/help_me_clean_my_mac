@@ -6637,6 +6637,11 @@ mod tests {
     fn quarantine_get_missing_id_prompt_under_writer_lock() {
         let (d, _clock) = lease_dispatcher();
         let db_path = d.daemon.qsvc.db_path.clone();
+        // Schema is applied by the async store worker; on a contended
+        // test host it can still be pending here, and the read-only
+        // get would then fail "no such table" → E_JOURNAL instead of
+        // E_NOTFOUND. Create it deterministically first.
+        hmcm_quarantine::index::open_index(&db_path).unwrap();
         let writer = rusqlite::Connection::open(&db_path).unwrap();
         writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
         writer

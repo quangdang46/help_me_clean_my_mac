@@ -45,6 +45,10 @@ pub const BACKPRESSURE_QUEUE: usize = 64;
 pub const SUPPORTED_VERSIONS: [u32; 2] = [1, 2];
 /// Current reply version written by this build.
 pub const PROTOCOL_V: u32 = 2;
+/// Client-side ceiling on one request→reply round trip. Generous for any
+/// legitimately cheap handler; long work belongs behind the async
+/// accepted/running pattern, never a slow reply.
+pub const IPC_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// §39/§25.2 error codes (stable contract — do not renumber).
 pub mod codes {
@@ -761,7 +765,27 @@ impl IpcClient {
     }
 
     /// Versioned call (v ∈ {1,2}).
+    ///
+    /// Bounded by [`IPC_CALL_TIMEOUT`]: handlers are contractually
+    /// non-blocking, but a mutex-starved or wedged handler used to hang
+    /// the CLI forever (observed live: `hmcm status` stuck >8min during
+    /// a reconcile sweep, bead ngx6). Long work must use the async
+    /// accepted/running pattern (e.g. `soak_report`), not a slow reply.
     pub async fn call_v(&self, v: u32, cmd: &str, args: Value) -> Result<Value, IpcError> {
+        tokio::time::timeout(IPC_CALL_TIMEOUT, self.call_v_inner(v, cmd, args))
+            .await
+            .map_err(|_| {
+                IpcError::Transport(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "hmcm daemon did not reply to {cmd:?} within {}s",
+                        IPC_CALL_TIMEOUT.as_secs()
+                    ),
+                ))
+            })?
+    }
+
+    async fn call_v_inner(&self, v: u32, cmd: &str, args: Value) -> Result<Value, IpcError> {
         let mut stream = tokio::net::UnixStream::connect(&self.path)
             .await
             .map_err(|e| {
