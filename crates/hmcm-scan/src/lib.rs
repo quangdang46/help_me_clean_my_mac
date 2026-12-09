@@ -8,6 +8,7 @@
 pub mod adapter_toml;
 pub mod adapters;
 pub mod classify;
+pub mod conformal;
 pub mod decide;
 pub mod evidence;
 pub mod forecast;
