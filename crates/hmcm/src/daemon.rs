@@ -672,6 +672,15 @@ pub struct DaemonShared {
     pub scheduler: SchedulerState,
     pub cycles: CycleTracker,
     pub dirty: DirtyRoots,
+    /// 2ih: FSEvents marks consumed ONLY by the reconcile sweep (scan
+    /// cycles `take()` `dirty` for coverage and would erase sweep
+    /// evidence). A root with no mark since its last sweep walk is
+    /// provably unchanged and skips the walk entirely.
+    pub sweep_dirty: DirtyRoots,
+    /// 2ih: admitted roots with a live FSEvents stream. Steady-state
+    /// sweep reuse requires coverage — a failed watch marks dirty but
+    /// also must keep the root on the always-walk path.
+    pub fsevents_watching: BTreeSet<PathBuf>,
     pub pause: PauseSet,
     pub policy: Policy,
     pub forecasters: ForecasterPool,
@@ -924,6 +933,7 @@ impl ScanHintSink for DaemonScanSink {
                 Err(_) => return,
             };
             s.dirty.mark(hint.root.clone(), false);
+            s.sweep_dirty.mark(hint.root.clone(), false);
             if s.scheduler.request_manual_scan(self.cap) {
                 s.manual_scan_roots.push_back(Some(vec![hint.root.clone()]));
                 true
@@ -1397,6 +1407,8 @@ impl Daemon {
             scheduler: SchedulerState::new(clock.mono_ms()),
             cycles: CycleTracker::new(),
             dirty: DirtyRoots::new(4096),
+            sweep_dirty: DirtyRoots::new(4096),
+            fsevents_watching: BTreeSet::new(),
             pause: PauseSet::default(),
             policy,
             forecasters,
@@ -1707,11 +1719,15 @@ impl Daemon {
                 let dropped = ev.has_drop_flags();
                 if let Ok(mut s) = shared.lock() {
                     s.dirty.mark(ev.root.clone(), dropped);
+                    s.sweep_dirty.mark(ev.root.clone(), dropped);
                 }
             });
             match self.pal.events.watch(&root, 0, cb) {
                 Ok(stream) => {
                     self.fsevents.lock().unwrap().push(stream);
+                    if let Ok(mut s) = self.shared.lock() {
+                        s.fsevents_watching.insert(root.clone());
+                    }
                     tracing::info!(root = %root.display(), "fsevents watching");
                 }
                 Err(e) => {
@@ -1720,6 +1736,7 @@ impl Daemon {
                     // cycle fails safe.
                     if let Ok(mut s) = self.shared.lock() {
                         s.dirty.mark(root.clone(), true);
+                        s.sweep_dirty.mark(root.clone(), true);
                     }
                     tracing::warn!(root = %root.display(), "fsevents watch failed: {e}");
                 }
@@ -2346,6 +2363,11 @@ impl Daemon {
     /// without a walk. Their verdicts are capped at REPORT_ONLY by
     /// `coverage.sweep_index_reused` until a real walk lands (fail-closed
     /// on stale derived state).
+    ///
+    /// 2ih: later passes reuse the same way for roots that are warm,
+    /// clean under `sweep_dirty`, live-watched AND already walked this
+    /// boot (`scheduler.sweep_validated`) — clean roots skip the ~2M-row
+    /// walk entirely instead of re-fingerprinting every sweep.
     async fn run_reconcile_sweep(&self) {
         let sweep_started = std::time::Instant::now();
         let (roots, exclude_paths, store, clock, shared, boot_reuse) = {
@@ -2375,35 +2397,65 @@ impl Daemon {
                 .iter()
                 .filter(|r| !exclude_paths.iter().any(|x| r.starts_with(x)))
                 .collect();
+            // 2ih: consume pre-sweep dirty marks up front. Marks landing
+            // mid-sweep stay live in `sweep_dirty`, so a change racing a
+            // walk is re-swept next pass instead of being acked unseen.
+            let (pre_entries, pre_dropped) = {
+                let mut s = shared.lock().unwrap();
+                s.sweep_dirty.take()
+            };
+            let pre_dirty = DirtyRoots::from_take(pre_entries, pre_dropped);
+            // Steady-state reuse also needs a live fsevents watch and a
+            // baseline walk this boot (snapshotted once; marks arriving
+            // later only ever add walks, never remove them).
+            let (validated, watched) = {
+                let s = shared.lock().unwrap();
+                (
+                    s.scheduler.sweep_validated.clone(),
+                    s.fsevents_watching.clone(),
+                )
+            };
             // One batched worker round trip replaces N serialized meta gets:
             // a slow read can no longer stall the scheduler per root (ilj).
-            let warm = if boot_reuse {
-                let keys: Vec<String> = sweep_roots
-                    .iter()
-                    .map(|r| format!("sweep_fp:{}", r.to_string_lossy()))
-                    .collect();
-                let paths: Vec<PathBuf> = sweep_roots.iter().map(|r| (*r).clone()).collect();
-                match store.meta_load_with_sweep_counts(&keys, &paths) {
-                    Ok(rep) => Some(sweep_reuse_decision_fn(
-                        &paths,
-                        &keys,
-                        &rep.values,
-                        &rep.counts,
-                        &shared,
-                    )),
-                    Err(e) => {
-                        tracing::warn!("sweep warm-index probe failed: {e} — walking all roots");
-                        None
-                    }
+            let keys: Vec<String> = sweep_roots
+                .iter()
+                .map(|r| format!("sweep_fp:{}", r.to_string_lossy()))
+                .collect();
+            let paths: Vec<PathBuf> = sweep_roots.iter().map(|r| (*r).clone()).collect();
+            let warm = match store.meta_load_with_sweep_counts(&keys, &paths) {
+                Ok(rep) => Some(sweep_reuse_decision_fn(
+                    &paths,
+                    &keys,
+                    &rep.values,
+                    &rep.counts,
+                    &pre_dirty,
+                )),
+                Err(e) => {
+                    tracing::warn!("sweep warm-index probe failed: {e} — walking all roots");
+                    None
                 }
-            } else {
-                None
             };
             let mut reused = BTreeSet::new();
+            let mut clean_skipped = 0u64;
+            let mut walked_ok: Vec<PathBuf> = Vec::new();
+            let mut failed: Vec<PathBuf> = Vec::new();
             for (i, root) in sweep_roots.iter().enumerate() {
-                if warm.as_ref().map(|w| w[i]).unwrap_or(false) {
-                    reused.insert((*root).clone());
-                    continue;
+                let warm_hit = warm.as_ref().map(|w| w[i]).unwrap_or(false);
+                if warm_hit {
+                    // Live recheck catches marks that landed after the
+                    // pre-sweep snapshot; they stay set for next pass.
+                    let live_dirty = shared
+                        .lock()
+                        .map(|s| s.sweep_dirty.is_dirty(root))
+                        .unwrap_or(true);
+                    if sweep_may_skip(live_dirty, boot_reuse, &validated, &watched, root) {
+                        if boot_reuse {
+                            reused.insert((*root).clone());
+                        } else {
+                            clean_skipped += 1;
+                        }
+                        continue;
+                    }
                 }
                 // Streaming (sgv): rows are collected for the fingerprint
                 // compare + sweep_replace_streaming below, which need the
@@ -2454,6 +2506,7 @@ impl Daemon {
                         if unchanged {
                             report["skipped_unchanged"] =
                                 json!(report["skipped_unchanged"].as_u64().unwrap_or(0) + n);
+                            walked_ok.push((*root).clone());
                         } else {
                             // Only record the fingerprint on success — a
                             // partial sweep_replace must not mark the row
@@ -2461,20 +2514,38 @@ impl Daemon {
                             if store.sweep_replace_streaming(root, rows).is_ok() {
                                 let _ = store.meta_set(&key, &fp);
                                 report["rows"] = json!(report["rows"].as_u64().unwrap_or(0) + n);
+                                walked_ok.push((*root).clone());
                             } else {
                                 report["errors"] =
                                     json!(report["errors"].as_u64().unwrap_or(0) + 1);
+                                failed.push((*root).clone());
                             }
                         }
                     }
                     Err(e) => {
                         report["errors"] = json!(report["errors"].as_u64().unwrap_or(0) + 1);
                         tracing::warn!("sweep {} failed: {e}", root.display());
+                        failed.push((*root).clone());
                     }
+                }
+            }
+            // Fold outcomes back under one lock: walked roots earn
+            // steady-state reuse; failed roots re-dirty (drop flags
+            // preserved) so the next sweep retries the walk instead of
+            // trusting a possibly-partial index.
+            {
+                let mut s = shared.lock().unwrap();
+                for r in &walked_ok {
+                    s.scheduler.sweep_validated.insert(r.clone());
+                }
+                for r in &failed {
+                    s.scheduler.sweep_validated.remove(r);
+                    s.sweep_dirty.mark(r.clone(), pre_dropped);
                 }
             }
             report["index_reused_roots"] = json!(reused.len());
             report["reused_roots"] = serde_json::to_value(&reused).unwrap_or(Value::Null);
+            report["clean_skipped_roots"] = json!(clean_skipped);
             report["elapsed_ms"] = json!(sweep_started.elapsed().as_millis() as u64);
             report
         })
@@ -2743,7 +2814,7 @@ impl Daemon {
 /// Combines per-row hashes commutatively (sum + xor) plus the row count,
 /// so walk order doesn't matter. Stored in `meta` per root; an unchanged
 /// fingerprint lets reconcile sweeps skip the full DELETE+INSERT rewrite.
-/// 86p: decide which boot roots can reuse the persisted sweep_index.
+/// 86p/2ih: decide which roots can reuse the persisted sweep_index.
 /// Pure over a batched `(fingerprint, row_count)` snapshot and the dirty
 /// set — no store calls, no clock, no I/O. Reuse is denied when the index
 /// is empty/never fingerprinted, or FSEvents reported ANY change/drop.
@@ -2752,9 +2823,8 @@ fn sweep_reuse_decision_fn(
     keys: &[String],
     values: &[Option<String>],
     counts: &[u64],
-    shared: &Arc<Mutex<DaemonShared>>,
+    dirty: &DirtyRoots,
 ) -> Vec<bool> {
-    let dirty = shared.lock().map(|s| s.dirty.clone()).unwrap_or_default();
     roots
         .iter()
         .enumerate()
@@ -2765,6 +2835,21 @@ fn sweep_reuse_decision_fn(
                 && !dirty.is_dirty(root)
         })
         .collect()
+}
+
+/// 2ih: may a warm root skip its walk entirely? The boot pass reuses
+/// freely (its verdicts stay REPORT_ONLY-capped, 86p). Later passes
+/// additionally require a live FSEvents watch AND a baseline walk this
+/// boot — FSEvents starts "now", so a persisted index predating this
+/// process is unproven until one real walk lands.
+fn sweep_may_skip(
+    live_dirty: bool,
+    boot_pass: bool,
+    validated: &BTreeSet<PathBuf>,
+    watched: &BTreeSet<PathBuf>,
+    root: &Path,
+) -> bool {
+    !live_dirty && (boot_pass || (validated.contains(root) && watched.contains(root)))
 }
 
 fn sweep_rows_fingerprint(rows: &[hmcm_store::rows::SweepIndexRow]) -> String {
@@ -6494,6 +6579,8 @@ mod tests {
             scheduler: SchedulerState::new(0),
             cycles: CycleTracker::new(),
             dirty: DirtyRoots::new(8),
+            sweep_dirty: DirtyRoots::new(8),
+            fsevents_watching: BTreeSet::new(),
             pause: PauseSet::default(),
             policy: Policy::load_or_fallback(None, None).policy,
             forecasters: ForecasterPool::new(ForecastConfig::default()),
@@ -6815,44 +6902,8 @@ mod tests {
 
     #[test]
     fn boot_sweep_reuses_only_warm_clean_roots() {
-        let shared = Arc::new(Mutex::new(DaemonShared {
-            scheduler: SchedulerState::new(0),
-            cycles: CycleTracker::new(),
-            dirty: DirtyRoots::new(8),
-            pause: PauseSet::default(),
-            policy: Policy::load_or_fallback(None, None).policy,
-            forecasters: ForecasterPool::new(ForecastConfig::default()),
-            last_trigger: Trigger::Clear,
-            pressure_snapshot: None,
-            last_pressure_level: None,
-            degraded: DegradationLevel::Normal,
-            monitor: MonitorState::new(),
-            plans: VecDeque::new(),
-            rejected_plans: HashSet::new(),
-            evidence: HashMap::new(),
-            review_bundles: HashMap::new(),
-            plan_referenced: HashSet::new(),
-            cancels: HashMap::new(),
-            scan_history: VecDeque::new(),
-            last_scan: None,
-            open_files: Vec::new(),
-            open_files_mono_ms: 0,
-            open_files_complete: false,
-            backpressure_events: 0,
-            recovery: None,
-            admitted_roots: Vec::new(),
-            exclude_roots: Vec::new(),
-            manual_scan_roots: VecDeque::new(),
-            tcc_fda: None,
-            tcc_folders_denied: Vec::new(),
-            telemetry_retention_ms: 30 * 24 * 3600 * 1000,
-            last_ledger_maintenance_mono: 0,
-            last_heartbeat_mono_ms: 0,
-            last_wal_checkpoint_mono: 0,
-            review_token_day: -1,
-            review_tokens_today: 0,
-            review_in_flight: 0,
-        }));
+        let mut dirty = DirtyRoots::new(8);
+        dirty.mark(PathBuf::from("/sample/dirty/nested"), false);
         let roots = vec![
             PathBuf::from("/sample/warm"),
             PathBuf::from("/sample/cold"),
@@ -6864,13 +6915,8 @@ mod tests {
             .collect();
         let values = vec![Some("fp".into()), None, Some("fp".into())];
         let counts = vec![500, 0, 500];
-        shared
-            .lock()
-            .unwrap()
-            .dirty
-            .mark(PathBuf::from("/sample/dirty/nested"), false);
 
-        let reuse = sweep_reuse_decision_fn(&roots, &keys, &values, &counts, &shared);
+        let reuse = sweep_reuse_decision_fn(&roots, &keys, &values, &counts, &dirty);
         assert_eq!(reuse, vec![true, false, false]);
 
         // No real user data: verdict ceiling is tested on the coverage
@@ -6882,6 +6928,51 @@ mod tests {
         cov.index_reused_roots = vec![PathBuf::from("/sample/warm")];
         assert!(!cov.clean_for_safe());
         assert_eq!(cov.tier_ceiling(), Tier::ReportOnly);
+    }
+
+    #[test]
+    fn steady_sweep_skips_only_validated_watched_clean_roots() {
+        let root = PathBuf::from("/sample/warm");
+        let mut validated = BTreeSet::new();
+        let mut watched = BTreeSet::new();
+        // Cold start: no baseline walk this boot → must walk once.
+        assert!(!sweep_may_skip(false, false, &validated, &watched, &root));
+        // Baseline walked but no live fsevents watch → still walks.
+        validated.insert(root.clone());
+        assert!(!sweep_may_skip(false, false, &validated, &watched, &root));
+        // Watched + validated + clean → skips the walk entirely.
+        watched.insert(root.clone());
+        assert!(sweep_may_skip(false, false, &validated, &watched, &root));
+        // Any fsevents mark (or drop flag) forces a re-fingerprint.
+        assert!(!sweep_may_skip(true, false, &validated, &watched, &root));
+        // Boot pass keeps the 86p reuse (REPORT_ONLY-capped downstream).
+        assert!(sweep_may_skip(
+            false,
+            true,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &root
+        ));
+        assert!(!sweep_may_skip(
+            true,
+            true,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &root
+        ));
+
+        // sweep_dirty survives scan-style take() only via from_take:
+        // pre-sweep marks replay for decisions while live marks persist.
+        let mut live = DirtyRoots::new(8);
+        live.mark(PathBuf::from("/sample/warm"), false);
+        let (entries, dropped) = live.take();
+        assert!(entries.contains(&root) && !dropped);
+        assert!(live.is_empty(), "take consumed the pre-sweep marks");
+        let pre = DirtyRoots::from_take(entries, dropped);
+        assert!(pre.is_dirty(&root));
+        // A mark landing mid-sweep stays live → next pass re-walks.
+        live.mark(PathBuf::from("/sample/warm"), false);
+        assert!(live.is_dirty(&root));
     }
 
     fn row(dev: u64, ino: u64, path: &str, mtime: i64) -> SweepIndexRow {
@@ -7259,6 +7350,8 @@ mod tests {
             scheduler: SchedulerState::new(0),
             cycles: CycleTracker::new(),
             dirty: DirtyRoots::new(8),
+            sweep_dirty: DirtyRoots::new(8),
+            fsevents_watching: BTreeSet::new(),
             pause: PauseSet::default(),
             policy: boot_policy,
             forecasters: ForecasterPool::new(ForecastConfig::default()),

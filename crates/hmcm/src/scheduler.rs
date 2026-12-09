@@ -232,6 +232,11 @@ pub struct SchedulerState {
     /// once even when the probe fails, so a slow/failed boot read never
     /// causes repeated attempts on later sweeps.
     pub sweep_reuse_attempted: u32,
+    /// 2ih: roots walked by a reconcile sweep since boot. FSEvents only
+    /// covers changes after watch start, so a persisted sweep_index
+    /// predating this boot is unproven until one real walk lands;
+    /// steady-state index reuse is gated on membership here.
+    pub sweep_validated: BTreeSet<PathBuf>,
     /// Queued manual scan requests (`scan_now` IPC). Drained one per
     /// tick — bounded by the IPC channel, not here.
     pub pending_manual_scans: VecDeque<ScanKind>,
@@ -271,6 +276,7 @@ impl SchedulerState {
             boot_mono_ms,
             index_reused_roots: BTreeSet::new(),
             sweep_reuse_attempted: 0,
+            sweep_validated: BTreeSet::new(),
             pending_manual_scans: VecDeque::new(),
             scan_in_flight: false,
             last_scan_ok: None,
@@ -521,6 +527,16 @@ impl DirtyRoots {
         let dropped = self.dropped;
         self.dropped = false;
         (roots, dropped)
+    }
+
+    /// Rebuild a taken set for read-only decisions (2ih: the sweep
+    /// replays pre-sweep marks without re-marking them).
+    pub fn from_take(roots: Vec<PathBuf>, dropped: bool) -> Self {
+        DirtyRoots {
+            roots: roots.into_iter().collect(),
+            dropped,
+            max_entries: usize::MAX,
+        }
     }
 
     /// Peek without consuming (status IPC).
