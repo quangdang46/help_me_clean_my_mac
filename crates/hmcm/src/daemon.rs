@@ -1255,6 +1255,7 @@ pub struct Daemon {
     /// Mono-ms of the last UNGATED verify sweep (pending==0 reconcile).
     /// Atomic because the sweep runs on blocking threads (bead ngx6).
     verify_full_scan_mono: Arc<std::sync::atomic::AtomicU64>,
+    verify_force_full_scan: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Daemon {
@@ -1562,6 +1563,7 @@ impl Daemon {
             verify_full_scan_mono: Arc::new(std::sync::atomic::AtomicU64::new(
                 verify_scan_seed_mono,
             )),
+            verify_force_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
 
         // 12. daemon_started ledger record (authoritative).
@@ -2404,6 +2406,7 @@ impl Daemon {
                 let mut s = shared.lock().unwrap();
                 s.sweep_dirty.take()
             };
+            let pre_sweep_dirty: Vec<PathBuf> = pre_entries.clone();
             let pre_dirty = DirtyRoots::from_take(pre_entries, pre_dropped);
             // Steady-state reuse also needs a live fsevents watch and a
             // baseline walk this boot (snapshotted once; marks arriving
@@ -2443,11 +2446,17 @@ impl Daemon {
                 let warm_hit = warm.as_ref().map(|w| w[i]).unwrap_or(false);
                 if warm_hit {
                     // Live recheck catches marks that landed after the
-                    // pre-sweep snapshot; they stay set for next pass.
+                    // pre-sweep snapshot. The take() already consumed
+                    // pre-sweep marks; mid-sweep marks stay live for the
+                    // next pass and must also force a walk now.
                     let live_dirty = shared
                         .lock()
                         .map(|s| s.sweep_dirty.is_dirty(root))
-                        .unwrap_or(true);
+                        .unwrap_or(true)
+                        || pre_dropped
+                        || pre_sweep_dirty
+                            .iter()
+                            .any(|d| d == *root || d.starts_with(root.as_path()));
                     if sweep_may_skip(live_dirty, boot_reuse, &validated, &watched, root) {
                         if boot_reuse {
                             reused.insert((*root).clone());
@@ -2492,6 +2501,20 @@ impl Daemon {
                     },
                 );
                 match wr {
+                    // 2ih fix: a budget-truncated walk must not earn
+                    // validation — its skipped subtrees were never indexed,
+                    // and an unchanged fingerprint would freeze the partial
+                    // index forever. Treat stop/budget-skips as failure.
+                    Ok(w) if walk_truncated(&w.stats) => {
+                        report["errors"] = json!(report["errors"].as_u64().unwrap_or(0) + 1);
+                        tracing::warn!(
+                            "sweep {} truncated (stop={:?} skipped={}) — not validated",
+                            root.display(),
+                            w.stats.stop,
+                            w.stats.budget_skipped_dirs
+                        );
+                        failed.push((*root).clone());
+                    }
                     Ok(_w) => {
                         let n = rows.len() as u64;
                         // umi: skip the DELETE+INSERT rewrite when the row
@@ -2656,8 +2679,16 @@ impl Daemon {
         let clock = self.clock.clone();
         let shared = self.shared.clone();
         let full_scan = self.verify_full_scan_mono.clone();
+        let force = self.verify_force_full_scan.clone();
         tokio::task::spawn_blocking(move || {
-            verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, full_scan.as_ref())
+            verify_pass_blocking(
+                &fs,
+                &store,
+                clock.as_ref(),
+                &shared,
+                full_scan.as_ref(),
+                force.as_ref(),
+            )
         })
         .await
         .unwrap_or_default()
@@ -2842,6 +2873,12 @@ fn sweep_reuse_decision_fn(
 /// additionally require a live FSEvents watch AND a baseline walk this
 /// boot — FSEvents starts "now", so a persisted index predating this
 /// process is unproven until one real walk lands.
+/// True when a sweep walk was budget-truncated: skipped subtrees were
+/// never indexed, so the root must not earn `sweep_validated` (2ih fix).
+fn walk_truncated(stats: &hmcm_scan::walkfd::WalkStats) -> bool {
+    stats.stop.is_some() || stats.budget_skipped_dirs > 0
+}
+
 fn sweep_may_skip(
     live_dirty: bool,
     boot_pass: bool,
@@ -5059,6 +5096,7 @@ fn verify_pass_blocking(
     clock: &dyn hmcm_core::clock::Clock,
     shared: &Arc<Mutex<DaemonShared>>,
     full_scan_mono: &std::sync::atomic::AtomicU64,
+    force_full_scan: &std::sync::atomic::AtomicBool,
 ) -> hmcm::verify_pass::VerifyPassReport {
     use std::sync::atomic::Ordering;
     let now = clock.mono_ms();
@@ -5068,8 +5106,10 @@ fn verify_pass_blocking(
         .flatten()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    let reconcile_due =
-        now.saturating_sub(full_scan_mono.load(Ordering::Relaxed)) >= VERIFY_FULL_SCAN_INTERVAL_MS;
+    let forced = force_full_scan.swap(false, Ordering::Relaxed);
+    let reconcile_due = forced
+        || now.saturating_sub(full_scan_mono.load(Ordering::Relaxed))
+            >= VERIFY_FULL_SCAN_INTERVAL_MS;
     if pending == 0 && !reconcile_due {
         return hmcm::verify_pass::VerifyPassReport::default();
     }
@@ -6012,11 +6052,20 @@ impl DaemonDispatcher {
         let full_scan = d.verify_full_scan_mono.clone();
         // Manual verify is explicit intent — force the reconcile path so
         // the pass actually scans even when the pending counter is 0 and
-        // the periodic reconcile isn't due yet.
-        full_scan.store(0, std::sync::atomic::Ordering::Relaxed);
+        // the periodic reconcile isn't due yet. Signal via the shared
+        // force flag (not by poisoning the timestamp to 0, which raced
+        // concurrent verifies into double full scans).
+        let force = d.verify_force_full_scan.clone();
+        force.store(true, std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
-            let rep =
-                verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, full_scan.as_ref());
+            let rep = verify_pass_blocking(
+                &fs,
+                &store,
+                clock.as_ref(),
+                &shared,
+                full_scan.as_ref(),
+                force.as_ref(),
+            );
             tracing::info!(
                 progressed = rep.progressed,
                 completed = rep.completed,
@@ -6656,6 +6705,7 @@ mod tests {
                 Duration::from_secs(3600),
             )),
             verify_full_scan_mono: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            verify_force_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         (DaemonDispatcher { daemon }, clock)
     }
@@ -6842,7 +6892,15 @@ mod tests {
         // pending=0 + reconcile not due → skip without stamping the
         // reconcile atomic.
         let not_due = Arc::new(std::sync::atomic::AtomicU64::new(clock.mono_ms()));
-        let rep = verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, not_due.as_ref());
+        let no_force = std::sync::atomic::AtomicBool::new(false);
+        let rep = verify_pass_blocking(
+            &fs,
+            &store,
+            clock.as_ref(),
+            &shared,
+            not_due.as_ref(),
+            &no_force,
+        );
         assert_eq!(rep.completed, 0);
         assert_eq!(
             not_due.load(std::sync::atomic::Ordering::Relaxed),
@@ -6877,7 +6935,14 @@ mod tests {
 
         // Reconcile-due atomic (0) forces the scan regardless.
         let due = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let rep = verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, due.as_ref());
+        let rep = verify_pass_blocking(
+            &fs,
+            &store,
+            clock.as_ref(),
+            &shared,
+            due.as_ref(),
+            &no_force,
+        );
         assert_eq!(rep.completed, 1, "due verification must finalize");
         assert_eq!(
             store.meta_get(key).unwrap().as_deref(),
@@ -6885,7 +6950,14 @@ mod tests {
             "pending counter decremented per finalized verdict"
         );
         // A follow-up pass with nothing pending skips the scan again.
-        let rep = verify_pass_blocking(&fs, &store, clock.as_ref(), &shared, due.as_ref());
+        let rep = verify_pass_blocking(
+            &fs,
+            &store,
+            clock.as_ref(),
+            &shared,
+            due.as_ref(),
+            &no_force,
+        );
         assert_eq!(rep.completed, 0);
     }
 
@@ -6973,6 +7045,21 @@ mod tests {
         // A mark landing mid-sweep stays live → next pass re-walks.
         live.mark(PathBuf::from("/sample/warm"), false);
         assert!(live.is_dirty(&root));
+    }
+
+    /// A budget-truncated walk must never earn validation (2ih fix):
+    /// its skipped subtrees were never indexed, so `sweep_validated`
+    /// must not contain the root and it must be re-dirtied for retry.
+    #[test]
+    fn truncated_walk_does_not_validate() {
+        use hmcm_scan::walkfd::{BudgetKind, WalkStats};
+        let mut st = WalkStats::default();
+        assert!(!walk_truncated(&st), "complete walk validates");
+        st.stop = Some(BudgetKind::MaxEntriesTotal);
+        assert!(walk_truncated(&st), "entry-budget stop must not validate");
+        let mut st = WalkStats::default();
+        st.budget_skipped_dirs = 3;
+        assert!(walk_truncated(&st), "budget-skipped dirs must not validate");
     }
 
     fn row(dev: u64, ino: u64, path: &str, mtime: i64) -> SweepIndexRow {
