@@ -7,7 +7,7 @@ use hmcm_core::error::HmcmError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,21 +59,33 @@ impl Journal {
             .truncate(false)
             .open(path)?;
 
-        // read all, find torn tail
-        let mut buf = Vec::new();
+        // Stream records line-by-line (no whole-file buffer). Track byte
+        // offset so a torn tail can be truncated without retaining the file.
         file.seek(SeekFrom::Start(0))?;
-        file.read_to_end(&mut buf)?;
-
+        let mut reader = std::io::BufReader::new(&file);
+        let mut line_buf: Vec<u8> = Vec::new();
         let mut records = Vec::new();
-        let mut valid_len = 0usize;
+        let mut valid_len: u64 = 0;
+        let mut pos: u64 = 0;
         let mut last_hash: Option<String> = None;
         let mut next_seq = 1u64;
-
-        for line in buf.split(|b| *b == b'\n') {
+        loop {
+            line_buf.clear();
+            let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut line_buf)?;
+            if n == 0 {
+                break;
+            }
+            pos += n as u64;
+            // Strip trailing newline for parsing; keep offset accounting.
+            let line = if line_buf.last() == Some(&b'\n') {
+                &line_buf[..line_buf.len() - 1]
+            } else {
+                &line_buf[..]
+            };
             if line.is_empty() {
+                // Preserve legacy behavior: empty line is not counted as valid.
                 continue;
             }
-            let offset = valid_len + line.len() + 1;
             match parse_record_line(line, last_hash.as_deref()) {
                 Ok(rec) => {
                     last_hash = rec
@@ -83,7 +95,7 @@ impl Journal {
                         .map(String::from)
                         .or_else(|| compute_record_hash(&rec).into());
                     next_seq = rec.seq + 1;
-                    valid_len = offset;
+                    valid_len = pos;
                     records.push(rec);
                 }
                 Err(_) => {
@@ -95,9 +107,10 @@ impl Journal {
             }
         }
 
-        let truncated = (buf.len() - valid_len) as u64;
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(pos);
+        let truncated = file_len.saturating_sub(valid_len);
         if truncated > 0 {
-            file.set_len(valid_len as u64)?;
+            file.set_len(valid_len)?;
             file.sync_all()?;
         }
         file.seek(SeekFrom::End(0))?;
@@ -224,13 +237,24 @@ fn parse_record_line(line: &[u8], expected_prev: Option<&str>) -> Result<Journal
 }
 
 /// Read all records from a journal file (recovery/replay path).
+/// Streams line-by-line so a large journal does not require a full-file buffer.
 pub fn read_all(path: &Path) -> Result<Vec<JournalRecord>, HmcmError> {
-    let mut f = File::open(path)?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+    let f = File::open(path)?;
+    let mut reader = std::io::BufReader::new(f);
+    let mut line_buf: Vec<u8> = Vec::new();
     let mut out = Vec::new();
     let mut prev: Option<String> = None;
-    for line in buf.split(|b| *b == b'\n') {
+    loop {
+        line_buf.clear();
+        let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = if line_buf.last() == Some(&b'\n') {
+            &line_buf[..line_buf.len() - 1]
+        } else {
+            &line_buf[..]
+        };
         if line.is_empty() {
             continue;
         }
