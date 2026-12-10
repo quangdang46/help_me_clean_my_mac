@@ -1529,6 +1529,12 @@ impl Daemon {
                     gc_bytes: sm.ledger_max_bytes.saturating_mul(4) / 5, // 80% of configured max
                     degrade_bytes: sm.ledger_max_bytes,
                     throttle_bytes: throttle,
+                    rss_warn_bytes: sm.max_rss_mb.saturating_mul(3) / 4 * 1024 * 1024,
+                    rss_throttle_bytes: sm.max_rss_mb * 1024 * 1024,
+                    rss_pause_bytes: (sm.max_rss_mb.saturating_mul(3) / 2).max(sm.max_rss_mb)
+                        * 1024
+                        * 1024,
+                    rss_critical_bytes: sm.critical_rss_mb * 1024 * 1024,
                 })
             },
             plans: VecDeque::new(),

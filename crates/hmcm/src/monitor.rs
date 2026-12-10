@@ -150,6 +150,10 @@ pub struct LedgerThresholds {
     pub gc_bytes: u64,
     pub degrade_bytes: u64,
     pub throttle_bytes: u64,
+    pub rss_warn_bytes: u64,
+    pub rss_throttle_bytes: u64,
+    pub rss_pause_bytes: u64,
+    pub rss_critical_bytes: u64,
 }
 impl Default for LedgerThresholds {
     fn default() -> Self {
@@ -157,6 +161,10 @@ impl Default for LedgerThresholds {
             gc_bytes: LEDGER_GC_BYTES,
             degrade_bytes: LEDGER_DEGRADE_RETENTION_BYTES,
             throttle_bytes: LEDGER_THROTTLE_BYTES,
+            rss_warn_bytes: RSS_WARN_BYTES,
+            rss_throttle_bytes: RSS_THROTTLE_SCAN_BYTES,
+            rss_pause_bytes: RSS_PAUSE_SCAN_BYTES,
+            rss_critical_bytes: RSS_CRITICAL_BYTES,
         }
     }
 }
@@ -192,17 +200,17 @@ impl MonitorState {
         }
 
         // ---- RSS ladder (spec §47 exact thresholds).
-        if s.rss_bytes > RSS_CRITICAL_BYTES {
+        if s.rss_bytes > self.ledger.rss_critical_bytes {
             actions.push(MonitorAction::FallbackSafe);
             actions.push(MonitorAction::PauseScan);
             level = DegradationLevel::Critical;
-        } else if s.rss_bytes > RSS_PAUSE_SCAN_BYTES {
+        } else if s.rss_bytes > self.ledger.rss_pause_bytes {
             actions.push(MonitorAction::PauseScan);
             level = level.max(DegradationLevel::Paused);
-        } else if s.rss_bytes > RSS_THROTTLE_SCAN_BYTES {
+        } else if s.rss_bytes > self.ledger.rss_throttle_bytes {
             actions.push(MonitorAction::ThrottleScan);
             level = level.max(DegradationLevel::Throttled);
-        } else if s.rss_bytes > RSS_WARN_BYTES {
+        } else if s.rss_bytes > self.ledger.rss_warn_bytes {
             actions.push(MonitorAction::Warn);
             level = level.max(DegradationLevel::Warn);
         }
