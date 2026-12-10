@@ -1518,10 +1518,17 @@ impl Daemon {
             degraded: DegradationLevel::Normal,
             monitor: {
                 let sm = &guardian.self_monitor;
+                // Degrade retention at configured max (default 512MB). Throttle
+                // only when active backlog far exceeds the 2GiB cap target so
+                // normal steady-state (~2GiB active, 32x64MB) is not pinned.
+                let throttle = sm
+                    .ledger_max_bytes
+                    .saturating_mul(6)
+                    .max(3 * 1024 * 1024 * 1024);
                 MonitorState::new().with_ledger_thresholds(crate::monitor::LedgerThresholds {
                     gc_bytes: sm.ledger_max_bytes.saturating_mul(4) / 5, // 80% of configured max
                     degrade_bytes: sm.ledger_max_bytes,
-                    throttle_bytes: sm.ledger_max_bytes.saturating_mul(4),
+                    throttle_bytes: throttle,
                 })
             },
             plans: VecDeque::new(),
