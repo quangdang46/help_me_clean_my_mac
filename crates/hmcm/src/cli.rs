@@ -600,7 +600,13 @@ pub async fn run(cli: &Cli) -> i32 {
         },
         Commands::Advise { category } => run_advise(cli, category.as_deref()).await,
         Commands::Doctor { deep, fix } => {
-            let _ = fix; // GAP(pol): --fix remediation actions TBD
+            // Fail closed: --fix previously advertised remediation but
+            // silently ran the read-only report. Until a remediation
+            // actually executes, say so and exit non-zero.
+            if *fix {
+                eprintln!("hmcm doctor --fix: remediation not implemented (report-only build)");
+                return EXIT_GENERIC;
+            }
             let report = if *deep {
                 let mut r = crate::doctor::collect(false);
                 r.checks.extend(crate::doctor::collect_deep_extras());

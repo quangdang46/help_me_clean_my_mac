@@ -66,11 +66,19 @@ impl Default for ExecLimits {
 }
 
 impl ExecLimits {
-    /// Cap for a kind; kinds absent from the table are UNLIMITED per hour
-    /// (GAP: spec table lists 7 kinds; unmapped kinds default to the
-    /// delete_tree cap to stay conservative — see note below).
+    /// Fallback hourly cap for kinds absent from the table: the
+    /// conservative delete_tree cap. An unmapped mutating kind must
+    /// never be unlimited (fail closed).
+    pub const DEFAULT_HOURLY_CAP: u64 = 20;
+
+    /// Cap for a kind; unmapped kinds fall back to DEFAULT_HOURLY_CAP.
     pub fn hourly_cap(&self, kind: &str) -> Option<u64> {
-        self.per_kind_hourly_cap.get(kind).copied()
+        Some(
+            self.per_kind_hourly_cap
+                .get(kind)
+                .copied()
+                .unwrap_or(Self::DEFAULT_HOURLY_CAP),
+        )
     }
 }
 

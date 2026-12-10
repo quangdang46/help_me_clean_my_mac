@@ -1421,6 +1421,7 @@ impl Daemon {
         //    is reported; ambiguous states alert only.
         let recovery =
             reconcile_journal(store.journal_path(), &PalFsProbe { fs: pal.fs.clone() }).ok();
+        let recovery_for_shared = recovery.clone();
 
         // 6. Notify dispatcher (store-backed ledger + throttle file).
         let notify = Arc::new(NotifyDispatcher::production(store.clone()));
@@ -1515,7 +1516,14 @@ impl Daemon {
             pressure_snapshot: None,
             last_pressure_level: None,
             degraded: DegradationLevel::Normal,
-            monitor: MonitorState::new(),
+            monitor: {
+                let sm = &guardian.self_monitor;
+                MonitorState::new().with_ledger_thresholds(crate::monitor::LedgerThresholds {
+                    gc_bytes: sm.ledger_max_bytes.saturating_mul(4) / 5, // 80% of configured max
+                    degrade_bytes: sm.ledger_max_bytes,
+                    throttle_bytes: sm.ledger_max_bytes.saturating_mul(4),
+                })
+            },
             plans: VecDeque::new(),
             rejected_plans: HashSet::new(),
             evidence: HashMap::new(),
@@ -1528,7 +1536,7 @@ impl Daemon {
             open_files_mono_ms: 0,
             open_files_complete: false,
             backpressure_events: 0,
-            recovery,
+            recovery: recovery_for_shared,
             admitted_roots: admitted_roots.clone(),
             exclude_roots,
             manual_scan_roots: VecDeque::new(),
@@ -1612,7 +1620,7 @@ impl Daemon {
             // real host process table (fail-closed when absent).
             .with_proc_ops(proc_ops),
         );
-        let engine = ExecEngine::new(
+        let mut engine = ExecEngine::new(
             pal.fs.clone(),
             store.clone(),
             clock.clone(),
@@ -1620,6 +1628,46 @@ impl Daemon {
             Arc::new(NoQuarantine),
             exec_limits,
         );
+        // §52.1 across restarts: unresolved recovery intents (partial /
+        // unknown / neither-exists / moved-uncommitted) seed volume
+        // blocks BEFORE the worker starts accepting ops — a restart
+        // must never silently unblock a halted volume. Keys derive from
+        // the intent paths via the same volume_view the runtime check
+        // uses; intents without any path block conservatively by kind.
+        if let Some(rep) = recovery.as_ref() {
+            let mut blocks: Vec<(String, String)> = Vec::new();
+            for u in &rep.unresolved {
+                if !matches!(
+                    u.resolution,
+                    hmcm_store::recover::IntentResolution::Unknown
+                        | hmcm_store::recover::IntentResolution::NeitherExists
+                        | hmcm_store::recover::IntentResolution::MovedUncommitted
+                ) {
+                    continue;
+                }
+                let reason = format!(
+                    "recovery:{}:{}",
+                    u.resolution.name(),
+                    u.op_id.as_deref().unwrap_or(&u.entry_id)
+                );
+                let mut seeded = false;
+                for p in u.original.iter().chain(u.quarantine_path.iter()) {
+                    blocks.push((engine.block_key_for_path(p), reason.clone()));
+                    seeded = true;
+                }
+                if !seeded {
+                    blocks.push((format!("kind:{}", u.kind), reason));
+                }
+            }
+            if !blocks.is_empty() {
+                let n = engine.seed_volume_blocks(&blocks);
+                tracing::warn!(
+                    blocks = blocks.len(),
+                    newly_seeded = n,
+                    "exec volume blocks seeded from journal recovery (§52.1)"
+                );
+            }
+        }
         let exec = ExecWorker::spawn(engine);
 
         let purge_cfg = hmcm_quarantine::purge::PurgeConfig {
@@ -2098,7 +2146,7 @@ impl Daemon {
             // Process fd budget — no rlimit helper exists; use the
             // walker's fd_budget as a conservative proxy ceiling.
             fd_budget: self.guardian.scan.fd_budget.max(1),
-            ledger_bytes: ledger_bytes(&self.store),
+            ledger_bytes: ledger_active_bytes(&self.store),
             journal_fsync_p99_ms: 0.0, // GAP: p99 not instrumented yet
             disk_queue_depth: 0.0,     // GAP: no iostat source wired
             exec_consec_failures,
@@ -3394,7 +3442,12 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
             // snapshot this root's scoped counters. Same order as the
             // old post-scan_root block: merge, inherit flags, scope.
             if let StreamEvent::Meta(meta) = ev {
-                root_walked.insert(root_for_meta.clone(), true);
+                // Only a COMPLETE walk clears the reuse ceiling: a
+                // budget-truncated walk leaves index_reused_roots armed
+                // (fail-closed, mirroring the reconcile path).
+                if !walk_truncated(&meta.stats) {
+                    root_walked.insert(root_for_meta.clone(), true);
+                }
                 // Later roots ran with collect_proc_refs=false (empty
                 // own sweep): old code overwrote wr flags with the first
                 // sweep's BEFORE merging, so coverage folds inherited
@@ -3412,9 +3465,18 @@ fn scan_cycle(ctx: ScanCtx) -> Result<Value, String> {
                 coverage.region_sweep_completed &= fold_region;
                 coverage.pids_seen = coverage.pids_seen.saturating_add(fold_seen);
                 coverage.pids_denied = coverage.pids_denied.saturating_add(fold_denied);
-                coverage.subtrees_skipped_budget = coverage
-                    .subtrees_skipped_budget
-                    .saturating_add(meta.stats.budget_skipped_dirs.min(u32::MAX as u64) as u32);
+                // Fold EVERY truncation signal (stop, dir-entry cap,
+                // fd escapes) so clean_for_safe mirrors walk_truncated
+                // on the scan path too — partial walks never certify SAFE.
+                let trunc_extra = u64::from(meta.stats.stop.is_some())
+                    + meta.stats.dir_entry_capped
+                    + meta.stats.fd_escapes;
+                coverage.subtrees_skipped_budget = coverage.subtrees_skipped_budget.saturating_add(
+                    meta.stats
+                        .budget_skipped_dirs
+                        .saturating_add(trunc_extra)
+                        .min(u32::MAX as u64) as u32,
+                );
                 coverage.subtrees_scan_error = coverage
                     .subtrees_scan_error
                     .saturating_add(meta.stats.scan_errors.min(u32::MAX as u64) as u32);
@@ -4423,14 +4485,45 @@ fn plan_fingerprint(items: &[PlanItem]) -> String {
     hex::encode(&h.finalize()[..16])
 }
 
-fn ledger_bytes(store: &hmcm_store::Store) -> u64 {
+/// Active ledger bytes (control plane): counts only top-level .jsonl
+/// segments, excluding `ledger.archive/` audit data. Archive bytes are
+/// preserved for audit and can exceed caps by design; throttling on them
+/// would permanently degrade the daemon.
+fn ledger_active_bytes(store: &hmcm_store::Store) -> u64 {
     std::fs::read_dir(store.ledger_dir())
         .map(|rd| {
             rd.flatten()
-                .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                .filter_map(|e| {
+                    let md = e.metadata().ok()?;
+                    if md.is_file() {
+                        Some(md.len())
+                    } else {
+                        None
+                    }
+                })
                 .sum()
         })
         .unwrap_or(0)
+}
+
+/// Total ledger footprint including `ledger.archive/` (reporting only).
+fn ledger_total_bytes(store: &hmcm_store::Store) -> u64 {
+    fn dir_bytes(dir: &Path) -> u64 {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() {
+                total = total.saturating_add(dir_bytes(&e.path()));
+            } else {
+                total = total.saturating_add(md.len());
+            }
+        }
+        total
+    }
+    dir_bytes(store.ledger_dir())
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -6645,18 +6738,23 @@ impl DaemonDispatcher {
 
     fn ledger_stats(&self) -> Result<Value, IpcError> {
         let dir = self.daemon.store.ledger_dir();
-        let mut bytes = 0u64;
+        let active_bytes = ledger_active_bytes(&self.daemon.store);
+        let total_bytes = ledger_total_bytes(&self.daemon.store);
         let mut segments = 0u32;
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
-                if let Ok(md) = e.metadata() {
-                    bytes += md.len();
+                let p = e.path();
+                if p.extension().map(|x| x == "jsonl").unwrap_or(false)
+                    && e.metadata().map(|m| m.is_file()).unwrap_or(false)
+                {
                     segments += 1;
                 }
             }
         }
         Ok(json!({
-            "bytes": bytes,
+            "bytes": total_bytes,
+            "active_bytes": active_bytes,
+            "archive_bytes": total_bytes.saturating_sub(active_bytes),
             "segments": segments,
             "health": format!("{:?}", self.daemon.store.health()),
         }))

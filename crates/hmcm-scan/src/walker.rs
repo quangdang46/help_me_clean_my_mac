@@ -199,9 +199,15 @@ impl WalkResult {
         cov.region_sweep_completed &= self.proc.region_sweep_completed;
         cov.pids_seen = cov.pids_seen.saturating_add(self.proc.pids_seen);
         cov.pids_denied = cov.pids_denied.saturating_add(self.proc.pids_denied);
-        cov.subtrees_skipped_budget = cov
-            .subtrees_skipped_budget
-            .saturating_add(self.stats.budget_skipped_dirs.min(u32::MAX as u64) as u32);
+        let trunc_extra = u64::from(self.stats.stop.is_some())
+            + self.stats.dir_entry_capped
+            + self.stats.fd_escapes;
+        cov.subtrees_skipped_budget = cov.subtrees_skipped_budget.saturating_add(
+            self.stats
+                .budget_skipped_dirs
+                .saturating_add(trunc_extra)
+                .min(u32::MAX as u64) as u32,
+        );
         cov.subtrees_scan_error = cov
             .subtrees_scan_error
             .saturating_add(self.stats.scan_errors.min(u32::MAX as u64) as u32);

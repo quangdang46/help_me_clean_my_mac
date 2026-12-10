@@ -144,18 +144,38 @@ impl DegradationLevel {
     }
 }
 
+/// Configurable ledger thresholds (defaults match spec S47).
+#[derive(Clone, Debug)]
+pub struct LedgerThresholds {
+    pub gc_bytes: u64,
+    pub degrade_bytes: u64,
+    pub throttle_bytes: u64,
+}
+impl Default for LedgerThresholds {
+    fn default() -> Self {
+        Self {
+            gc_bytes: LEDGER_GC_BYTES,
+            degrade_bytes: LEDGER_DEGRADE_RETENTION_BYTES,
+            throttle_bytes: LEDGER_THROTTLE_BYTES,
+        }
+    }
+}
+
 /// Mutable monitor state across cycles (CPU-sustain tracking).
 #[derive(Clone, Debug, Default)]
 pub struct MonitorState {
-    /// First mono_ms at which cpu_pct exceeded threshold (None = cool).
     cpu_hot_since_ms: Option<u64>,
-    /// Whether the journal-fsync-p99 condition has been sustained.
     journal_slow_since_ms: Option<u64>,
+    ledger: LedgerThresholds,
 }
 
 impl MonitorState {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn with_ledger_thresholds(mut self, t: LedgerThresholds) -> Self {
+        self.ledger = t;
+        self
     }
 
     /// Evaluate one sample; returns `(actions, degradation_level)`.
@@ -212,19 +232,15 @@ impl MonitorState {
             actions.push(MonitorAction::SkipStowawayWalk);
         }
 
-        // ---- Ledger thresholds.
-        // 400MB => GC pass. 512MB => degrade telemetry retention to 7d
-        // (spec §47). >2GiB means the active-cap backlog is uncontrolled
-        // (cap target breached) so scans throttle until archival drains it.
-        // Between 512MB and 2GiB the retention action fires but the system
-        // remains within the configured cap — no scan-throttle/degraded
-        // status, otherwise normal operation can never be "normal".
-        if s.ledger_bytes > LEDGER_DEGRADE_RETENTION_BYTES {
+        // ---- Ledger size (ACTIVE bytes only; archive excluded by caller).
+        // Configurable via self_monitor.ledger_max_bytes (default 512MB degrade).
+        let lt = &self.ledger;
+        if s.ledger_bytes > lt.degrade_bytes {
             actions.push(MonitorAction::DegradeTelemetryRetention);
-            if s.ledger_bytes > LEDGER_THROTTLE_BYTES {
+            if s.ledger_bytes > lt.throttle_bytes {
                 level = level.max(DegradationLevel::Throttled);
             }
-        } else if s.ledger_bytes > LEDGER_GC_BYTES {
+        } else if s.ledger_bytes > lt.gc_bytes {
             actions.push(MonitorAction::TriggerDbGc);
         }
 

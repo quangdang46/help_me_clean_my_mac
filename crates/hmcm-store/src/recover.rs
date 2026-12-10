@@ -160,6 +160,19 @@ pub fn reconcile_journal(
 
 /// Post-reconciliation: any `unrecorded`/`unknown` ops HALT new destructive
 /// ops on that volume until reconciled (spec §9.4/§52.1).
+impl IntentResolution {
+    pub fn name(&self) -> &'static str {
+        match self {
+            IntentResolution::Aborted => "aborted",
+            IntentResolution::MovedUncommitted => "moved_uncommitted",
+            IntentResolution::Unknown => "unknown",
+            IntentResolution::NeitherExists => "neither_exists",
+            IntentResolution::Committed => "committed",
+            IntentResolution::NotStarted => "not_started",
+        }
+    }
+}
+
 pub fn has_blocking_recovery(rep: &JournalRecovery) -> bool {
     rep.unresolved.iter().any(|u| {
         matches!(

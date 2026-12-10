@@ -207,6 +207,35 @@ impl ExecEngine {
         self.blocked_volumes.remove(key);
     }
 
+    /// Seed volume blocks at startup from unresolved journal recovery
+    /// (boot reconcile): a volume whose op ended partial/unrecorded/
+    /// ambiguous before THIS process must stay halted (§52.1) instead
+    /// of silently unblocking on restart. Keys are derived from the
+    /// intent's paths with the same volume_view/canonicalize inputs the
+    /// runtime block check uses (`volume_block_key` shape), so a later
+    /// op on that volume hits the block. Returns blocks seeded.
+    pub fn seed_volume_blocks(&mut self, blocks: &[(String, String)]) -> usize {
+        let before = self.blocked_volumes.len();
+        for (k, reason) in blocks {
+            self.blocked_volumes
+                .entry(k.clone())
+                .or_insert_with(|| reason.clone());
+        }
+        self.blocked_volumes.len().saturating_sub(before)
+    }
+
+    /// Derive a runtime block key for an arbitrary path (mirrors the
+    /// `volume_block_key` derivation without needing a full op).
+    pub fn block_key_for_path(&self, path: &std::path::Path) -> String {
+        if let Ok(view) = self.hooks.volume_view(path) {
+            return format!("vol:{:?}", view.key);
+        }
+        if let Ok(canon) = self.fs.canonicalize(path) {
+            return format!("path:{}", canon.display());
+        }
+        format!("path:{}", path.display())
+    }
+
     pub fn blocked_volumes(&self) -> Vec<(String, String)> {
         self.blocked_volumes
             .iter()

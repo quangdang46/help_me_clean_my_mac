@@ -67,6 +67,12 @@ impl Coverage {
     /// v1 conservative rule (spec §5.1): degraded coverage ⇒ ceiling UNCERTAIN.
     pub fn clean_for_safe(&self) -> bool {
         self.index_reused_roots.is_empty()
+            // Budget-truncated walks (stop/dir-cap folds into these
+            // counters) never certify SAFE: candidates from a partial
+            // tree rest on truncated evidence, mirroring the reconcile
+            // path's walk_truncated gate.
+            && self.subtrees_skipped_budget == 0
+            && self.subtrees_scan_error == 0
             && self.pids_denied == 0
             && !self.fsevents_dropped
             && self.fd_sweep_completed

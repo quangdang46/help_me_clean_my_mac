@@ -594,6 +594,9 @@ impl Default for ExecConfig {
         per_kind_hourly_cap.insert("prune_tool_cache".into(), 10);
         per_kind_hourly_cap.insert("truncate_log".into(), 50);
         per_kind_hourly_cap.insert("git_worktree_remove".into(), 20);
+        per_kind_hourly_cap.insert("delete_empty_dirs".into(), 20);
+        per_kind_hourly_cap.insert("git_worktree_prune".into(), 1000);
+        per_kind_hourly_cap.insert("quarantine_restore".into(), 200);
         per_kind_hourly_cap.insert("purge_quarantine_entry".into(), 500);
         ExecConfig {
             max_bytes_per_cycle_gb: 100,
