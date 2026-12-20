@@ -2051,14 +2051,25 @@ impl Daemon {
                 continue;
             }
             let sample = match self.pal.fs.statfs(&m.path) {
-                Ok(sf) => HeadroomSample {
-                    ts: wall,
-                    mono_ms: now_mono,
-                    effective_headroom_bytes: sf.avail_bytes(),
-                    container_total_bytes: sf.total_bytes(),
-                    statfs_ok: true,
-                    purgeable_est_bytes: None, // PAL returns Ok(None) — GAP in pal.rs
-                },
+                Ok(sf) => {
+                    // Read-only mounts (sealed system volumes, installer
+                    // DMGs like a Perch Terminal disk image) carry no
+                    // cleanable data and no consumption signal — feeding
+                    // them to the forecaster only manufactured pressure
+                    // noise and kept the aggregate trigger pinned at
+                    // EmergencyReclaim (audit fix 2026-12-20).
+                    if sf.read_only() {
+                        continue;
+                    }
+                    HeadroomSample {
+                        ts: wall,
+                        mono_ms: now_mono,
+                        effective_headroom_bytes: sf.avail_bytes(),
+                        container_total_bytes: sf.total_bytes(),
+                        statfs_ok: true,
+                        purgeable_est_bytes: None, // PAL returns Ok(None) — GAP in pal.rs
+                    }
+                }
                 Err(_) => HeadroomSample {
                     ts: wall,
                     mono_ms: now_mono,

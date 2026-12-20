@@ -75,18 +75,40 @@ pub fn robust_rate_bps(deltas: &[f64], min_samples: usize) -> Option<f64> {
 /// Pressure level from avail_pct + absolute floors (spec §28 defaults:
 /// green 20 / yellow 15 / orange 10 / red 5 / critical 3, plus
 /// min_free_bytes absolute floor). Unknown handled by caller (keeps last).
+///
+/// The absolute floor is CAPACITY-SCALED (audit fix 2026-12-20): a volume
+/// whose whole container pool is smaller than `min_free_bytes` can NEVER
+/// satisfy the floor — applying it per-volume would pin every such volume
+/// (e.g. macOS's ~500MB sealed system volumes xarts/iSCPreboot/Hardware)
+/// at Red/Critical forever and keep the daemon in a permanent
+/// EmergencyReclaim loop even with a 100%-free, 96%-free tiny volume.
+/// Scaled rule: the floor only bites on volumes with ≥2×min_free_bytes of
+/// total pool; smaller pools degrade linearly to a zero floor at
+/// ≤0.5×min_free_bytes. On a real full boot volume (total >> min_free)
+/// behavior is byte-identical to the old absolute rule.
 pub fn level_from(
     avail_pct: f64,
     headroom_bytes: u64,
     min_free_bytes: u64,
+    total_bytes: u64,
     cfg: &PressureThresholds,
 ) -> crate::volume::PressureLevel {
     use crate::volume::PressureLevel::*;
-    // absolute floor dominates percentage when headroom is tiny
-    if headroom_bytes < min_free_bytes / 10 {
+    // Absolute floor dominates percentage when headroom is tiny — but only
+    // on pools large enough for the floor to mean "nearly full".
+    let scale: f64 = if total_bytes == 0 {
+        0.0 // degenerate sample: fall back to percentage-only signal
+    } else if total_bytes >= min_free_bytes.saturating_mul(2) {
+        1.0 // full floor (old behavior on any realistically sized pool)
+    } else {
+        (total_bytes as f64 / (2.0 * min_free_bytes.max(1) as f64)).min(1.0)
+    };
+    let red_floor = ((min_free_bytes as f64) * scale) as u64;
+    let critical_floor = red_floor / 10;
+    if headroom_bytes < critical_floor {
         return Critical;
     }
-    if headroom_bytes < min_free_bytes {
+    if headroom_bytes < red_floor {
         return Red;
     }
     if avail_pct < cfg.critical_min_free_pct {

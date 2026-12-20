@@ -58,12 +58,14 @@ impl PressureConfig {
 pub fn pressure_candidate(
     avail_pct: f64,
     headroom_bytes: u64,
+    total_bytes: u64,
     cfg: &PressureConfig,
 ) -> Option<PressureLevel> {
     Some(level_from(
         avail_pct,
         headroom_bytes,
         cfg.thresholds.min_free_bytes,
+        total_bytes,
         &cfg.thresholds,
     ))
 }
@@ -176,17 +178,15 @@ mod tests {
     }
 
     /// avail_pct that lands in each level (total = 1000 units → pct = headroom/10).
-    /// Green ≥20, Yellow ≥15, Orange ≥10, Red ≥5, Critical <5 (min_free 20GB
-    /// dominates only for tiny absolute headroom — use pct-only volumes in
-    /// tests by keeping headroom above min_free_bytes… instead we test via
-    /// `observe` with synthetic candidates AND via pressure_candidate with
-    /// headroom scaled so pct decides).
+    /// Green ≥20, Yellow ≥15, Orange ≥10, Red ≥5, Critical <5. Total is 1 TiB
+    /// (≥ 2×min_free_bytes) so the absolute floor runs at full strength and
+    /// pct bands decide for every band ≥2%; below that the floor dominates.
     fn pct_candidate(tracker_cfg: &PressureConfig, avail_pct: f64) -> Option<PressureLevel> {
         // total chosen so headroom stays above min_free_bytes when pct ≥ ~2%:
         // min_free = 20GB → total = 20GB/0.02 = 1TB; headroom = pct% of that.
         let total = 1u64 << 40; // 1 TiB
         let headroom = (total as f64 * avail_pct / 100.0) as u64;
-        pressure_candidate(avail_pct, headroom, tracker_cfg)
+        pressure_candidate(avail_pct, headroom, total, tracker_cfg)
     }
 
     #[test]
@@ -197,6 +197,60 @@ mod tests {
         assert_eq!(pct_candidate(&c, 8.0), Some(Orange));
         assert_eq!(pct_candidate(&c, 4.0), Some(Red));
         assert_eq!(pct_candidate(&c, 2.0), Some(Critical));
+    }
+
+    /// Audit fix 2026-12-20: the absolute min_free_bytes floor is
+    /// capacity-scaled, so tiny sealed APFS volumes (xarts/iSCPreboot/
+    /// Hardware ~500MB, 96% free) are no longer pinned at Critical forever
+    /// on a healthy host. A 1.6GB DMG volume at 26% free stays Green.
+    #[test]
+    fn tiny_volume_floor_does_not_permanently_trigger_emergency() {
+        let c = cfg();
+        // xarts-like: 500MB total, 483MB free (96.6%) → pct decides → Green.
+        let xarts_total = 500 * 1024 * 1024;
+        let xarts_head = (xarts_total as f64 * 0.966) as u64;
+        assert_eq!(
+            pressure_candidate(96.6, xarts_head, xarts_total, &c),
+            Some(Green)
+        );
+        // A genuinely tiny pool that IS nearly full must still escalate:
+        // 500MB total → scaled red floor = 250MB*0.02? No: scale =
+        // total/(2*min_free) = 0.0238 → scaled red ≈ 488MB, scaled
+        // critical ≈ 48.8MB. 10MB free < 48.8MB → Critical. Escalation on
+        // tiny pools is preserved.
+        let tiny_total = 500 * 1024 * 1024;
+        assert_eq!(
+            pressure_candidate(2.0, 10 * 1024 * 1024, tiny_total, &c),
+            Some(Critical)
+        );
+        // 300MB free (60%) on the 500MB pool → scaled red floor is
+        // 20GB × scale where scale = total/(2×min_free) = 500MB/40GB
+        // ≈ 0.0122 → scaled red ≈ 250MB. 300MB ≥ 250MB clears the floor;
+        // pct 60 ≥ 20 → Green. A tiny pool escalates only when its
+        // headroom genuinely drops below the (scaled) floor.
+        assert_eq!(
+            pressure_candidate(60.0, 300 * 1024 * 1024, tiny_total, &c),
+            Some(Green)
+        );
+        // 200MB free (40%) → below scaled red floor (250MB) → Red.
+        assert_eq!(
+            pressure_candidate(40.0, 200 * 1024 * 1024, tiny_total, &c),
+            Some(Red)
+        );
+        // 490MB free (98%) → above scaled red floor → pct decides → Green.
+        assert_eq!(
+            pressure_candidate(98.0, 490 * 1024 * 1024, tiny_total, &c),
+            Some(Green)
+        );
+        // Large-pool behavior unchanged: headroom below full 20GB floor
+        // still Red even at a comfortable pct (e.g. 100GB pool, 10GB free).
+        let big_total = 100 * 1024 * 1024 * 1024;
+        assert_eq!(
+            pressure_candidate(10.0, 10 * 1024 * 1024 * 1024, big_total, &c),
+            Some(Red)
+        );
+        // Degenerate zero-total sample → percentage-only signal, no floor.
+        assert_eq!(pressure_candidate(96.0, 500, 0, &c), Some(Green));
     }
 
     #[test]

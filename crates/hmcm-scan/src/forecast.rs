@@ -223,8 +223,12 @@ impl SimpleForecaster {
                     headroom: sample.effective_headroom_bytes,
                 });
                 self.trim(sample.mono_ms);
-                candidate =
-                    pressure_candidate(pct, sample.effective_headroom_bytes, &self.config.pressure);
+                candidate = pressure_candidate(
+                    pct,
+                    sample.effective_headroom_bytes,
+                    sample.container_total_bytes,
+                    &self.config.pressure,
+                );
             }
         }
         let level = self.tracker.observe(candidate);
