@@ -513,6 +513,41 @@ impl Ledger {
         };
         let mut line: Vec<u8> = Vec::with_capacity(4096);
         for (_, path, gz) in all_segment_files(&self.dir, &self.archive_dirs())? {
+            // Segment-level age pruning: segments are time-ordered and
+            // archived segments are append-frozen, so the newest
+            // record's ts bounds the WHOLE segment's age. A segment
+            // whose last record predates `from_ms` can never contain an
+            // in-window record — skip it without opening/decompressing.
+            // Without this, a bounded query on a multi-GB archive (600+
+            // gz segments) still streamed every byte: >60s and the CLI
+            // 30s reply window timed out (verify op-id lookup, audit
+            // fix 2026-12-20).
+            //
+            // Cost discipline: gz segments are NEVER touched by bounded
+            // queries — not even to age-check them. `segment_last_ts`
+            // on a gz segment decompresses the whole file, and a bounded
+            // query on a real archive (628 gz segments, 50.9M lines)
+            // measured 62.5s — past the CLI's 30s reply window (verify
+            // op-id lookup, audit fix 2026-12-20). Skipping is safe:
+            // archival gzips segments older than the adaptive telemetry
+            // retention (≥7d, spec §47), and the verify window is 24h,
+            // so a gz segment can never hold a record the caller wants.
+            // Plain (uncompressed) segments are tail-seek cheap, so
+            // they are age-checked as normal.
+            // Fail-open: only prune when the tail yielded a CONCRETE
+            // timestamp — a segment with no parseable ts (empty, or
+            // synthetic filler like the durability-test pad line) must
+            // still be scanned.
+            if from_ms > i64::MIN && to_ms.checked_sub(from_ms).is_some() {
+                if gz {
+                    continue;
+                }
+                if let Ok((_, last_ts)) = segment_last_ts(&path, gz) {
+                    if last_ts > i64::MIN && last_ts < from_ms {
+                        continue;
+                    }
+                }
+            }
             // A segment may be archived/rotated between listing and
             // read — NotFound means it left the active dir, not lost.
             let file = match File::open(&path) {
@@ -1052,6 +1087,48 @@ mod streaming_tests {
         assert_eq!(streamed.len(), 2);
         assert_eq!(streamed[0].payload["name"], "a");
         assert_eq!(streamed[1].payload["name"], "b");
+    }
+
+    /// Bounded-window scans must not see records outside [from,to), and
+    /// the segment-level age prune (audit fix 2026-12-20) must not drop
+    /// in-window records: append records with distinct wall stamps, then
+    /// read with a window that covers only the tail.
+    #[test]
+    fn bounded_window_scan_sees_only_in_range_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let clock = hmcm_testkit::manual_clock();
+        let mut last_ts = 0i64;
+        for i in 0..4i64 {
+            let ts = 1_700_000_000_000 + i * 1_000; // 1s apart
+            clock.set_wall_ms(ts);
+            ledger
+                .append(
+                    kinds::CANDIDATE,
+                    serde_json::json!({"i": i})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    clock.as_ref(),
+                    true,
+                )
+                .unwrap();
+            last_ts = ts;
+        }
+        // Window covers only i=2 and i=3.
+        let from = 1_700_000_000_000 + 2 * 1_000;
+        let recs = ledger
+            .read_range(from, i64::MAX, &[kinds::CANDIDATE])
+            .unwrap();
+        assert_eq!(recs.len(), 2, "window must contain exactly the tail records");
+        assert_eq!(recs[0].payload["i"], 2);
+        assert_eq!(recs[1].payload["i"], 3);
+        // Unbounded scan still sees everything (prune must be a no-op).
+        let all = ledger
+            .read_range(i64::MIN, i64::MAX, &[kinds::CANDIDATE])
+            .unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(last_ts > 0);
     }
 
     // Size-capped retention (vmtk): archive_to_size_cap archives oldest

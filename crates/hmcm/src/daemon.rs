@@ -463,6 +463,94 @@ fn fresh_gate_report_result(v: &Value, now_ms: i64) -> Option<Value> {
     v.get("result").cloned()
 }
 
+/// Does the ledger carry ANY `verification` record for `op_id` within
+/// `[from_ms, now]`? Used by the `verify` IPC handler to fail closed on
+/// unknown op ids instead of silently running a full sweep (audit fix
+/// 2026-12-20).
+///
+/// Scan discipline: stream via `for_each_range` (never materialize the
+/// multi-GB ledger) and stop at the first op-id match. The lookup runs
+/// on the IPC handler thread, so it must not hold the socket past the
+/// CLI's 30s reply window — an unbounded scan of a 3.6GB archive (600+
+/// segments) took >60s and timed the CLI out. Hence the time bound:
+/// verify points all fire within VERIFY_OFFSETS_MS (≤5min) of commit,
+/// so a verification record older than a day cannot have a pending
+/// verification to resolve; only the recent window is searched.
+fn verify_op_exists(
+    ledger_dir: &std::path::Path,
+    op_id: &str,
+    from_ms: i64,
+) -> Result<bool, hmcm_core::error::HmcmError> {
+    use hmcm_store::ledger::{kinds, Ledger};
+    if !ledger_dir.is_dir() {
+        return Ok(false);
+    }
+    let ledger = Ledger::open(ledger_dir)?;
+    // Abort the scan via the closure's Err arm; the found flag below is
+    // authoritative either way. for_each_range prunes segments whose
+    // newest record predates from_ms, so this stays fast even on a
+    // multi-GB archive.
+    let mut found = false;
+    let scan = ledger.for_each_range(from_ms, i64::MAX, &[kinds::VERIFICATION], |rec| {
+        if rec.payload.get("op_id").and_then(Value::as_str) == Some(op_id) {
+            found = true;
+            return Err(hmcm_core::error::HmcmError::Io(std::io::Error::other(
+                "__verify_op_found",
+            )));
+        }
+        Ok(())
+    });
+    match scan {
+        Ok(()) => {}
+        Err(e) => {
+            if !found {
+                return Err(e);
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod verify_op_tests {
+    use super::verify_op_exists;
+    use hmcm_store::ledger::kinds;
+    use hmcm_store::ledger::Ledger;
+    use serde_json::{json, Map};
+
+    fn write_verification(dir: &std::path::Path, op_id: &str) {
+        let mut ledger = Ledger::open(dir).unwrap();
+        let clk = hmcm_testkit::manual_clock();
+        let pl: Map<String, serde_json::Value> =
+            serde_json::from_value(json!({"op_id": op_id})).unwrap();
+        ledger.append(kinds::VERIFICATION, pl, clk.as_ref(), true).unwrap();
+    }
+
+    #[test]
+    fn verify_op_lookup_finds_existing_and_rejects_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ledger");
+        assert!(
+            !verify_op_exists(&dir, "op-1", 0).unwrap(),
+            "missing ledger dir ⇒ false, not an error"
+        );
+        write_verification(&dir, "op-1");
+        write_verification(&dir, "op-2");
+        let now = hmcm_testkit::manual_clock().wall_ms();
+        let from = now - 86_400_000;
+        assert!(verify_op_exists(&dir, "op-1", from).unwrap());
+        assert!(verify_op_exists(&dir, "op-2", from).unwrap());
+        assert!(
+            !verify_op_exists(&dir, "nope", from).unwrap(),
+            "unknown op id must not match"
+        );
+        assert!(
+            !verify_op_exists(&dir, "op-1", now + 60_000).unwrap(),
+            "records outside the time window must not match"
+        );
+    }
+}
+
 #[cfg(test)]
 mod gate_report_tests {
     use super::*;
@@ -6360,7 +6448,37 @@ impl DaemonDispatcher {
     /// on demand (same pass the scheduler's VerifySweep tick runs).
     /// Runs in a background thread so heavy stores don't block the IPC
     /// client; response acknowledges the request.
-    fn verify_cmd(&self, _req: &Request) -> Result<Value, IpcError> {
+    ///
+    /// Audit fix 2026-12-20: `args.op_id` is no longer silently
+    /// discarded. The verify machinery resolves PENDING verification
+    /// records — there is no per-op verify path — so an explicit
+    /// op_id that matches nothing is rejected here (fail closed, the
+    /// same contract `approve`/`reject` keep for unknown plan ids)
+    /// instead of pretending to verify and running a full sweep.
+    fn verify_cmd(&self, req: &Request) -> Result<Value, IpcError> {
+        if let Some(op_id) = req.args.get("op_id").and_then(Value::as_str) {
+            // Bound the lookup to the last day: verify points fire
+            // within ≤5min of commit, so older records can have no
+            // pending verification, and an unbounded ledger scan would
+            // blow the CLI's 30s reply window on real (multi-GB) data.
+            let now_ms = self.daemon.clock.wall().as_millis();
+            let from_ms = now_ms - 86_400_000;
+            match verify_op_exists(self.daemon.store.ledger_dir(), op_id, from_ms) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(IpcError::protocol(
+                        codes::E_NOTFOUND,
+                        format!("no verification record for op {op_id}"),
+                    ));
+                }
+                Err(e) => {
+                    return Err(IpcError::protocol(
+                        codes::E_NOTFOUND,
+                        format!("verify op lookup failed: {e}"),
+                    ));
+                }
+            }
+        }
         let d = &self.daemon;
         let fs = d.pal.fs.clone();
         let store = d.store.clone();

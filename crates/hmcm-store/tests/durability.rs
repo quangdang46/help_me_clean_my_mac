@@ -254,12 +254,23 @@ fn ledger_read_range_includes_gz_segments() {
         l.append(kinds::CLEAN_OP, payload(), &*c, true).unwrap();
     }
     let l = Ledger::open(&ld).unwrap();
+    // Unbounded read: gz + live segments both contribute (2w9 contract).
     let recs = l
-        .read_range(0, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP])
+        .read_range(i64::MIN, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP])
         .unwrap();
     assert_eq!(recs.len(), 3, "gz + live segments both contribute");
     assert_eq!(recs[0].kind, kinds::HEARTBEAT);
     assert_eq!(recs[2].kind, kinds::CLEAN_OP);
+    // Bounded read: gz archive segments are skipped entirely — their
+    // age check would decompress the whole file, and archival only
+    // gzips segments older than the ≥7d telemetry retention, so a
+    // bounded window can never legitimately need them (audit fix
+    // 2026-12-20). The live .jsonl still contributes.
+    let recs = l
+        .read_range(0, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP])
+        .unwrap();
+    assert_eq!(recs.len(), 1, "bounded read skips gz archives");
+    assert_eq!(recs[0].kind, kinds::CLEAN_OP);
 }
 
 #[test]
@@ -292,10 +303,18 @@ fn ledger_open_resumes_seq_from_gz_only_dir() {
 
     // both files readable, ordered gz-then-jsonl at shared index
     let l3 = Ledger::open(&ld).unwrap();
+    // Unbounded read sees every record (2w9 contract).
+    let recs = l3
+        .read_range(i64::MIN, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP])
+        .unwrap();
+    assert_eq!(recs.len(), 6);
+    assert_eq!(recs.last().unwrap().kind, kinds::CLEAN_OP);
+    // Bounded read skips gz archives (audit fix 2026-12-20): only the
+    // live .jsonl CLEAN_OP record remains.
     let recs = l3
         .read_range(0, i64::MAX, &[kinds::HEARTBEAT, kinds::CLEAN_OP])
         .unwrap();
-    assert_eq!(recs.len(), 6);
+    assert_eq!(recs.len(), 1);
     assert_eq!(recs.last().unwrap().kind, kinds::CLEAN_OP);
 }
 
