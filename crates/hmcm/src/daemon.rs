@@ -2825,10 +2825,14 @@ impl Daemon {
                     Ok(w) if walk_truncated(&w.stats) => {
                         report["errors"] = json!(report["errors"].as_u64().unwrap_or(0) + 1);
                         tracing::warn!(
-                            "sweep {} truncated (stop={:?} skipped={}) — not validated",
-                            root.display(),
-                            w.stats.stop,
-                            w.stats.budget_skipped_dirs
+                            root = %root.display(),
+                            stop = ?w.stats.stop,
+                            entries_seen = w.stats.entries_seen,
+                            skipped_dirs = w.stats.budget_skipped_dirs,
+                            dir_entry_capped = w.stats.dir_entry_capped,
+                            scan_errors = w.stats.scan_errors,
+                            fd_escapes = w.stats.fd_escapes,
+                            "reconcile sweep incomplete; root not validated"
                         );
                         failed.push((*root).clone());
                     }
